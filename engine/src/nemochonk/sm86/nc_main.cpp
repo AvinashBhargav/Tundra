@@ -134,7 +134,7 @@ void print_usage() {
         "  --mtp 0|1              Enable MTP speculative head (default: 0)\n"
         "  --mtp-sample [0|1]     Enable stochastic speculative MTP for T > 0 (default: 0 in original, 1 in fast)\n"
         "  --mtp-depth K          Alias for --mtp-drafts, split supports 1..3\n"
-        "  --dump-taps DIR        Dump FP32 layer taps & top-32 logits for parity verification\n"
+        "  --dump-taps DIR        Dump FP32 layer taps, top-32 logits and generated IDs for parity verification\n"
         "  --cvec FILE            Project wide residual streams using an NCV1 basis\n"
         "  --cvec-scale F         Multiply per-direction strengths (default: 1.0)\n"
         "  --cvec-layers A B      Inclusive block range (default: all blocks)\n"
@@ -1005,6 +1005,14 @@ int main(int argc, char** argv) {
     auto t_tg1 = std::chrono::steady_clock::now();
     double tg_s = std::chrono::duration<double>(t_tg1 - t_tg0).count();
 
+    if (!opts.dump_taps_dir.empty()) {
+        std::ofstream ids(opts.dump_taps_dir + "/generated_ids.txt");
+        for (int id : gen_ids) ids << id << '\n';
+        if (!ids.flush()) {
+            std::fprintf(stderr, "Cannot write generated token IDs\n");
+            return 1;
+        }
+    }
     const auto& st = eng.stats();
     double hit_pct = st.total_expert_lookups > 0
         ? (100.0 * (double)st.vram_expert_hits / (double)st.total_expert_lookups) : 0.0;

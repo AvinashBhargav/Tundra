@@ -5115,6 +5115,9 @@ bool NcEngine::forward_tokens(const int* token_ids, int T,
                    !(cur_pos_<cfg_.dsa_topk && cur_pos_+T>cfg_.dsa_topk);
         int slot=(verify?3:0)+(cur_pos_+chunk>cfg_.dsa_topk?2:(cur_pos_+chunk>=128?1:0));
         auto& executable=impl_->steps[slot];
+        // Capture and replay share the same head regardless of the caller's sampling mode.
+        const bool graph_argmax_only = graph && gl.head_cert.q4 && !impl_->has_head_lora() &&
+                                       chunk <= sm86::head_cert::kHeadMaxRows;
         if(!pipe && !impl_->image_rows)for(int t=0;t<chunk;t++){
             int tid=token_ids[done+t];
             if(tid<0||tid>=cfg_.vocab_size)tid=0;
@@ -5361,7 +5364,7 @@ bool NcEngine::forward_tokens(const int* token_ids, int T,
         cudaMemcpyAsync(gl.d_saved_last_h, last_h, (size_t)H * 2, cudaMemcpyDeviceToDevice, gl.stream);
 
         if(graph){
-            if (gl.head_cert.q4 && !impl_->has_head_lora() && chunk <= sm86::head_cert::kHeadMaxRows) {
+            if (graph_argmax_only) {
                 sm86::head_cert::screen_head_q4(gl.d_final_h, gl.head_cert, gl.head_scratch, chunk, gl.stream);
                 sm86::head_cert::verify_head_argmax(gl.d_final_h, gl.head_cert, gl.head_scratch, chunk, gl.stream);
                 NC_CUDA_CHECK(cudaMemcpyAsync(gl.d_argmax_id, gl.head_scratch.out_argmax,
@@ -5414,7 +5417,10 @@ bool NcEngine::forward_tokens(const int* token_ids, int T,
             if (!graph && !need_full_logits && out_greedy_id != nullptr && gl.head_cert.q4 && !impl_->has_head_lora()) {
                 if (!impl_->head_greedy_1x(gl, final_row, 1, out_greedy_id, err)) return false;
             } else {
-                if (!graph && (need_full_logits || out_greedy_id != nullptr)) {
+                // The certified graph writes only d_argmax_id. Materialize the current
+                // row after replay for full-distribution sampling and KLD evaluation.
+                if ((!graph && (need_full_logits || out_greedy_id != nullptr)) ||
+                    (graph_argmax_only && need_full_logits)) {
                     nc_linear_f32(gl.cublas, final_row, gl.output_w, gl.d_logits, 1, gl.d_fp8_deq, gl.stream);
                     impl_->apply_lora_bf16(-1, tundra::core::LoraTarget::LmHead,
                                            final_row, H, gl.d_logits, cfg_.vocab_size, 1, gl.stream);
@@ -5422,7 +5428,9 @@ bool NcEngine::forward_tokens(const int* token_ids, int T,
 
                 if (need_full_logits && out_last_logits) {
                     out_last_logits->resize((size_t)cfg_.vocab_size);
-                    NC_CUDA_CHECK(cudaMemcpyAsync(out_last_logits->data(), gl.d_logits,
+                    const float* logits = gl.d_logits;
+                    if (graph && !graph_argmax_only) logits += size_t(chunk - 1) * cfg_.vocab_size;
+                    NC_CUDA_CHECK(cudaMemcpyAsync(out_last_logits->data(), logits,
                                                   (size_t)cfg_.vocab_size * sizeof(float),
                                                   cudaMemcpyDeviceToHost, gl.stream));
                     NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
