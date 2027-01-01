@@ -10244,7 +10244,8 @@ int main(int argc, char** argv) {
         }
         ki.avg_expert_blob = avg_b;
         ki.experts_all_bytes = exp_total;
-        if (skv_pool_active && ki.single_gpu && ki.batch >= 2 && ki.asked_kv_resident <= 0) {
+        if (strata::core::shared_kv_pool_enabled() && ki.single_gpu && !ki.is_unified_or_metal &&
+            ki.batch >= 2 && ki.asked_kv_resident <= 0) {
             const auto experts = ki.auto_cache ? exp_total :
                 std::min(exp_total, (uint64_t) std::max<int64_t>(o.expert_cache, 0) * max_b);
             // device_free_bytes already excludes the dense projections. Price the
@@ -10457,13 +10458,21 @@ int main(int argc, char** argv) {
                     const auto slim = strata::core::session_bytes(g, o.max_context, K, 0, hi0, &layout);
                     budget.pending += (o.batch + 2ull) * slim;
                     shared_kv_cells = budget.cells(o.max_context, o.batch, strata::core::device_free_bytes(), env_cells);
+                } else if (env_cells > 0) {
+                    shared_kv_cells = std::max<int64_t>(env_cells, o.max_context);
+                } else if (kqp_cuda_24gb_skv && !strata::core::shared_kv_pool_enabled()) {
+                    // On <=26 GiB CUDA GPUs at --batch >= 32, cap the auto floor at 20,480 cells (vs batch*512=32,768)
+                    // so 10,240/10,240 Q4_K_S experts remain 100% VRAM-resident with zero CPU spill on 24 GB 4090/3090.
+                    const int64_t kqp_skv_floor = (o.batch >= 32) ? 20480 : ((int64_t) o.batch * 512);
+                    shared_kv_cells = std::max<int64_t>(o.max_context, kqp_skv_floor);
                 } else {
-                    // Split and integrated devices need their own rank-local budgets.
-                    const int64_t floor = kqp_cuda_24gb_skv && o.batch >= 32 ? 20480 :
-                        (strata::core::kqp_amd_batch() || kqp_cuda_24gb_skv ? (int64_t) o.batch * 512 : 0);
-                    const int64_t copies = strata::core::prefix_cow_enabled() ? 2 : std::min(o.batch + 1, 4);
-                    shared_kv_cells = env_cells > 0 ? std::max<int64_t>(env_cells, o.max_context) :
-                        std::max<int64_t>(floor, copies * o.max_context);
+                    const int64_t mult = strata::core::prefix_cow_enabled() ? 2 : std::min<int64_t>(o.batch + 1, 4);
+                    shared_kv_cells = std::min<int64_t>((int64_t) (o.batch + 1) * o.max_context, o.max_context * mult);
+                    if (strata::core::kqp_amd_batch() && o.batch >= 16) {
+                        const int64_t kqp_min_cells = (int64_t) o.batch * 512;
+                        shared_kv_cells = std::min<int64_t>((int64_t) (o.batch + 1) * o.max_context,
+                                                            std::max<int64_t>(shared_kv_cells, kqp_min_cells));
+                    }
                 }
                 const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
                 const int64_t hi0_eff = hi0 < 0 ? g.n_layers : hi0;
@@ -23806,6 +23815,7 @@ int main(int argc, char** argv) {
         // A cancelled server-side reservation may never send BGEN. Bound the hold by both completed
         // windows and wall time: a stalled pipeline cannot count windows to expire its own hold.
         int64_t co_windows = 0;
+        bool wait_for_follower = false;
         auto co_held = [&](int b) {
             BSlot& sl = bs[(size_t) b];
             if (sl.co_pending && (!sl.cached || co_windows >= sl.co_until_window || Clock::now() >= sl.co_until_time))
@@ -27842,7 +27852,11 @@ int main(int argc, char** argv) {
                         if (s.co_pending && !s.active && s.cached) { co_wait = true; break; }
                 }
 #endif
-                if (!(co_wait ? try_next_line_wait(line, 15) : try_next_line(line))) {
+                // The control reader sends BGEN after consuming BADM. Give it
+                // one handoff per admission to avoid capturing transient graphs.
+                // A cancelled reservation cannot stall subsequent decode windows.
+                const bool handoff = std::exchange(wait_for_follower, false);
+                if (!(co_wait || handoff ? try_next_line_wait(line, co_wait ? 15 : 4) : try_next_line(line))) {
                     if (!(piped ? pump(true) : batch_step())) return 1;
                     continue;
                 }
@@ -27949,6 +27963,10 @@ int main(int argc, char** argv) {
                     continue;
                 }
                 admit_slot = (int) b;
+                if (hot_prefix && bs[(size_t) b].co_pending)
+                    wait_for_follower = std::count_if(bs.begin(), bs.end(), [](const BSlot& s) {
+                        return s.co_pending && s.cached;
+                    }) > 1;
                 bs[(size_t) b].co_pending = false; // this BGEN consumes the protected co-read, if any
                 admit_max_new = mn;
                 adm_drain_ms = line_drain_ms;
@@ -27967,7 +27985,13 @@ int main(int argc, char** argv) {
             if (line == "QUIT") {
                 if (piped) (void) pmtp_settle();
                 flush_pending_shared_kv_releases(true);
-                if (hot_prefix) hot_prefix->evict(INT64_MAX);
+                if (hot_prefix) {
+                    // Retire all remaining owners before reporting the live page count.
+                    if (cudaDeviceSynchronize() != cudaSuccess) return 1;
+                    hot_prefix->evict(INT64_MAX);
+                    for (int b = 0; b < (int) bs.size(); ++b) release_slot_shared_kv(b);
+                    release_main_shared_kv();
+                }
                 if (ss.shared_kv && ss.shared_kv->arena) {
                     const auto st_info = ss.shared_kv->arena->stats();
                     std::fprintf(stderr, "strata serve: shared KV pool stats: peak_pages=%lld/%lld (%.1f%%), used=%lld, allocs=%llu, frees=%llu, cow_copies=%llu, prefix_shares=%llu (%llu pages shared), evicts=%llu (%llu pages)\n",
@@ -28446,6 +28470,7 @@ int main(int argc, char** argv) {
                     live_ok = true;
                     live_hold.clear();
                     if (nan_flush) {
+                        if (hot_prefix) hot_prefix->evict(INT64_MAX);
                         nan_flush = false;
                         const size_t n_parked = conversations.clear() + spill_clear();   // (the SSD tier's and the writer's too)
                         std::fprintf(stderr, "strata serve: after non-finite logits (#879): the restored session "
@@ -30629,7 +30654,7 @@ int main(int argc, char** argv) {
             // adapter requests never enter this namespace. The arithmetic profile
             // names the chunked prefill path, never a sequential decode snapshot.
             const bool can_share = hot_prefix && req_cache_prompt && req_ckpt && req_imgs.empty() && !geni &&
-                                   req_hold_use == 0 && req_pipe < 0 && n > 256 && !req_pcie_set;
+                                   req_hold_use == 0 && req_pipe < 0 && n > 256 && !req_pcie_set && mrope_identity;
             const strata::core::PrefixProfile profile{&wt, 0, want_cvec_key, o.prefill_chunk};
             if (can_share) {
                 std::string why;
@@ -32275,8 +32300,10 @@ int main(int argc, char** argv) {
                             return false;
                         }
                     }
-                    if (hot_cohort)
+                    if (hot_cohort) {
+                        wait_for_follower = true;
                         std::fprintf(stderr, "strata batch: cold prefix reused=%lld\n", (long long) co_lcp_cut * (long long) used.size());
+                    }
                     std::fprintf(stderr, "strata batch: co-read: %zu more prompt(s) read in the same pass as this request's %lld tokens "
                                          "(%.0f ms%s)\n", used.size(), (long long) segs[0].n,
                                  std::chrono::duration<double, std::milli>(Clock::now() - tco).count(),
@@ -33604,7 +33631,7 @@ int main(int argc, char** argv) {
                 err.clear();
                 const bool sb_needs_part = (hot_cohort || strata::prefill::suffix_batch_enabled()) && !co_set.empty() && !co_suffix_done &&
                                            admit_slot >= 0 && req_imgs.empty() && !(co_lcp_cut > 0 && to <= co_lcp_cut);
-                const bool win = !sb_needs_part && windows_ok(at, to);
+                const bool win = !hot_cohort && !sb_needs_part && windows_ok(at, to);
                 if (win && !refill(err)) {
                     exit_if_gpu_fatal(err);
                     std::printf("ERR refilling a lent slot failed: %s\n", err.c_str());

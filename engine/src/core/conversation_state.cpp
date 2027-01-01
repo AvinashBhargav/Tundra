@@ -213,7 +213,7 @@ class QsaPrefixCache final : public FamilyCacheAdapter {
         if (!ss.shared_kv || ss.shared_kv->arena != arena ||
             !checkpoint_targets(ss, geometry, slot.node.tokens.size(), z, error) || bytes(ss, z) != stride)
             return fail(error, "incompatible prefix layout");
-        if (!sync(error) || !prepare_deferred(save ? &ss : nullptr, save ? nullptr : &ss, error)) return false;
+        if (!prepare_deferred(save ? &ss : nullptr, save ? nullptr : &ss, error)) return false;
         cudaError_t status = cudaSuccess;
         size_t offset = 0;
         auto move = [&](void* live, size_t n) {
@@ -272,8 +272,12 @@ public:
                 int64_t end, std::string& error) override {
         if (end < 2 || end >= (int64_t) ids.size() || !ss.shared_kv || ss.shared_kv->arena != arena)
             return fail(error, "invalid prefix source");
+        if (!sync(error)) return false;
         auto& s = oldest();
-        drop(s);
+        {
+            std::lock_guard<std::mutex> lock(arena->mu);
+            drop(s);
+        }
         const auto ticket = s.node.epoch.generation;
         s.node.tokens.assign(ids.begin(), ids.begin() + end);
         s.node.profile = key;
@@ -288,6 +292,7 @@ public:
             }
         }
         if (!s.node.epoch.publish(ticket, transfer(s, ss, true, error))) {
+            std::lock_guard<std::mutex> lock(arena->mu);
             drop(s);
             return false;
         }
@@ -308,7 +313,8 @@ public:
             }
         }
         if (!hit) return 0;
-        if (!ss.shared_kv || ss.shared_kv->arena != arena) return -1;
+        // A pending page-table upload may still be reading the pinned host rows.
+        if (!ss.shared_kv || ss.shared_kv->arena != arena || !sync(error)) return -1;
         auto& b = *ss.shared_kv;
         {
             std::lock_guard<std::mutex> lock(arena->mu);

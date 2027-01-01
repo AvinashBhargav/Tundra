@@ -61,6 +61,30 @@ class CoalesceColdOnlyTests(unittest.TestCase):
         server.COALESCE_TOKENS = self._old_tok
         server.COALESCE_MIN_REQS = self._old_min
 
+    def test_prefix_burst_reserves_matching_public_waiters_only(self):
+        e = _make_coalesce_engine()
+        lead = list(range(260))
+        e.waiting = 3
+        # Cancellation, a private request (no public ids) and a difference
+        # inside the first 256 tokens all prevent reservation.
+        cancelled = _queue_follower(e, lead)
+        cancelled.set()
+        _queue_follower(e, lead)
+        e.wait_lens[-1][3] = None
+        _queue_follower(e, lead[:255] + [0, 1, 2])
+        for record in e.wait_lens:
+            record.append(False)
+        req = threading.Event()
+        self.assertFalse(e._prefix_cohort(req, lead))
+        follower = _queue_follower(e, lead[:256] + [99])
+        e.wait_lens[-1].append(False)
+        self.assertTrue(e._prefix_cohort(req, lead))
+        e.slot_busy[0] = True
+        e._coalesce(req, lead, prefix_only=True)
+        self.assertEqual(e.slot_claims, {1})
+        self.assertEqual(follower._strata_preslot, 1)
+        self.assertEqual(e.sent, ["BCO 1 " + ",".join(map(str, lead[:256] + [99]))])
+
     def test_default_off_matches_unconditional_coalesce(self):
         for val in (None, "0", "off", "false"):
             e = _make_coalesce_engine(4)
