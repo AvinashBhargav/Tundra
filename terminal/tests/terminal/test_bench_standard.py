@@ -206,6 +206,30 @@ class StandardBase(unittest.TestCase):
         return next(s for s in doc["summaries"] if s["phase"] == phase and s["case_id"] == case and s["metric"] == metric)
 
 
+class QuantizationTests(unittest.TestCase):
+    def test_main_shard_sets_quant_without_dropping_sidecar_hashes(self):
+        with tempfile.TemporaryDirectory() as folder:
+            paths = [Path(folder) / name for name in (
+                "Qwen4-35B-A3B-ngram-IQ4_NL.gguf", "dflash2-q4_0-sel4.pack", "mmproj-F16.gguf",
+                "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf")]
+            for path in paths:
+                path.write_bytes(b"weights")
+            files = bench_facts.model_files_from([str(p) for p in paths])
+            for props, declared, expected in (({}, {}, "IQ3_XXS"), ({"model_path": str(paths[-1])}, {}, "IQ3_XXS"),
+                                              ({}, {"quantization": "custom"}, "custom")):
+                report = bench_facts.model(bench_facts.Why(), props=props, status={}, files=files,
+                                           declared=declared, log=lambda _: None)
+                self.assertEqual(report["quantization"], expected)
+                self.assertEqual({row["path"] for row in report["files"]}, {p.name for p in paths})
+
+    def test_quant_names(self):
+        sidecars = ["model-ngram-IQ4_NL.gguf", "mmproj-F16.gguf", "dflash2-q4_0-sel4.pack"]
+        self.assertIsNone(bench_facts.detect_quantization(sidecars))
+        for quant in ("FROST3", "FROST3.5", "FROST4", "IQ4_NL", "UD-Q4_K_XL"):
+            name = f"Qwen4-35B-A3B-{quant}-00001-of-00002.gguf"
+            self.assertEqual(bench_facts.detect_quantization(sidecars + [name]), quant)
+
+
 class FixtureTests(unittest.TestCase):
     def test_bundle_follows_the_protocol_tables(self):
         corpus = bs.load_corpus()

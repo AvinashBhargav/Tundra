@@ -512,7 +512,8 @@ def software(why: Why, machine: dict, *, engine_version: str | None, build_optio
 
 
 # ------------------------------------------------------------------------------------------------------------ model
-QUANT = re.compile(r"(?i)(?:^|[-_.])((?:UD-)?(?:IQ\d_[A-Z]+|Q\d_[A-Z0-9_]+|Q\d_K(?:_[A-Z]+)?|IQ\d_?[A-Z]*|BF16|F16|NVFP4|Q\d))(?=[-_.]|$)")
+QUANT = re.compile(r"(?i)(?:^|[-_.])((?:UD-)?(?:FROST(?:3(?:\.5)?|4)|IQ\d_[A-Z]+|Q\d_[A-Z0-9_]+|Q\d_K(?:_[A-Z]+)?|IQ\d_?[A-Z]*|BF16|F16|NVFP4|Q\d))(?=[-_.]|$)")
+SIDECAR = re.compile(r"(?i)(?:^|[-_.])(?:ngram|mmproj|dflash\d*|draft|engram)(?=[-_.]|$)")
 SHARD = re.compile(r"^(.*)-(\d{5})-of-(\d{5})(\.gguf)$")
 
 
@@ -539,6 +540,8 @@ def model_files_from(paths: list[str]) -> list[Path]:
 
 def detect_quantization(names: list[str]) -> str | None:
     for name in names:
+        if SIDECAR.search(name):
+            continue
         match = QUANT.search(name)
         if match:
             return match.group(1).upper()
@@ -551,7 +554,10 @@ def model(why: Why, *, props: dict, status: dict, files: list[Path], declared: d
     for index, path in enumerate(files):
         log(f"hashing model file {index + 1}/{len(files)}: {path.name}")
         rows.append({"path": path.name, "sha256": sha256_file(path)})
-    quant = declared.get("quantization") or detect_quantization([p.name for p in files] + [str(served or "")])
+    # Hash every input, but infer the quant from the server's main weights.
+    primary = base_if_path(props.get("model_path"))
+    names = [primary] if isinstance(primary, str) and primary.lower().endswith(MODEL_SUFFIXES) else [p.name for p in files]
+    quant = declared.get("quantization") or detect_quantization([*names, str(served or "")])
     block = {"id": str(served) if served else None,
              "revision": declared.get("model_revision"), "source_revision": declared.get("source_revision"),
              "quantization": quant, "files": rows or None, "tokenizer_revision": declared.get("tokenizer_revision"),
