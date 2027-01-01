@@ -181,7 +181,7 @@ bool conversation_session_sizes(const ModelGeometry& g, const SessionState& ss, 
 }
 
 namespace {
-class QsaPrefixCache final : public FamilyCacheAdapter {
+class QsaPrefixCache final : public QsaCacheAdapter {
     const ModelGeometry& geometry;
     std::shared_ptr<SharedKvArena> arena;
     struct Slot {
@@ -267,7 +267,9 @@ public:
                      stride, 2 * aligned, (long long) page_size());
         return true;
     }
-    int64_t page_size() const override { return arena->page_size; }
+    FamilyCacheLayout layout() const override {
+        return family_cache_layout(CacheFamily::Qwen4, arena->page_size);
+    }
     bool freeze(SessionState& ss, const PrefixProfile& key, const std::vector<int64_t>& ids,
                 int64_t end, std::string& error) override {
         if (end < 2 || end >= (int64_t) ids.size() || !ss.shared_kv || ss.shared_kv->arena != arena)
@@ -338,7 +340,7 @@ public:
 };
 }  // namespace
 
-std::unique_ptr<FamilyCacheAdapter> make_qsa_prefix_cache(SessionState& ss, const ModelGeometry& g, uint64_t reserve) {
+std::unique_ptr<QsaCacheAdapter> make_qsa_prefix_cache(SessionState& ss, const ModelGeometry& g, uint64_t reserve) {
     if (!ss.shared_kv || !ss.shared_kv->arena || !ss.shared_kv->arena->idx_pooled_enabled) return {};
     auto cache = std::make_unique<QsaPrefixCache>(g, ss);
     if (!cache->allocate(ss, reserve)) {

@@ -22,6 +22,41 @@ void check(bool ok, const char* what) {
 
 int main() {
     std::printf("shared_kv_pool_test\n");
+    {
+        using namespace strata::memory;
+        static_assert(static_cast<uint32_t>(host_id(0)) == 0x80000000u);
+        static_assert(host_index(host_id(0)) == 0 && !device_page(host_id(0)));
+        static_assert(!host_page(kUnmappedId) && !host_page(kPageLoading));
+        static_assert(host_index(host_id(0x3fffffffu)) == 0x3fffffff && host_id(0x40000000u) == kUnmappedId);
+        static_assert(host_id(0x7fffffffu) == kUnmappedId && host_id(0x7ffffffeu) == kUnmappedId);
+        static_assert(has_backing(0, 1) && has_backing(host_id(0), 0) && !has_backing(kUnmappedId, 0));
+        SharedKvPageCore core;
+        core.init(3, 16);
+        int64_t active = 0;
+        std::string error;
+        int32_t table[] = {kUnmappedId, host_id(0)};
+        check(core.estimate_write_pages(table, 2, 0, 17) == -1 &&
+              !core.prepare_write(table, 2, active, 0, 17, error).ok &&
+              active == 0 && core.free_pages() == 3 && table[1] == host_id(0),
+              "pending page-in prevents a partial allocation or dirty append");
+        check(quartet_row(table, 0, 2) == kUnmappedId && quartet_row(table, 7, 2) == kUnmappedId,
+              "neither sentinel nor host block zero addresses a device row");
+        table[1] = kUnmappedId;
+        check(core.prepare_write(table, 2, active, 0, 17, error).ok && active == 2,
+              "unmapped pages can be allocated from the device pool");
+        core.release_from(table, active, 0);
+        check(core.free_pages() == 3 && table[0] == kUnmappedId, "release clears the tag");
+    }
+    {
+        constexpr auto muse = family_cache_layout(CacheFamily::MuseGlimmer, 16);
+        constexpr auto ds = family_cache_layout(CacheFamily::DeepSeekV41, 16);
+        static_assert(muse.page_cells == 512 && muse.planes[1].ring_cells == 2048 &&
+                      muse.planes[1].fork == ForkPolicy::Snapshot);
+        static_assert(ds.planes[0].ring_cells == 128 && ds.planes[2].row_alignment == 16);
+        static_assert(CacheStateKey{9, 8} != CacheStateKey{9, 40});
+        static_assert(family_cache_layout(CacheFamily::Qwen4, 16).page_cells == 16);
+        static_assert(family_cache_layout(CacheFamily::Mistral5Nano, 0).planes[0].fork == ForkPolicy::Snapshot);
+    }
     // A declined co-read may leave pinned page-table uploads on multiple stages.
     for (int fault : {-1, 0, 1, 2}) {
         std::string reason = "shared_kv_pool: out of physical pages";
@@ -51,10 +86,19 @@ int main() {
         check(prefix_cut(ids, ids, 4, 255) == 0, "do not coalesce short prefixes");
         auto chat = std::vector<int64_t>(2284, 42);
         chat[2232] = 99;
-        check(greedy_junctions(chat, 4, 99) == std::vector<int64_t>({256, 512, 1024, 2048, 2236}),
+        check(greedy_junctions(chat, 4, 99) == std::vector<int64_t>({256, 512, 1024, 2048, 2224}),
               "greedy boundaries are stable before the first user turn diverges");
         check(greedy_junctions(ids, 4, -1) == std::vector<int64_t>({256}),
               "unstructured greedy prompts have a stable first junction");
+        check(greedy_junctions(chat, 4, 99) == greedy_junctions(chat, 16, 99), "greedy cuts match across layouts");
+        PrefixNode turn;
+        turn.tokens.assign(chat.begin(), chat.begin() + 2224);
+        turn.profile = {&chat, 0, 0, 128, 2, true, greedy_turn_boundary(chat, 99)};
+        turn.epoch.ready = true;
+        auto other_turn = turn.profile;
+        other_turn.turn_boundary = 2240;
+        check(turn.matches(turn.profile, chat, 2224) && !turn.matches(other_turn, chat, 2224),
+              "an identical page cannot substitute a different deterministic turn cut");
         PrefixNode node;
         node.tokens.assign(256, 42);
         node.profile = {&ids, 0, 0, 128};

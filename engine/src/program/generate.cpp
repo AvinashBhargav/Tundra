@@ -7049,6 +7049,18 @@ int main(int argc, char** argv) {
         return 2;
     }
 #endif
+    // Select the process layout before resolving any KV budgets or shapes.
+    // The private solo path always keeps its original four-cell geometry.
+    if (o.serve && o.batch >= 2) {
+        const char* page = std::getenv("STRATA_SHARED_KV_PAGE_SIZE");
+        if (page && std::strcmp(page, "4") != 0) {
+            if (std::strcmp(page, "16") != 0 || multi_gpu || o.peer_device >= 0 || o.kv_resident > 0) {
+                std::fprintf(stderr, "strata generate: expected page size 4 or 16 (16 requires single-device shared KV)\n");
+                return 2;
+            }
+            strata::kernels::qsa_page_layout = strata::memory::PagedKvLayout::for_cells(16);
+        }
+    }
     const auto& kv_geometry = strata::core::kCompiledGeometry;
     const strata::memory::Placement placement{multi_gpu, o.peer_device >= 0, native_pack,
         nib::any_on(), o.prefill_head_alias, o.expert_cache, int(o.batch),
@@ -10440,6 +10452,11 @@ int main(int argc, char** argv) {
                                         o.kv_resident <= 0 && !strata::core::qsa_kv_elastic() && !split_same &&
                                         g.n_qsa_layers() > 0;
             int64_t shared_kv_cells = 0;
+            if (strata::kernels::qsa_page_layout.cells() == 16 &&
+                (!shared_kv_want || !strata::core::shared_kv_paged_index(g))) {
+                std::fprintf(stderr, "strata generate: page size 16 requires the native CUDA shared KV and index pools\n");
+                return 2;
+            }
             if (shared_kv_want) {
                 const int64_t env_cells = strata::core::shared_kv_pool_cells_env();
                 if (shared_budget.page) {
@@ -10448,7 +10465,7 @@ int main(int argc, char** argv) {
                     layout.arena->idx_pooled_enabled = strata::core::shared_kv_paged_index(g);
                     auto budget = shared_budget;
                     if (layout.arena->idx_pooled_enabled)
-                        budget.page += g.n_qsa_layers() * g.idx_key_dim * sizeof(float);
+                        budget.page += g.n_qsa_layers() * g.idx_key_dim * sizeof(float) * (budget.granularity / g.idx_block);
                     budget.pending += strata::core::session_bytes(g, o.max_context, K, 0, hi0, &layout);
                     strata::core::QsaState rope_owner{};
                     layout.share_rope_from = &rope_owner;
@@ -10479,6 +10496,10 @@ int main(int argc, char** argv) {
                 auto a0 = strata::core::shared_kv_create_arena(g, q0_n, 0, shared_kv_cells,
                                                                strata::core::qsa_kv_format_configured(),
                                                                strata::core::qsa_kv_rot_configured(), primary_device, skv_err);
+                if (!a0 && strata::kernels::qsa_page_layout.cells() == 16) {
+                    std::fprintf(stderr, "strata generate: cannot allocate v2 pool (%s)\n", skv_err.c_str());
+                    return 2;
+                }
                 if (!a0) {
                     std::fprintf(stderr, "strata generate: WARNING: STRATA_SHARED_KV_POOL=1 disabled (%s)\n", skv_err.c_str());
                 } else {
@@ -10487,6 +10508,9 @@ int main(int argc, char** argv) {
                                  (long long) o.batch * o.max_context, (long long) (a0->total_pages * a0->page_size),
                                  (long long) a0->page_size, (int) a0->idx_pooled_enabled,
                                  (double) a0->device_bytes / 1048576.0, (long long) env_cells);
+                    std::fprintf(stderr, "strata generate: shared KV layout=v%d table_bytes_per_sequence=%llu\n",
+                                 (int) strata::kernels::qsa_page_layout.version,
+                                 (unsigned long long) ((o.max_context + a0->page_size - 1) / a0->page_size) * sizeof(int32_t));
                     shared_kv_arenas.push_back(std::move(a0));
                     for (size_t si = 0; si < stages.size(); ++si) {
                         const int64_t q_lo = stages[si]->lb / I, q_hi = stages[si]->le / I;
@@ -22620,7 +22644,7 @@ int main(int argc, char** argv) {
         // conversation's next turn in the slot that holds it (the request path, below) where they draft - STRATA_PIPED_MTP
         // with the deferred commit, whose windows leave an idle slot's state alone.  INFO says so (slot_read=1) and the
         // server then asks for it.
-        std::unique_ptr<strata::core::FamilyCacheAdapter> hot_prefix;
+        std::unique_ptr<strata::core::QsaCacheAdapter> hot_prefix;
         // BCO has no image, adapter, drafter or client metadata. Share only
         // ordinary public text on the fixed, single-model worker.
         if (o.batch >= 2 && o.prompt_cache > 0 && stages.empty() && !multi_gpu && o.peer_device < 0 &&
@@ -27992,6 +28016,11 @@ int main(int argc, char** argv) {
                 }
                 if (ss.shared_kv && ss.shared_kv->arena) {
                     const auto st_info = ss.shared_kv->arena->stats();
+                    const auto& arena = *ss.shared_kv->arena;
+                    uint64_t stride = arena.idx_page_bytes;
+                    for (int i = 0; i < arena.n_arrays; ++i) stride += arena.array_page_bytes[i];
+                    std::fprintf(stderr, "strata serve: shared KV cow_bytes=%llu\n",
+                                 (unsigned long long) st_info.cow_page_copies * stride * arena.n_qsa_layers);
                     std::fprintf(stderr, "strata serve: shared KV pool stats: peak_pages=%lld/%lld (%.1f%%), used=%lld, allocs=%llu, frees=%llu, cow_copies=%llu, prefix_shares=%llu (%llu pages shared), evicts=%llu (%llu pages)\n",
                                  (long long) st_info.peak_used_pages, (long long) st_info.total_pages,
                                  st_info.total_pages > 0 ? 100.0 * (double) st_info.peak_used_pages / (double) st_info.total_pages : 0.0,
@@ -30655,7 +30684,9 @@ int main(int argc, char** argv) {
                                    req_hold_use == 0 && req_pipe < 0 && n > 256 && !req_pcie_set && mrope_identity;
             const bool fixed_cuts = hot_prefix && req_temperature <= 0.0f && req_imgs.empty() && !geni &&
                                     req_pipe < 0 && !req_pcie_set && mrope_identity;
-            const strata::core::PrefixProfile profile{&wt, 0, want_cvec_key, o.prefill_chunk, 1, fixed_cuts};
+            const strata::core::PrefixProfile profile{&wt, 0, want_cvec_key, o.prefill_chunk,
+                                                       (int) strata::kernels::qsa_page_layout.version, fixed_cuts,
+                                                       fixed_cuts ? strata::core::greedy_turn_boundary(ids, o.turn_token) : 0};
             if (can_share) {
                 std::string why;
                 const auto hit = hot_prefix->attach(active_ss(0), profile, ids, resume, n - 1, why);

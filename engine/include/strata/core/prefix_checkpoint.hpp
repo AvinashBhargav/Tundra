@@ -1,5 +1,6 @@
 #pragma once
 
+#include "strata/core/family_cache.hpp"
 #include "strata/core/shared_kv_plan.hpp"
 
 #include <array>
@@ -16,6 +17,9 @@ struct PrefixProfile {
     int64_t chunk = 0;
     int layout = 1;
     bool deterministic = false;
+    // A turn can start just beyond the last complete page. In that case
+    // matching token IDs alone cannot establish identical reduction cuts.
+    int64_t turn_boundary = 0;
     bool operator==(const PrefixProfile&) const = default;
 };
 
@@ -27,10 +31,13 @@ inline int64_t prefix_cut(const std::vector<int64_t>& lead, const std::vector<in
     return i >= 256 && page > 0 ? i / page * page : 0;
 }
 
-// Greedy continuations must see the same reduction boundaries even when
-// no peer arrives. Use a logarithmic set of page-aligned junctions for
-// unstructured text, plus the first long chat turn's opening page. A
-// junction depends only on the prefix, never on a follower's suffix.
+// Both page versions must split a greedy prompt at the same positions.
+inline int64_t greedy_turn_boundary(const std::vector<int64_t>& ids, int64_t turn_token) {
+    if (turn_token < 0 || ids.size() <= 256) return 0;
+    const auto next = std::find(ids.begin() + 256, ids.end() - 1, turn_token);
+    return next == ids.end() - 1 ? 0 : (next - ids.begin()) / 16 * 16;
+}
+
 inline std::vector<int64_t> greedy_junctions(const std::vector<int64_t>& ids, int64_t page,
                                              int64_t turn_token) {
     std::vector<int64_t> cuts;
@@ -40,13 +47,8 @@ inline std::vector<int64_t> greedy_junctions(const std::vector<int64_t>& ids, in
         if (pos % page == 0) cuts.push_back(pos);
         if (pos > limit / 2) break;
     }
-    if (turn_token >= 0) {
-        const auto next = std::find(ids.begin() + 256, ids.end() - 1, turn_token);
-        if (next != ids.end() - 1) {
-            const int64_t end = ((next - ids.begin()) / page + 1) * page;
-            if (end <= limit) cuts.push_back(end);
-        }
-    }
+    const auto end = greedy_turn_boundary(ids, turn_token);
+    if (end && end % page == 0 && std::find(cuts.begin(), cuts.end(), end) == cuts.end()) cuts.push_back(end);
     return cuts;
 }
 
@@ -103,18 +105,21 @@ struct SessionState;
 
 // All calls run on the serving thread between GPU windows. The family owns
 // page mappings, the recurrent layout, and publication after the device fence.
+template<class Sequence>
 class FamilyCacheAdapter {
 public:
     virtual ~FamilyCacheAdapter() = default;
-    virtual int64_t page_size() const = 0;
-    virtual bool freeze(SessionState&, const PrefixProfile&, const std::vector<int64_t>&,
+    virtual FamilyCacheLayout layout() const = 0;
+    int64_t page_size() const { return layout().page_cells; }
+    virtual bool freeze(Sequence&, const PrefixProfile&, const std::vector<int64_t>&,
                         int64_t end, std::string&) = 0;
-    virtual int64_t attach(SessionState&, const PrefixProfile&, const std::vector<int64_t>&,
+    virtual int64_t attach(Sequence&, const PrefixProfile&, const std::vector<int64_t>&,
                            int64_t after, int64_t limit, std::string&) = 0;
     virtual void evict(int64_t required_free) = 0;
 };
 
-std::unique_ptr<FamilyCacheAdapter> make_qsa_prefix_cache(SessionState&, const ModelGeometry&,
+using QsaCacheAdapter = FamilyCacheAdapter<SessionState>;
+std::unique_ptr<QsaCacheAdapter> make_qsa_prefix_cache(SessionState&, const ModelGeometry&,
                                                            uint64_t reserve_bytes);
 
 }  // namespace strata::core
