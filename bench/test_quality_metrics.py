@@ -260,6 +260,23 @@ class _MetricCases:
         self.assertEqual({g["name"]: g["passed"] for g in report["gates"]},
                          {"kld_mean": True, "cvar_1": False, "confident_flips": False})
 
+    def test_zero_flip_completions_and_confidence_gate(self):
+        ref = [[LN(9), 0], [1, 0], [6, 0], [6, 0], [6, 0]]
+        cand = [[0, 6], [0, 1], [0, 6], [6, 0], [6, 0]]
+        groups = ["a", "b", "a", "c", "c"]
+        got = qm.compare_logits(ref, cand, completion_ids=groups, use_numpy=self.use_numpy)
+        self.assertEqual(got["n_completions"], 3)
+        self.assertEqual(got["zero_flip_completion_rate"], 1 / 3)
+        self.assertEqual(got["confident_flips_p90"]["count"], 2)
+        for limit, expected in ((1, False), (2, True)):
+            report = qm.build_report(got, limits={"confident_flips_p90": limit})
+            self.assertEqual(report["passed"], expected)
+        filtered = qm.compare_logits(ref, cand, [None, 0, None, 0, 0], self.use_numpy, True, groups)
+        self.assertEqual(filtered["zero_flip_completion_rate"], 0.5)
+        for invalid in (groups[:-1], groups + ["d"], [None] * 5):
+            with self.assertRaises(ValueError):
+                qm.compare_logits(ref, cand, completion_ids=invalid)
+
 
 class MetricsPython(_MetricCases, unittest.TestCase):
     use_numpy = False
@@ -278,6 +295,21 @@ class _LddCases:
 
     def summary(self, h_ref, h_cand, unembed, top_k=None):
         return qm.ldd_metrics(h_ref, h_cand, unembed, top_k, use_numpy=self.use_numpy)
+
+    def test_equality_is_not_a_certificate(self):
+        # The reference winner is 1, but at equality a tie is resolved in favor of 0.
+        u = [[1.0], [0.0]]
+        edge = self.summary([[-1.0]], [[0.0]], u)
+        self.assertEqual(edge["max"], 1.0)
+        self.assertFalse(edge["guarantee"])
+        for limit in (1.0, 2.0):
+            report = qm.build_report(ldd=edge, limits={"ldd": limit})
+            self.assertFalse(report["passed"])
+            self.assertTrue(report["gates"][0]["within_limit"])
+            self.assertIn("every rival (exact)", qm.render_text(report))
+        inside = self.summary([[-1.0]], [[-0.5]], u)
+        self.assertTrue(qm.build_report(ldd=inside, limits={"ldd": 0.5})["passed"])
+        self.assertFalse(qm.build_report(ldd=inside, limits={"ldd": 0.49})["passed"])
 
     def test_radius_by_hand(self):
         # z = (2, 1, -2): the winner is token 0. Token 1 ties it at distance 1 / sqrt(2), token 2 at distance 2.
@@ -317,7 +349,7 @@ class _LddCases:
             self.assertNotEqual(argmax(z_out), a)
             got = self.summary([h_ref, h_ref], [inside, outside], unembed)
             self.assertEqual((got["frac_lt_1"], got["frac_ge_1"], got["guarantee"], got["rho_mode"]),
-                             (0.5, 0.5, True, "exact"))
+                             (0.5, 0.5, False, "exact"))
             self.assertAlmostEqual(got["max"], 1.01, places=9)
             self.assertAlmostEqual(got["mean"], 1.0, places=9)
 
@@ -344,15 +376,18 @@ class _LddCases:
         h_cand = [h + 0.7 * s for h, s in zip(h_ref, step)]
         exact = self.summary([h_ref], [h_cand], unembed)
         top1 = self.summary([h_ref], [h_cand], unembed, top_k=1)
-        self.assertEqual((exact["rho_mode"], exact["top_k"], exact["guarantee"]), ("exact", None, True))
+        self.assertEqual((exact["rho_mode"], exact["top_k"], exact["guarantee"]), ("exact", None, False))
         self.assertEqual((top1["rho_mode"], top1["top_k"], top1["guarantee"]), ("top_k", 1, False))
         self.assertAlmostEqual(exact["max"], 0.7 / near, places=12)      # 1.395: a flip is possible
         self.assertAlmostEqual(top1["max"], 0.7, places=12)              # the subset missed the near rival
         self.assertEqual((exact["frac_ge_1"], top1["frac_ge_1"]), (1.0, 0.0))
         self.assertEqual(argmax([dot(u, h_cand) for u in unembed]), 2)   # and the token did flip
+        report = qm.build_report(ldd=top1, limits={"ldd": 1.0})
+        self.assertFalse(report["passed"])
+        self.assertTrue(report["gates"][0]["within_limit"])
         # A subset that holds every rival is the exact radius again.
         full = self.summary([h_ref], [h_cand], unembed, top_k=2)
-        self.assertEqual((full["rho_mode"], full["top_k"], full["guarantee"]), ("exact", None, True))
+        self.assertEqual((full["rho_mode"], full["top_k"], full["guarantee"]), ("exact", None, False))
         self.assertAlmostEqual(full["max"], exact["max"], places=12)
         with self.assertRaises(ValueError):
             self.summary([h_ref], [h_cand], unembed, top_k=0)
@@ -807,6 +842,32 @@ class CommandLine(unittest.TestCase):
         self.assertEqual(dnll["n"], 2)
         self.assertAlmostEqual(dnll["mean"], 0.0, places=6)
 
+    def test_grouped_cli_and_p90(self):
+        write_raw(self.dir / "r", [[4, 0], [0, 1], [2, 0]])
+        write_raw(self.dir / "c", [[0, 4], [0, 1], [2, 0]])
+        (self.dir / "ids").write_text("[10, 10, 20]")
+        args = ("--ref", self.dir / "r", "--cand", self.dir / "c", "--vocab", 2,
+                "--completion-ids", self.dir / "ids", "--max-confident-flips-p90")
+        code, out, _ = run_cli(*args, 0)
+        self.assertEqual(code, 1)
+        self.assertIn("Zero-Flip Completion Rate", out)
+        self.assertIn("50.000%", out)
+        self.assertEqual(run_cli(*args, 1)[0], 0)
+
+    def test_top_k_flip_fails_despite_small_maximum(self):
+        width = math.hypot(2, 0.9)
+        write_npy(self.dir / "u.npy", [[2., 0.], [1., 0.], [0., 0.9]], "<f8")
+        write_npy(self.dir / "r.npy", [[1., 1.]], "<f8")
+        write_npy(self.dir / "c.npy", [[1 - 1.4 / width, 1 + 0.63 / width]], "<f8")
+        code, _, _ = run_cli("--h-ref", self.dir / "r.npy", "--h-cand", self.dir / "c.npy",
+                             "--unembed", self.dir / "u.npy", "--ldd-top-k", 1, "--max-ldd", 1,
+                             "--json", self.dir / "report.json")
+        self.assertEqual(code, 1)
+        result = json.loads((self.dir / "report.json").read_text())
+        self.assertAlmostEqual(result["ldd"]["max"], 0.7)
+        self.assertFalse(result["passed"])
+        self.assertFalse(result["gates"][0]["certified"])
+
     def test_ldd_gate(self):
         unembed, h_ref = [[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0]], [2.0, 1.0]
         rho, step = 1.0 / math.sqrt(2.0), [-1.0 / math.sqrt(2.0), 1.0 / math.sqrt(2.0)]
@@ -842,8 +903,9 @@ class CommandLine(unittest.TestCase):
                                  "--unembed", self.dir / "wide.npy")[0], 2)
         # Logits and LDD in one run: both parts are in the report.
         code, _, _ = run_cli(*self.pair, *base, "--h-cand", self.dir / "in.npy", "--max-confident-flips", 10)
-        self.assertEqual(code, 0)
+        self.assertEqual(code, 1)  # The logit dumps contradict preservation of the top token.
         report = json.loads(out_path.read_text(encoding="utf-8"))
+        self.assertFalse(next(g for g in report["gates"] if g["name"] == "ldd")["passed"])
         self.assertEqual(sorted(g["name"] for g in report["gates"]), ["confident_flips", "ldd"])
 
     def test_as_a_script_and_as_a_tundra_bench_mode(self):

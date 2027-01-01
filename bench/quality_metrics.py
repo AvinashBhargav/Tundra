@@ -182,12 +182,14 @@ def _score_row_np(z_ref, z_cand, target):
 
 # ---------------------------------------------------------------- a whole dump
 
-def compare_logits(ref_rows, cand_rows, targets=None, use_numpy=None, targets_only=False):
+def compare_logits(ref_rows, cand_rows, targets=None, use_numpy=None, targets_only=False, completion_ids=None):
     """Score two streams of full-vocabulary logit rows, position by position.
 
     ref_rows and cand_rows yield one row of logits per position. targets is an
     optional sequence with the real next token of each position, or None for a
     position that has none. With targets_only, positions without one are left out.
+    Optional completion_ids group rows by answer, before targets_only filtering.
+    Only completions with scored rows count toward the zero-flip rate.
     A row with a NaN or a +inf is counted in invalid_rows and not scored.
     Raises ValueError when the streams do not line up."""
     def triples():
@@ -201,13 +203,19 @@ def compare_logits(ref_rows, cand_rows, targets=None, use_numpy=None, targets_on
             yield z_ref, z_cand, target
         if given is not None and next(given, _MISSING) is not _MISSING:
             raise ValueError("more target tokens than rows")
-    return _compare(triples(), use_numpy, targets_only)
+    return _compare(triples(), use_numpy, targets_only, completion_ids)
 
 
-def _compare(triples, use_numpy, targets_only):
+def _compare(triples, use_numpy, targets_only, completion_ids):
     score = _score_row_np if _want_numpy(use_numpy) else _score_row_py
     rows, invalid, vocab = [], 0, None
+    groups = iter(completion_ids) if completion_ids is not None else None
+    flipped = {}
     for index, (z_ref, z_cand, target) in enumerate(triples):
+        if groups is not None:
+            group = next(groups, _MISSING)
+            if type(group) not in (int, str):
+                raise ValueError("row %d: expected a string or integer completion ID" % index)
         if vocab is None:
             vocab = len(z_ref)
         if len(z_ref) != vocab or len(z_cand) != vocab or vocab < 2:
@@ -222,7 +230,15 @@ def _compare(triples, use_numpy, targets_only):
             invalid += 1
         else:
             rows.append(row)
-    return _summarize(rows, invalid, vocab)
+            if groups is not None:
+                flipped[group] = flipped.get(group, False) or row[2]
+    if groups is not None and next(groups, _MISSING) is not _MISSING:
+        raise ValueError("more completion IDs than rows")
+    out = _summarize(rows, invalid, vocab)
+    if flipped:
+        out["n_completions"] = len(flipped)
+        out["zero_flip_completion_rate"] = sum(not f for f in flipped.values()) / len(flipped)
+    return out
 
 
 def _summarize(rows, invalid, vocab):
@@ -388,11 +404,13 @@ def ldd_metrics(h_ref, h_cand, unembed, top_k=None, use_numpy=None):
     Matrix. rho is taken over every other token (exact), or with top_k over the
     top_k tokens with the highest reference logits only. The subset can only make
     rho larger, so its LDD is a lower bound and proves nothing: the result then
-    says guarantee False."""
+    says guarantee False. An exact radius certifies preservation only when
+    all rows are valid and strictly inside the boundary."""
     tokens, degenerate, used_k = _ldd_tokens(h_ref, h_cand, unembed, top_k, use_numpy)
     good = [t[0] for t in tokens if t[0] == t[0]]
     out = {"n_tokens": len(good), "invalid_rows": len(tokens) - len(good), "vocab": len(unembed),
-           "rho_mode": "exact" if used_k is None else "top_k", "top_k": used_k, "guarantee": used_k is None,
+           "rho_mode": "exact" if used_k is None else "top_k", "top_k": used_k, "guarantee": (
+               used_k is None and bool(good) and len(good) == len(tokens) and max(good) < 1.0),
            "degenerate_pairs": degenerate}
     if good:
         below = sum(1 for v in good if v < 1.0)
@@ -691,7 +709,7 @@ def load_logits(path, fmt="auto", vocab=None):
     return LogitDump(path, fmt, Matrix(path, start, len(positions), size, "<f4"), tokens, positions, meta)
 
 
-def compare_dumps(ref, cand, use_numpy=None, targets_only=False):
+def compare_dumps(ref, cand, use_numpy=None, targets_only=False, completion_ids=None):
     """compare_logits for two LogitDump objects, after checking that they read the same tokens."""
     if ref.tokens is not None and cand.tokens is not None and (ref.tokens, ref.positions) != (cand.tokens, cand.positions):
         raise ValueError("the two dumps were made from different tokens or keep different positions")
@@ -703,7 +721,7 @@ def compare_dumps(ref, cand, use_numpy=None, targets_only=False):
             if None not in (one[1], two[1]) and one[1] != two[1]:
                 raise ValueError("row %d: the two dumps name different next tokens" % index)
             yield one[0], two[0], one[1] if one[1] is not None else two[1]
-    return _compare(triples(), use_numpy, targets_only)
+    return _compare(triples(), use_numpy, targets_only, completion_ids)
 
 
 def read_targets(path):
@@ -726,6 +744,7 @@ GATES = (("tv_mean", "TV mean", ("logits", "tv", "mean")),
          ("cvar_1", "CVaR 1%", ("logits", "cvar", "cvar_1")),
          ("cvar_10", "CVaR 10%", ("logits", "cvar", "cvar_10")),
          ("confident_flips", "confident flips (>= 1 nat)", ("logits", "confident_flips_1nat", "count")),
+         ("confident_flips_p90", "confident flips (p >= 0.90)", ("logits", "confident_flips_p90", "count")),
          ("kld_mean", "KLD mean", ("logits", "kld", "mean")),
          ("ldd", "LDD max", ("ldd", "max")))
 
@@ -745,8 +764,15 @@ def evaluate_gates(report, limits):
             continue      # nothing could be scored: the invalid_rows gate below fails the run
         if value is None:
             raise ValueError("a limit on %s was given, but it was not measured" % label)
-        gates.append({"name": key, "label": label, "value": value, "limit": limits[key],
-                      "passed": bool(value <= limits[key])})
+        within = bool(value <= limits[key])
+        gate = {"name": key, "label": label, "value": value, "limit": limits[key], "passed": within}
+        if key == "ldd":
+            # The numeric limit is inclusive. The certificate is strict and
+            # assumes a shared unembedding, so check measured logits too.
+            flips = (report.get("logits") or {}).get("top1", {}).get("flips", 0)
+            certified = report["ldd"]["guarantee"] and value < 1.0 and not flips
+            gate.update(within_limit=within, certified=certified, passed=within and certified)
+        gates.append(gate)
     invalid = sum((report.get(part) or {}).get("invalid_rows", 0) for part in ("logits", "ldd"))
     if invalid:
         gates.append({"name": "invalid_rows", "label": "rows with a NaN or an infinity", "value": invalid, "limit": 0,
@@ -761,9 +787,12 @@ def build_report(logits=None, ldd=None, limits=None, inputs=None, label="", use_
     if logits and logits.get("cvar") and logits["n_tokens"] < 100:
         report["notes"].append("only %d positions were scored: CVaR 1%% is the single worst position"
                                % logits["n_tokens"])
-    if ldd and not ldd["guarantee"]:
+    if ldd and ldd["rho_mode"] == "top_k":
         report["notes"].append("LDD used the top %d rivals only: it is a lower bound, and LDD < 1 proves nothing"
                                % ldd["top_k"])
+    if ldd and (limits or {}).get("ldd") is not None:
+        report["notes"].append("The LDD gate requires an exact maximum < 1, no observed top-1 flips "
+                               "and a maximum at or below the requested limit.")
     if ldd and ldd["degenerate_pairs"]:
         report["notes"].append("%d rival rows equal the winner's output row and were skipped" % ldd["degenerate_pairs"])
     report["gates"] = evaluate_gates(report, limits or {})
@@ -818,6 +847,9 @@ def _metric_rows(report):
             ("KLD mean", _num(kld["mean"]), "p99 %s, max %s" % (_num(kld["p99"]), _num(kld["max"]))),
             ("Largest logit difference", _num(lg["max_abs_logit_diff"]["max"]),
              "mean of the per-position largest %s" % _num(lg["max_abs_logit_diff"]["mean"]))]
+        if "zero_flip_completion_rate" in lg:
+            out.append(("Zero-Flip Completion Rate", _pct(lg["zero_flip_completion_rate"]),
+                        "%d completions" % lg["n_completions"]))
         if lg["cosine_similarity"]:
             out.append(("Cosine similarity mean", _num(lg["cosine_similarity"]["mean"]),
                         "min %s" % _num(lg["cosine_similarity"]["min"])))
@@ -829,7 +861,7 @@ def _metric_rows(report):
     elif lg:
         out.append(("Positions scored", "0", "%d rows not scored" % lg["invalid_rows"]))
     if ldd and "mean" in ldd:
-        mode = "every rival (exact)" if ldd["guarantee"] else "top %d rivals (lower bound)" % ldd["top_k"]
+        mode = "every rival (exact)" if ldd["rho_mode"] == "exact" else "top %d rivals (lower bound)" % ldd["top_k"]
         out += [("LDD mean", _num(ldd["mean"]), "p95 %s, p99 %s, max %s; %d positions, %s" % (
                     _num(ldd["p95"]), _num(ldd["p99"]), _num(ldd["max"]), ldd["n_tokens"], mode)),
                 ("LDD < 1", _pct(ldd["frac_lt_1"]), "LDD >= 1 at %s" % _pct(ldd["frac_ge_1"]))]
@@ -875,6 +907,8 @@ def parse_args(argv=None, prog=None):
                     help="format of both dumps (default: detect each one)")
     ap.add_argument("--vocab", type=int, metavar="V", help="vocabulary size, needed for raw float32 dumps")
     ap.add_argument("--targets", metavar="FILE", help="file with the real next token of every row, for dumps that carry none")
+    ap.add_argument("--completion-ids", metavar="FILE",
+                    help="JSON list of one integer or string ID per logit row for Zero-Flip Completion Rate")
     ap.add_argument("--targets-only", action="store_true",
                     help="score only the rows that have a next token, as the engine's --kld-eval does")
     ap.add_argument("--h-ref", metavar="FILE", help="LDD: [T, D] final hidden states of the reference (.npy or raw float32)")
@@ -891,9 +925,13 @@ def parse_args(argv=None, prog=None):
     ap.add_argument("--max-cvar10", type=float, metavar="X", help="fail when CVaR 10%% of the TV is above X")
     ap.add_argument("--max-confident-flips", type=int, metavar="N",
                     help="fail when more than N positions flip where the reference margin was at least 1 nat")
+    ap.add_argument("--max-confident-flips-p90", type=int, metavar="N",
+                    help="fail above N flips where the reference top token had probability >= 0.90")
     ap.add_argument("--max-kld-mean", type=float, metavar="X", help="fail when the mean KLD is above X")
-    ap.add_argument("--max-ldd", type=float, metavar="X", help="fail when the largest LDD is above X")
+    ap.add_argument("--max-ldd", type=float, metavar="X", help="require max LDD <= X, exact LDD < 1 and no observed flips")
     opts = ap.parse_args(argv)
+    if opts.completion_ids and not opts.ref:
+        ap.error("--completion-ids requires logit dumps")
     ldd = [opts.h_ref, opts.h_cand, opts.unembed]
     if bool(opts.ref) != bool(opts.cand) or (any(ldd) and not all(ldd)) or not (opts.ref or all(ldd)):
         ap.error("give --ref and --cand, or --h-ref, --h-cand and --unembed, or both sets")
@@ -905,6 +943,7 @@ def main(argv=None, prog=None):
     opts = parse_args(argv, prog)
     use_numpy = False if opts.no_numpy else None
     limits = {"tv_mean": opts.max_tv_mean, "cvar_1": opts.max_cvar1, "cvar_10": opts.max_cvar10,
+              "confident_flips_p90": opts.max_confident_flips_p90,
               "confident_flips": opts.max_confident_flips, "kld_mean": opts.max_kld_mean, "ldd": opts.max_ldd}
     try:
         logits = ldd = None
@@ -913,7 +952,13 @@ def main(argv=None, prog=None):
             ref, cand = (load_logits(p, opts.format, opts.vocab) for p in (opts.ref, opts.cand))
             if opts.targets:
                 ref.targets = read_targets(opts.targets)
-            logits = compare_dumps(ref, cand, use_numpy, opts.targets_only)
+            groups = None
+            if opts.completion_ids:
+                groups = json.loads(Path(opts.completion_ids).read_text(encoding="utf-8"))
+                if not isinstance(groups, list):
+                    raise ValueError("expected a JSON list of completion IDs")
+                inputs["completion_ids"] = {"path": opts.completion_ids, "format": "json", "rows": len(groups)}
+            logits = compare_dumps(ref, cand, use_numpy, opts.targets_only, groups)
             if not logits["n_tokens"] and not logits["invalid_rows"]:
                 raise ValueError("no position was scored")
             inputs.update(ref=ref.public(), cand=cand.public())
