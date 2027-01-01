@@ -141,6 +141,22 @@ while True:
         prompt_ids = [int(x) for x in parts[-1].split(",") if x]
         tag = prompt_ids[0] if prompt_ids else 0
 
+        if mode == "pressure" and tag not in solo_promoted:
+            solo_promoted.add(tag)
+            if tag == 99:
+                print("ERR pool_busy", flush=True)
+            else:
+                print("T 120", flush=True)
+                print("DONE 1 4 1.0 1.0 length 0 0 0", flush=True)
+                print(f"BADM {slot} 1", flush=True)
+                print(f"BDONE {slot} 1 preempted 1.0", flush=True)
+            continue
+        if mode == "pressure":
+            tok = 299 if tag == 99 else 121 if prompt_ids[-1] == 120 and int(parts[2]) == 1 else 999
+            print(f"T {tok}", flush=True)
+            print("DONE 1 4 1.0 1.0 stop 0 0 0", flush=True)
+            print(f"BADM {slot} 0", flush=True)
+            continue
         if mode == "exit_on_oom":
             print("PP 4096 8192 10 409.6", flush=True)
             print(f"ERR {err_msg}", flush=True)
@@ -236,6 +252,16 @@ class SharedKvErrRecoveryTest(unittest.TestCase):
         except (ValueError, server.EngineDied) as exc:
             return out, f"{type(exc).__name__}: {exc}"
         return out, None
+
+    def test_pool_busy_releases_claim_and_preemption_resumes_only_remaining_tokens(self) -> None:
+        eng = self._spawn_engine("pressure")
+        self.assertEqual(self._run_req(eng, [99, 1, 2, 3], 1), ([299], None))
+        # Simulate a peer keeping the server in batch mode.
+        eng.slot_busy[1] = True
+        eng.slot_claims.add(1)
+        self.assertEqual(self._run_req(eng, [20, 1, 2, 3], 2), ([120, 121], None))
+        self.assertEqual(eng.slot_claims, {1})
+        self.assertEqual(eng.slot_busy, [False, True])
 
     def test_exiting_on_pool_oom_trips_crash_loop_breaker(self) -> None:
         """Reproduces PR #9141: exiting on shared_kv_pool OOM trips CRASH_LOOP_MAX=3 -> 503."""
