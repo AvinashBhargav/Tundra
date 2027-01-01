@@ -220,6 +220,8 @@ struct Rank {
     Buffer<int> slot,src;
     Buffer<uint8_t> group,xa,ha,xq,hq;
     Buffer<Routes> routes;
+    Buffer<int> resident;
+    const uint8_t* cache_base{};
     strata::tp::Worker aux;
     void prepare(int device) {
         id=device;
@@ -259,14 +261,34 @@ struct Rank {
 
         finish();
     }
-    void routed(int l,int n,const int* ids,const float* prob,const float* scalar,cudaStream_t s) {
+    void routed(int l,int n,const float* logits,int* ids,float* prob,const float* scalar,cudaStream_t s) {
         const auto& w=layer[l];
         const auto& a=w.geom;
-        Routes* m=routes.ptr;
-        route<<<1,n*K,0,s>>>(ids,w.ptr.ptr,m,n*K);
-        check(cudaGetLastError(),"TP route");
-        native_expert_grouped(a,m->ptr,m->start,&m->count,m->dst,m->tok,n*K,n*K,
-                              xq.ptr,gu.ptr+2*n*F,parts.ptr,s);
+#ifdef STRATA_Q4_OPT
+        if(resident.ptr) {
+            // This scratch is shared with prefill and head selection, neither
+            // of which is active during a routed decode. Match resident_plan's
+            // counts[4], starts[cap+1], dst[cap], tok[cap], aligned pointers.
+            constexpr int cap=8*K,ptr_offset=(4+cap+1+2*cap+1)&~1;
+            static_assert(ptr_offset+4*cap+cap+1<=2048*K);
+            int* plan=slot.ptr;
+            route_and_plan_256x8(logits,ids,prob,n,resident.ptr,cache_base,w.ptr.ptr,0,plan,cap,s);
+            const auto* ptr=reinterpret_cast<const unsigned long long*>(plan+ptr_offset);
+            int* start=plan+4;
+            int* dst=start+cap+1;
+            native_expert_grouped(a,ptr,start,plan,dst,dst+cap,n*K,n*K,
+                                  xq.ptr,gu.ptr+2*n*F,parts.ptr,s);
+        } else
+#endif
+        {
+            if(!router_top10_variant(logits,n,E,K,ids,prob,s,1))
+                throw std::runtime_error("TP top-8 routing failed");
+            Routes* m=routes.ptr;
+            route<<<1,n*K,0,s>>>(ids,w.ptr.ptr,m,n*K);
+            check(cudaGetLastError(),"TP route");
+            native_expert_grouped(a,m->ptr,m->start,&m->count,m->dst,m->tok,n*K,n*K,
+                                  xq.ptr,gu.ptr+2*n*F,parts.ptr,s);
+        }
         join(s);
         native_moe_combine_multi_hits_gated(parts.ptr,prob,shared.ptr,scalar,result.ptr,H,K,n,s);
     }
@@ -277,6 +299,18 @@ void load_rank(int id,int device,const strata::GgufModel& model,Rank& rank,Exper
     local(decode_codebook(),device);
     local(prompt_codebook(),device);
     rank.prepare(device);
+#ifdef STRATA_Q4_OPT
+    if(!option("TUNDRA_TP_SPLIT_ROUTE") && route_and_plan_256x8_supported()) {
+        // The per-layer offset table maps expert ordinal to its verified
+        // local slot. The cache may use nonuniform offsets.
+        int ids[E];
+        for(int e=0;e<E;++e) ids[e]=e;
+        rank.resident.load(ids,E);
+        rank.cache_base=cache.device_slot(0);
+        local(rank.cache_base,device);
+        local(rank.resident.ptr,device);
+    }
+#endif
     std::string error;
     for(int l=0;l<Layers;++l) {
         auto& w=rank.layer[l];
@@ -321,7 +355,8 @@ void load_rank(int id,int device,const strata::GgufModel& model,Rank& rank,Exper
             local(ptr+a.up_off,device);
             local(ptr+a.down_off,device);
             w.batch.blob[e]=ptr;
-            pointers.push_back(reinterpret_cast<unsigned long long>(ptr));
+            pointers.push_back(rank.resident.ptr ? static_cast<unsigned long long>(ptr-rank.cache_base)
+                                                 : reinterpret_cast<unsigned long long>(ptr));
         }
         w.ptr.load(pointers.data(),E);
         local(w.ptr.ptr,device);

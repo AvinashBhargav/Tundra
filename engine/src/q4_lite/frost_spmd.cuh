@@ -292,8 +292,6 @@ struct Local {
             bf16_gemv_fp32_mmvf_multi(mix.ptr,H,w.router,scores,E,H,E,n,s);
             shared_gate<<<n,256,0,s>>>(scalar,mix.ptr,reinterpret_cast<const __nv_bfloat16*>(w.scalar));
         }
-        if(!router_top10_variant(scores,n,E,K,ids,prob,s,1))
-            throw std::runtime_error("TP top-8 routing failed");
-        r.routed(l,n,ids,prob,scalar,s);
+        r.routed(l,n,scores,ids,prob,scalar,s);
     }
 };
