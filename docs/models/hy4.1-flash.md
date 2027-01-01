@@ -12,7 +12,7 @@
 </p>
 <p align="center"><a href="../../README.md">← Back to Tundra</a> · <a href="../RESEARCH.md">Research Highlights</a> · <a href="../../README.md#models">All Models</a></p>
 
-## Serving in 0.3.1
+## Serving in 0.3.2
 
 Keep the Maya-S model and Engram table as separate downloads. The direct loader accepts the first Maya-S shard even when the second file has an independent Engram name. The FROST setup is specific to Qwen4. For a compatible dense adapter, start on one card with `bin/tundra serve --config hy41.json --lora adapters/domain.gguf:0.75`. Use an unmodified profile when testing multi-card speed. [Adapter and CPU placement guide](../SERVING.md).
 

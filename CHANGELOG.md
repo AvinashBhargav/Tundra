@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.3.2] - 2027-01-01
+
+- Fixed greedy output changes across repeated Qwen4 FROST requests with `--ep 2` or `--peer-device`. The runner now warns about slow `--tp 2` weight reads over PCIe.
+- Added the `ada-89` build preset and fixed compilation with a 16-token verification window. Benchmark reports now identify the main weights even when the n-gram file uses IQ4_NL.
+- Added Q5_K support for Glimmer on Ampere and improved Nano prompt processing across GPUs. Glimmer now initializes shared memory on each GPU and rejects parallel drafting with an external GGUF.
+- FROST now rejects unsupported routed-expert LoRA adapters before generation.
+- Nano now refreshes logits after CUDA graph replay, including split MTP verification, so sampling and scoring use the current token.
+- Short reads and end-of-file no longer disable direct I/O for later reads.
+- FROST calibration now uses FP32 activation blocks of 64 values for down projections.
+- The LDD quality check now certifies an unchanged top token only when every row falls strictly inside the exact argmax bound.
+
 ## [0.3.1] - 2027-01-01
 
 - Qwen4 FROST now reuses weights across 32 prompt rows and groups codebook lookups when checking draft tokens. On one 300 W RTX 3090, FROST3 read 8,192 tokens at 6,113.43 tokens/s without drafting. FROST3.5 generated at 239.84 tokens/s with DFlash-2 on a separate writing task.

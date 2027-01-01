@@ -1,10 +1,10 @@
-# Package Tundra v0.3.1
+# Package Tundra v0.3.2
 
 The Linux x86_64 build for sm_86 produces
-`tundra-0.3.1-linux-x86_64-cuda12.8.tar.gz`. The packaging command uses
+`tundra-0.3.2-linux-x86_64-cuda12.8.tar.gz`. The packaging command uses
 that name for both geometries, so keep the output directories separate.
 For distribution, name the Flash-Next copy
-`tundra-0.3.1-flash_next-linux-x86_64-cuda12.8.tar.gz` and generate its
+`tundra-0.3.2-flash_next-linux-x86_64-cuda12.8.tar.gz` and generate its
 checksum file under the new name.
 The package includes the Terminal and the native programs. Install
 Python, the listed dependencies, a compatible driver and CUDA 12.8
@@ -22,7 +22,7 @@ for geometry in q4_lite flash_next; do
     -DAMPERE_LOOPED_FLASH_NEXT="$loop" -DSTRATA_BUILD_TESTS=ON \
     -DSTRATA_GLIMMER_SM86=ON -DSTRATA_NANO_SM86=ON
   cmake --build "$build" --target ModularSpillGate SpillGate ampere-products -j 10
-  python3 downstream/ci/package.py "$build" --version 0.3.1 --arch 86 --out "$out"
+  python3 downstream/ci/package.py "$build" --version 0.3.2 --arch 86 --out "$out"
   python3 tools/packaging/release/scan_tar_abi.py "$out"/*.tar.gz --ceiling 2.34
   (cd "$out" && sha256sum -c SHA256SUMS)
 done

@@ -14,7 +14,7 @@
 ARG CUDA_IMAGE=nvidia/cuda:12.8.1-runtime-ubuntu22.04
 
 FROM ${CUDA_IMAGE} AS fetch
-ARG TUNDRA_VERSION=0.3.1
+ARG TUNDRA_VERSION=0.3.2
 # q4_lite is the main archive; flash_next is the Flash-Next archive.
 ARG TUNDRA_GEOMETRY=q4_lite
 ARG TUNDRA_REPO=alesha-pro/Tundra

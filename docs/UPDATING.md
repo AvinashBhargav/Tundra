@@ -44,7 +44,7 @@ rebuilt often and may break.
 ```sh
 bin/tundra update --nightly             # the same as --channel nightly
 bin/tundra update --channel stable      # back to normal releases
-bin/tundra update --tag v0.3.1          # one exact release
+bin/tundra update --tag v0.3.2          # one exact release
 ```
 
 The scheduled Linux build runs at 03:00 UTC. It builds separate `q4_lite` and `flash_next` archives, checks their runtime compatibility and runs a Docker smoke test before updating the rolling pre-release. A failed run can leave the last passing build in place. Keep the geometry that matches your installed model.
@@ -106,7 +106,7 @@ most two seconds, sends nothing but its version in the request header, and stays
 offline. When there is something new you see one line:
 
 ```
-Update available: Tundra 0.3.1 (you have 0.2.2). Run 'bin/tundra update' to upgrade.
+Update available: Tundra 0.3.2 (you have 0.2.2). Run 'bin/tundra update' to upgrade.
 ```
 
 Turn it off with `bin/tundra serve --no-update-check ...` or by setting `TUNDRA_NO_UPDATE_CHECK=1`. It is
