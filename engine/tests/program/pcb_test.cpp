@@ -23,6 +23,11 @@ int main() {
         }
     }
     Channels ch;
+    require(ch.control("PCA 7 4 0"));
+    ch.slots[7].open(4);
+    require(ch.slots[7].cancelled());
+    ch.slots[7].open(5);
+    require(!ch.slots[7].cancelled());
     auto& slow = ch.slots[1];
     slow.open(1);
     require(slow.update(1, -63));

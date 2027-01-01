@@ -5,6 +5,7 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -31,8 +32,26 @@ inline int64_t prefill_rows(int64_t remaining, int64_t capacity, int budget, int
 class Credits {
     static constexpr uint64_t closed = 256;
     std::atomic<uint64_t> state{0};
+    std::atomic<uint32_t> pending_cancel{0};
+    std::atomic<int64_t> cancelled_at{0};
+    static int64_t now_us() {
+        return std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
 public:
-    void open(uint32_t gen) { state.store((uint64_t(gen) << 32) | queue_size); }
+    void open(uint32_t gen) {
+        state.store((uint64_t(gen) << 32) | queue_size);
+        if (pending_cancel.load() == gen) update(gen, 0);
+    }
+    void cancel(uint32_t gen) {
+        // The input thread can observe a cancellation before the main
+        // loop has consumed the corresponding binary prompt.
+        if (!gen || pending_cancel.load() == gen) return;
+        cancelled_at.store(now_us());
+        pending_cancel.store(gen);
+        update(gen, 0);
+    }
+    double retire_ms() const { return (now_us() - cancelled_at.load()) / 1e3; }
     uint32_t generation() const { return uint32_t(state.load() >> 32); }
     int available() const { return int(state.load() & 255); }
     bool cancelled() const { return (state.load() & closed) != 0; }
@@ -97,6 +116,7 @@ inline bool prompt(int fd, int64_t limit, uint32_t& gen, std::vector<int64_t>& i
     if (!transfer(fd, h, sizeof h, false) || h[0] < 8 || h[0] % 4 || h[0]/4 - 1 > limit || !h[1]) return false;
     std::vector<int32_t> raw(h[0]/4 - 1);
     if (!transfer(fd, raw.data(), raw.size()*4, false)) return false;
+    if (std::any_of(raw.begin(), raw.end(), [](int32_t t) { return t < 0; })) return false;
     ids.assign(raw.begin(), raw.end());
     gen = h[1];
     return true;
@@ -120,8 +140,10 @@ struct Channels {
     bool control(const std::string& line) {
         if (line.compare(0, 4, "PCA ") != 0) return false;
         unsigned b, gen, n;
-        if (std::sscanf(line.c_str()+4, "%u %u %u", &b, &gen, &n) == 3 && b < max_slots && n <= queue_size)
-            slots[b].update(gen, int(n));  // zero closes this epoch
+        if (std::sscanf(line.c_str()+4, "%u %u %u", &b, &gen, &n) == 3 && b < max_slots && n <= queue_size) {
+            if (n) slots[b].update(gen, int(n));
+            else slots[b].cancel(gen);
+        }
         return true;
     }
 };

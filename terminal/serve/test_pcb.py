@@ -57,6 +57,23 @@ class Transport(unittest.TestCase):
                 patch("time.monotonic", return_value=100):
             self.assertIs(engine._admit_next(), older)
 
+    def test_cancel_before_and_during_admission(self):
+        for early in (False, True):
+            token = pcb.CancelSignal()
+            seen = []
+            if early:
+                token.set()
+            token.bind(lambda: seen.append(token.is_set()))
+            token.set()
+            token.set()
+            self.assertEqual(seen, [True])
+            self.assertIsNotNone(token.ack_ms)
+        token = pcb.CancelSignal()
+        token.bind(lambda: self.fail("retired slot notified"))
+        token.bind(None)
+        token.set()
+        self.assertTrue(token.is_set())
+
     def test_prompt(self):
         tokens = list(range(32768))
         raw = pcb.prompt_frame(3, tokens)

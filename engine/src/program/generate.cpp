@@ -1738,7 +1738,9 @@ void usage() {
                  "  --batch N / --slots N  --serve (opt-in): up to N requests decode together in batch slots (2..8\n"
                  "                       normally; --batch-mtp waves more through eight-row windows),\n"
                  "                       each slot with its own session (VRAM like the main one); docs/BATCHING.md\n"
-                 "  --admit-strict       reserve the full requested output when admitting shared KV batch slots\n"
+                 "  --pcb                binary socket transport for a local server, up to 32 paged slots\n"
+                 "  --max-num-batched-tokens N   mixed decode and prompt rows per iteration (default 256)\n"
+                 "  --admit-strict       reserve the requested generation horizon at admission\n"
                  "  --batch-mtp          --batch (opt-in, needs --mtp and --spec): each slot also verifies one MTP proposal per\n"
                  "                       window (STRATA_BATCH_MTP=1 does the same); works on one GPU and on a layer split (the\n"
                  "                       slot drafters sit on the last stage's GPU; not with --batch-groups); needs VRAM per slot\n"
@@ -24008,6 +24010,13 @@ int main(int argc, char** argv) {
             capture_write_row(slot, ordinal, position, token, capture_scores);
         };
         int admit_slot = -1;               ///< the slot the request being read will continue in (BGEN)
+        if (channels) sp.should_stop = [&] {
+            if (admit_slot >= 0 && channels->slots[admit_slot].cancelled()) {
+                stop_req.store(true);
+                g_prompt_stop_req.store(true);
+            }
+            return stop_req.load();
+        };
         long long admit_max_new = 0;
         // BCO <slot> <ids> (research, PAR-H; STRATA_COALESCE_PREFILL on the server): prompts of waiting requests, read in
         // the SAME layer-major pass as the next BGEN's prompt into the named idle slots' sessions (the experts a layer
@@ -25159,6 +25168,8 @@ int main(int argc, char** argv) {
                     if (batch_df2) df2_release_lease(b);
 #endif
                     const auto ms = std::chrono::duration<double,std::milli>(Clock::now()-sl.t0).count();
+                    std::fprintf(stderr, "paged scheduler: slot=%d generation=%u device_retire_ms=%.3f\n",
+                                 b, q.generation(), q.retire_ms());
                     std::printf("BDONE %d %lld cancel %.1f\n", b, (long long)sl.produced, ms);
                     std::fflush(stdout);
                 }
@@ -25525,8 +25536,8 @@ int main(int argc, char** argv) {
                 int slot_req[strata::program::batch_window_planner::kMaxPlannerSlots] = {};
                 for (size_t b = 0; b < bs.size(); ++b) {
                     if (!bs[b].active) continue;
-                    active_mask[b] = true;
                     slot_req[b] = 1 + slot_extra((int) b);
+                    active_mask[b] = !channels || channels->slots[b].available() >= slot_req[b];
                 }
                 const auto plan = strata::program::batch_window_planner::plan_epoch_window(
                     active_mask, slot_req, (int) bs.size(), win_cap, saved_next_slot);
@@ -25579,7 +25590,13 @@ int main(int argc, char** argv) {
 #ifdef STRATA_RTX30_CUDA
             }
 #endif  // STRATA_RTX30_CUDA
-            if (S == 0) return true;
+            if (S == 0) {
+                if (channels && !in_prompt_read && batch_on()) {
+                    std::unique_lock<std::mutex> lk(in_mu);
+                    if (in_lines.empty()) in_cv.wait_for(lk, std::chrono::milliseconds(2));
+                }
+                return true;
+            }
             if (batch_sfx_on) {
                 DraftControl::Budget budget{win_cap,0,A};
                 for (int i=0;i<A;++i) {
@@ -32199,6 +32216,7 @@ int main(int argc, char** argv) {
             int64_t co_lcp_cut = -1;
             bool hot_cohort = false;
             bool co_suffix_done = false;
+            int32_t packed_first = -1;
             auto read_part = [&](int64_t a0, int64_t b0, std::string& e) -> bool {
                 // --prefill-pipe on a layer split: the segment's chunk is planned ONCE, on its whole length (or taken
                 // from the read it goes on from: resume_plan), and every run of it reads in that chunk (force_chunk) -
@@ -33288,15 +33306,22 @@ int main(int argc, char** argv) {
                     return true;
                 }
 #ifdef STRATA_RTX30_CUDA
-                // The final prompt anchor enters the ordinary slot window
-                // after admission. Intermediate chunks have no prompt logits.
+                // For ordinary admissions the last prompt token joins the
+                // final chunk. Earlier chunks have no prompt logits.
                 if (rotate_slots && channels && !batch_sfx_on && !slot_kv_elastic && !slot_gdn_elastic &&
                     !piped && !planned && req_imgs.empty() && co_set.empty() && !kvg.on &&
                     !batch_direct_slot && o.prefill_yield_tokens <= 0 && ver.packed_head_ready()) {
                     int64_t steps = 0, decode_rows = 0, prompt_rows = 0;
+                    const auto sampling = request_sampling();
+                    const bool penalties = sampling.penalty_last_n > 0 &&
+                        (sampling.penalty_repeat != 1 || sampling.penalty_freq != 0 || sampling.penalty_present != 0);
+                    const bool include_anchor = admit_slot >= 0 && b0 == n - 1 && max_new == 1 && !use_mtp && !use_df2 &&
+                        !batch_capture && !req_mask && !penalties && req_logprobs < 0 && req_bias.empty() &&
+                        !g_q4_add_cvec_loaded && !o.lookup_chain && !o.suffix_draft && !clone_admission &&
+                        (!o.prompt_cache_every || pp_next_check > b0) && !std::getenv("STRATA_FOLLOW");
                     while (a0 < b0 && batch_on()) {
                         if (sp.should_stop && sp.should_stop()) { e = "cancelled"; return false; }
-                        MixedRead step{ids.data() + a0, a0, b0 - a0};
+                        MixedRead step{ids.data() + a0, a0, b0 - a0 + int(include_anchor)};
                         share_gate();
                         in_prompt_read = true;
                         reading = &step;
@@ -33313,12 +33338,28 @@ int main(int argc, char** argv) {
                             a0 += take;
                             continue;
                         }
-                        if (sp.on_stage_chunk && !sp.on_stage_chunk(a0 + step.count, e)) return false;
-                        if (sp.on_chunk && !sp.on_chunk(step.residual, step.count, a0, e)) return false;
+                        const bool final = include_anchor && a0 + step.count == n;
+                        const auto prefix = step.count - int(final);
+                        if (sp.on_stage_chunk && !sp.on_stage_chunk(a0 + prefix, e)) return false;
+                        if (sp.on_chunk && !sp.on_chunk(step.residual, prefix, a0, e)) return false;
+                        if (final) {
+                            // The decode rows have already been sampled. Reuse
+                            // their bounded head scratch for just the anchor.
+                            const int32_t anchor = (int32_t)ids.back();
+                            const int64_t pos = n - 1;
+                            ver.set_slot_sampling(admit_slot, sampling);
+                            if (!ver.set_slot_logit_bias(admit_slot, req_bias, e) ||
+                                !ver.sample_packed(&admit_slot, 1, &anchor, &pos,
+                                                   step.residual + prefix * g.hc * g.n_embd, &packed_first, e)) {
+                                batch_fatal = true;
+                                return false;
+                            }
+                            if (ver.nonfinite_in(0)) { nf_hit = true; packed_first = -1; return false; }
+                        }
                         ++steps;
                         decode_rows += step.decode;
                         prompt_rows += step.count;
-                        a0 += step.count;
+                        a0 += prefix;
                     }
                     if (steps)
                         std::fprintf(stderr, "mixed batch: steps=%lld decode=%lld prefill=%lld budget=%d\n",
@@ -36361,6 +36402,24 @@ int main(int argc, char** argv) {
             tundra::specdec::DraftPicker picker;
             auto step_start = d0;
             int corpus_offered = 0, corpus_accepted = 0;
+            if (packed_first >= 0 && !cancelled) {
+                // This input was committed by the packed recurrence. Publish
+                // its draw exactly once, using normal admission bookkeeping.
+                consumed.push_back(x);
+                ++p;
+                x = packed_first;
+                if (sp.should_stop && sp.should_stop()) {
+                    cancelled = true;
+                    finish = "cancel";
+                } else {
+                    emit_token(x);
+                    if (dump_on) dump_ids.push_back(x);
+                    if (hold_on && x == req_hold_id) hold_on = false;
+                    ++produced_n;
+                    if (std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t)x) != o.eos_ids.end()) finish = "stop";
+                    strata::core::progress_beat();
+                }
+            }
             while (!pl_ran && !cancelled && produced_n < cap_now()) {
                 int T = 1;
                 policy.set_context(p);

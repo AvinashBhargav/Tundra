@@ -4,6 +4,8 @@ import queue
 import socket
 import struct
 import sys
+import threading
+import time
 
 _EVENT = struct.Struct("<IIi")
 _CAPACITY = 64
@@ -68,3 +70,31 @@ class SlotQueue(queue.Queue):
                 self.send(f"PCA {self.slot} {self.generation} {self.consumed}")
                 self.consumed = 0
         return item
+
+class CancelSignal(threading.Event):
+    """Publish cancellation to the writer before notifying the active slot."""
+
+    def __init__(self):
+        super().__init__()
+        self.guard = threading.Lock()
+        self.callback = None
+        self.ack_ms = None
+
+    def bind(self, callback):
+        with self.guard:
+            if not self.is_set():
+                self.callback = callback
+                return
+        if callback:
+            callback()
+
+    def set(self):
+        start = time.monotonic_ns()
+        with self.guard:
+            if self.is_set():
+                return
+            super().set()
+            notify, self.callback = self.callback, None
+            self.ack_ms = (time.monotonic_ns() - start) / 1e6
+        if notify:
+            notify()
