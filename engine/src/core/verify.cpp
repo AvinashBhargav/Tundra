@@ -3070,8 +3070,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                 *wnm = need(v, "ssm_norm.weight", err), *wdt = need(v, "ssm_dt.bias", err),
                                 *wsa = need(v, "ssm_a", err);
                 if (!wqkv || !wg || !wout || !wa || !wb || !wc || !wnm || !wdt || !wsa) return false;
-                if (!native_of(wqkv, v.name("attn_qkv.weight"), err) || !native_of(wg, v.name("attn_gate.weight"), err) ||
-                    (!tundra::frost::local_attention() && !native_of(wout, v.name("ssm_out.weight"), err)))
+                if (!tundra::frost::local_attention() && (!native_of(wqkv, v.name("attn_qkv.weight"), err) || !native_of(wg, v.name("attn_gate.weight"), err) ||
+                    !native_of(wout, v.name("ssm_out.weight"), err)))
                     return false;
 #ifdef STRATA_WITH_LOOP
                 const int64_t gi = stp.gdn_slot;
@@ -3139,6 +3139,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
                 if (!q8_attn) quant_in(xm, (int) N);
                 bool gdn_qkvz_fused = false;
+                if (auto* tp=tundra::frost::recurrent) {
+                    tp->inputs(l,n,xq_,true,qkv+tb*C,z_+tb*ZV,nullptr,cs);
+                    gdn_qkvz_fused=true;
+                }
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION) && (STRATA_VERIFY_MAX_T > 16)
                 if (n > 16 && n <= 32 && wqkv->native_type == 8 && wg->native_type == 8) {
                     gdn_qkvz_fused = strata::kernels::native_t32_dense_exact_q8_multi(
@@ -3574,8 +3578,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                 *wqn = need(v, "attn_q_norm.weight", err), *wkn = need(v, "attn_k_norm.weight", err),
                                 *wiqn = need(v, "indexer.q_norm.weight", err), *wikn = need(v, "indexer.k_norm.weight", err);
                 if (!wik || !wq || !wk || !wv || !wo || !wiq || !wqn || !wkn || !wiqn || !wikn) return false;
-                if (!native_of(wq, v.name("attn_q.weight"), err) || !native_of(wk, v.name("attn_k.weight"), err) ||
-                    !native_of(wv, v.name("attn_v.weight"), err) || (!tundra::frost::local_attention() && !native_of(wo, v.name("attn_output.weight"), err)))
+                if (!tundra::frost::local_attention() && (!native_of(wq, v.name("attn_q.weight"), err) || !native_of(wk, v.name("attn_k.weight"), err) ||
+                    !native_of(wv, v.name("attn_v.weight"), err) || !native_of(wo, v.name("attn_output.weight"), err)))
                     return false;
                 auto norm_rope_on = [&](float* data, const WeightRef* norm, int rows, int cols, const int32_t* pos,
                                         cudaStream_t sx) {
@@ -3624,6 +3628,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 // beside the K/V side; the indexer query joins before the block scores, the query before attention
                 const bool qbr = br && qb && !any_qsa_l;
                 bool qsa_qkv_fused = false;
+                if (auto* tp=tundra::frost::recurrent) {
+                    tp->inputs(l,n,xq_,true,qfull_+tb*NH*2*HD,kcur_+tb*NKV*HD,vcur_+tb*NKV*HD,cs);
+                    qsa_qkv_fused=true;
+                }
                 auto try_fuse_qsa_qkv = [&]() {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION) && (STRATA_VERIFY_MAX_T > 16)
                     if (!qsa_qkv_fused && n > 16 && n <= 32 &&

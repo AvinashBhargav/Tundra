@@ -56,7 +56,7 @@ struct Layer {
     NativeExpertLayout geom{};
     Buffer<unsigned long long> ptr;
     Buffer<uint8_t> gate,up,down;
-    Buffer<uint8_t> mixer;
+    Buffer<uint8_t> mixer,projection;
     Buffer<float> norm;
 };
 struct Routes {
@@ -116,8 +116,28 @@ __global__ void input(float* packet,const float* x,const int* ids,const float* w
 // GDN orders V as two tiles of 16 heads (head % 16 selects Q/K).
 // QSA keeps each set of eight query heads with its KV head.
 __host__ __device__ int source_col(int l,int r,int j) {
+#ifdef STRATA_GDN_PAIR_GROUPED
+    return r*H+j;
+#else
     return l%4==3 ? r*H+j : (j/1024)*2048+r*1024+j%1024;
+#endif
 }
+// The session owns the canonical convolution history and the shared
+// top-k index. Reassemble projected activations, never weight pointers.
+__global__ void gather_inputs(int layer,const float* data,float* a,float* b,float* c) {
+    int t=blockIdx.y,j=blockIdx.x*256+threadIdx.x,r=blockIdx.z;
+    const bool gdn=layer%4!=3;
+    const int width=gdn?6144:4608;
+    float value=data[(r*gridDim.y+t)*width+j];
+    if (gdn) {
+        if (j<2048) a[t*8192+(j/1024)*2048+r*1024+j%1024]=value;
+        else if (j<4096) a[t*8192+4096+source_col(layer,r,j-2048)]=value;
+        else b[t*4096+source_col(layer,r,j-4096)]=value;
+    } else if (j<4096) a[t*8192+r*4096+j]=value;
+    else if (j<4352) b[t*512+r*256+j-4096]=value;
+    else c[t*512+r*256+j-4352]=value;
+}
+
 __global__ void slice_in(int layer,int rank,const uint16_t* x,int stride,
                          bool bf16,float* dst) {
     int t=blockIdx.y, j=blockIdx.x*256+threadIdx.x;
@@ -163,13 +183,13 @@ constexpr int state_size=128*16*128;
 constexpr int gdn_record=8*(4096+16+16+2048);
 __global__ void extract_state(float* result,const float* state,int rank) {
     int j=blockIdx.x*256+threadIdx.x;
-    result[j]=state[2*(j/1024)*1024+rank*1024+j%1024];
+    result[j]=state[(j/H)*2*H+source_col(0,rank,j%H)];
 }
 __global__ void extract_gdn(float* out,int rank,const float* h,const float* z,
                             const float* gate,const float* beta) {
     int t=blockIdx.y,j=blockIdx.x*256+threadIdx.x;
     int v=source_col(0,rank,j);
-    out[t*4096+j]=h[t*8192+v];
+    out[t*4096+j]=h[t*8192+(j/1024)*2048+rank*1024+j%1024];
     out[t*4096+2048+j]=h[t*8192+4096+v];
     out[gridDim.y*(4096+32)+t*2048+j]=z[t*4096+v];
     if (j<16) {
@@ -317,6 +337,28 @@ void load_rank(int id,int device,const strata::GgufModel& model,Rank& rank,Exper
                 w.norm.load(model.shard(idx).tensor_data(*norm),128);
                 local(w.norm.ptr,device);
             }
+            // Pack whole Q8_0 rows in the exact order consumed by
+            // gather_inputs. Q and K are always contiguous groups, even
+            // with a tiled V layout.
+            constexpr size_t pitch=H/32*34;
+            blob.clear();
+            auto rows=[&](const uint8_t* src,int start,int n) {
+                blob.insert(blob.end(),src+start*pitch,src+(start+n)*pitch);
+            };
+            if (l%4==3) {
+                rows(tensor("attn_q",8192,H,false).second,id*4096,4096);
+                rows(tensor("attn_k",512,H,false).second,id*256,256);
+                rows(tensor("attn_v",512,H,false).second,id*256,256);
+            } else {
+                const auto qkv=tensor("attn_qkv",8192,H,false).second;
+                const auto z=tensor("attn_gate",4096,H,false).second;
+                rows(qkv,id*1024,1024);
+                rows(qkv,2048+id*1024,1024);
+                for (int j=0;j<H;j+=1024) rows(qkv,4096+source_col(l,id,j),1024);
+                for (int j=0;j<H;j+=1024) rows(z,source_col(l,id,j),1024);
+            }
+            w.projection.load(blob.data(),blob.size());
+            local(w.projection.ptr,device);
             auto o=tensor(l%4==3?"attn_output":"ssm_out",H,2*H,false);
             const size_t bytes=H/32*34;
             blob.resize(H*bytes);
@@ -412,6 +454,34 @@ struct Native final : Parallel, Recurrent {
         check(cudaSetDevice(0),"TP root");
         check(cudaStreamWaitEvent(s[0],peer.done,0),"TP complete");
         check(cudaMemcpyAsync(y,partial[0],n*H*sizeof(float),cudaMemcpyDeviceToDevice,s[0]),"TP result");
+    }
+    void inputs(int layer,int rows,const void* x,bool packed,
+                float* a,float* b,float* c,void* stream) override {
+        Restore restore;
+        cudaStream_t s[]={static_cast<cudaStream_t>(stream),peer.stream};
+        if (oracle) s[1]=s[0];
+        const int width=layer%4==3?4608:6144;
+        const int stride=H/32*36;
+        for (int t=0;t<rows;t+=64) {
+            int n=std::min(64,rows-t);
+            auto& root=*ranks[0];
+            if (!packed)
+                native_quantize_q8_1(static_cast<const float*>(x)+t*H,root.xq.ptr,n*H,1,s[0]);
+            const void* q=packed?static_cast<const uint8_t*>(x)+t*stride:root.xq.ptr;
+            stage(q,ranks[1]->xq.ptr,n*stride,s);
+            for (int i=1;i>=0;--i) {
+                auto& r=*ranks[i];
+                check(cudaSetDevice(devices[i]),"input projection rank");
+                native_mmvq(8,r.layer[layer].projection.ptr,i?r.xq.ptr:q,r.parts.ptr,H,width,n,s[i]);
+            }
+            auto* data=root.parts.ptr;
+            if (bus) bus->transfer(1,ranks[1]->parts.ptr,0,data+n*width,n*width*sizeof(float),s);
+            else check(cudaMemcpyAsync(data+n*width,ranks[1]->parts.ptr,n*width*sizeof(float),
+                                       cudaMemcpyDeviceToDevice,s[0]),"virtual projection");
+            gather_inputs<<<dim3(width/256,n,2),256,0,s[0]>>>(layer,data,a+t*8192,
+                                                        b+t*(c?512:4096),c?c+t*512:nullptr);
+            check(cudaGetLastError(),"TP input gather");
+        }
     }
     void restore(const float* checkpoint,int stride,void* stream) override {
         Restore restore;

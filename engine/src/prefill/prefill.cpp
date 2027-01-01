@@ -1,3 +1,4 @@
+#include "../q4_lite/frost_recurrent.hpp"
 #include "../q4_lite/frost_parallel.hpp"
 #include "../prefill/terminal.hpp"
 #include "strata/core/dispatch_stats.hpp"
@@ -6762,6 +6763,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     need_mixed_f32 = true;
 #endif
 #endif
+                if (tundra::frost::active) need_mixed_f32=true;
                 float* const mixed_out = need_mixed_f32 ? m.mixed : nullptr;
                 uint16_t* const mixed_h_out = need_mixed_h ? m.mixed_h : nullptr;
                 bool upmixed = false;
@@ -6939,6 +6941,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                                 wg->native_type, wg->native_data, m.qkv, T, C, ZV, N);
                     }
 #endif
+                    if (auto* tp=tundra::frost::recurrent) {
+                        tp->inputs(l,T,m.mixed,false,m.qkv,m.z,nullptr,m.cs);
+                        qkvz_cat_done=true;
+                    }
                     if (!qkvz_cat_done) {
                         if (!qkv_is_bf16 && !native_proj(m.gemm, wqkv, m.mixed_h, m.qkv, T, v.name("attn_qkv.weight"), err, 0, 0, m.mixed_bf)) return false;
 #ifdef STRATA_WITH_LOOP
@@ -7102,7 +7108,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                               wv->native_type, wv->native_data, m.Kc, T, kKvW, kKvW, N);
                     }
 #endif
-                    if (!kv_cat_done) {
+                    if (auto* tp=tundra::frost::recurrent) {
+                        tp->inputs(l,T,m.mixed,false,m.Qf,m.Kc,m.Vc,m.cs);
+                    } else if (!kv_cat_done) {
                         if (!native_proj(m.gemm, wk, m.mixed_h, m.Kc, T, v.name("attn_k.weight"), err, 0, 0, m.mixed_bf)) return false;
 #ifdef STRATA_WITH_LOOP
                         if (loop_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.Kc, kKvW, pass, l, strata::kernels::LoopTarget::kQsaK, (int) T, m.cs);
@@ -7129,7 +7137,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #endif
                     }
                     // KVA: the query projections have no consumer when only the KV/indexer state advances
-                    if (!kva_state_only && !(prune_all && l==39) && !native_proj(m.gemm, wq, m.mixed_h, m.Qf, T, v.name("attn_q.weight"), err, 0, 0, m.mixed_bf)) return false;
+                    if (!tundra::frost::recurrent && !kva_state_only && !(prune_all && l==39) && !native_proj(m.gemm, wq, m.mixed_h, m.Qf, T, v.name("attn_q.weight"), err, 0, 0, m.mixed_bf)) return false;
 #ifdef STRATA_WITH_LOOP
                     if (loop_on && !kva_state_only) strata::kernels::loop_lora_add(m.mixed, (int) N, m.Qf, kQFull, pass, l, strata::kernels::LoopTarget::kQsaQ, (int) T, m.cs);
 #endif
