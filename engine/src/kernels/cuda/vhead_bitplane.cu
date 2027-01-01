@@ -954,6 +954,10 @@ int vhead_rows_cap() {
 
 }  // namespace
 
+const unsigned long long* vhead_bitplane_winners(const BitplaneHeadHandle* h) {
+    return h->d_best;
+}
+
 bool vhead_bitplane_supported() {
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
     return strata::core::r9700_q4_active() || strata::core::kqp_r9700_active() || strata::core::kqp_strix_active();

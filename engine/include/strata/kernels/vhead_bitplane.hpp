@@ -38,6 +38,10 @@ void vhead_bitplane_destroy(BitplaneHeadHandle* h);
 /// Approximate VRAM bytes held by `h` (for diagnostics / accounting).
 size_t vhead_bitplane_bytes(const BitplaneHeadHandle* h);
 
+/// After a successful argmax, the packed ordered score and complemented
+/// local row ID for each token. The next use of the handle overwrites it.
+const unsigned long long* vhead_bitplane_winners(const BitplaneHeadHandle* h);
+
 /// Exact greedy argmax over all `n_out` vocabulary rows for `T` tokens (`1 <= T <= 16`).
 /// `x_q8_1` holds `T` contiguous rows of `n_in / 32` `block_q8_1` structs (matching `native_quantize_q8_1`).
 /// Writes exact argmax token ids to `out_tokens[0..T-1]` (lowest index wins exact ties, matching `argmax_rows`).

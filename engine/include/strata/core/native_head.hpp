@@ -28,6 +28,7 @@ public:
 
     bool load(const std::vector<std::string>& shards, int64_t n_in, int64_t n_out, std::string& err, int peer_device = -1, bool mixed_pair = false);
     bool distributed() const { return bool(tp_); }
+    bool sharded_argmax() const { return shard_[0] && shard_[1]; }
     void bind_projections(const NativeDense& dense) { dense_ = &dense; }
     const NativeDense* projections() const { return dense_; }
     void project(const void* x, float* y, int count, void* stream, bool candidates=false) const;
@@ -69,6 +70,7 @@ public:
 
 private:
     std::shared_ptr<tundra::comm::Projection> tp_;
+    strata::kernels::BitplaneHeadHandle* shard_[2]{};
     const NativeDense* dense_ = nullptr;
     void* weights_ = nullptr;
     void* host_ = nullptr;   // the pinned host buffer weights_ aliases when the head did not fit in VRAM

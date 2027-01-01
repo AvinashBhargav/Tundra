@@ -85,6 +85,13 @@ bool NativeHead::ensure_bitplane(uint64_t min_free_bytes) const {
 
 #endif  // STRATA_RTX30_CUDA
 void NativeHead::unload() {
+#ifdef STRATA_RTX30_CUDA
+    for (int i=0; i<2; ++i) if (shard_[i]) {
+        ScopedDev scope(i);
+        strata::kernels::vhead_bitplane_destroy(shard_[i]);
+        shard_[i]=nullptr;
+    }
+#endif
     tp_.reset();
     dense_ = nullptr;
     if (bitplane_) { strata::kernels::vhead_bitplane_destroy(bitplane_); bitplane_ = nullptr; ++bitplane_gen_; }
@@ -334,6 +341,12 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
                     cudaFree(scratch);
                     throw std::runtime_error("nonlocal TP vocabulary weights");
                 }
+                if (tundra::frost::option("TUNDRA_TP_BITPLANE") && strata::kernels::vhead_bitplane_enabled()) {
+                    ScopedDev scope(i);
+                    shard_[i]=strata::kernels::vhead_bitplane_create(tensor->type,ptr,int(n_in),int(n_out/2));
+                    std::fprintf(stderr,"TP greedy head rank=%d bitplane=%d bytes=%zu\n",i,int(shard_[i]!=nullptr),
+                                 shard_[i]?strata::kernels::vhead_bitplane_bytes(shard_[i]):0);
+                }
             }
         }
 #endif
@@ -417,7 +430,8 @@ void NativeHead::project(const void* x, float* y, int count, void* stream, bool 
     // The head loads before the cache and cannot issue its own peer probe.
     if (auto* group = tundra::frost::active) {
         if (candidates) {
-            group->candidates(weights_,tp_->part[1].weights,type_,n_out_,x,y,count,stream);
+            group->candidates(weights_,tp_->part[1].weights,type_,n_out_,x,y,count,stream,
+                              sharded_argmax()?shard_:nullptr);
             return;
         }
         if (auto* ranks = tundra::frost::recurrent) {

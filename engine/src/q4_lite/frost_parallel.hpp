@@ -13,6 +13,7 @@ inline bool tp2 = false;
 #include <memory>
 #include <string>
 
+namespace strata::kernels { struct BitplaneHeadHandle; }
 namespace strata::core { class ExpertCache; struct QsaState; }
 namespace tundra::frost {
 // Installed only for the full-resident native runner. Non-CUDA builds do
@@ -32,7 +33,8 @@ struct Parallel {
   bool mixer = local_attention();
   virtual ~Parallel() = default;
   virtual void candidates(const void* a, const void* b, int type, int vocab,
-                          const void* x, float* y, int rows, void* stream) = 0;
+                          const void* x, float* y, int rows, void* stream,
+                          strata::kernels::BitplaneHeadHandle* const* greedy) = 0;
   virtual bool peer_enabled() const = 0;
   virtual void check_faults() = 0;
 };

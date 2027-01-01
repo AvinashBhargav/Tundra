@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "frost_parallel.hpp"
+#include "strata/kernels/vhead_bitplane.hpp"
 #include "frost_candidates.cuh"
 #include "frost_recurrent.hpp"
 #include "strata/core/session.hpp"
@@ -167,6 +168,26 @@ __global__ void validate_replica(const float* a,const float* b,float* out,int* f
         fault[3]=__float_as_int(b[j]);
     }
     out[j]=a[j];
+}
+// Preserve the exact local argmax, including its non-finite flag. A
+// negative ID marks a failed score so the root guard can reject the row.
+__global__ void top_one(const unsigned long long* winners,const int* ids,const unsigned* bad,
+                        Candidate* out,int offset,int n) {
+    int t=threadIdx.x;
+    if(t>=n) return;
+    int v=int(unsigned(winners[t]>>32)^0x80000000u);
+    out[t]={__int_as_float(v<0?v^0x7fffffff:v),bad[t]?-1:ids[t]+offset};
+}
+__global__ void emit_one(const Candidate* root,const Candidate* peer,float* y,int n,int vocab) {
+    int t=threadIdx.x;
+    if(t>=n) return;
+    auto a=root[t],b=peer[t];
+    y+=t*vocab;
+    if(a.id<0 || b.id<0) y[0]=CUDART_NAN_F;
+    else {
+        auto winner=a.score>=b.score?a:b;
+        y[winner.id]=winner.score;
+    }
 }
 struct Rank {
     int id{};
@@ -535,7 +556,7 @@ struct Native final : Parallel, Recurrent {
         return true;
     }
     void candidates(const void* a,const void* b,int type,int vocab,
-                    const void* input,float* y,int n,void* stream) override {
+                    const void* input,float* y,int n,void* stream,BitplaneHeadHandle* const* greedy) override {
         if (oracle || n<1 || n>8 || vocab!=248320)
             throw std::invalid_argument("unsupported TP shortlist geometry");
         Restore restore;
@@ -548,6 +569,15 @@ struct Native final : Parallel, Recurrent {
         for (int i=1;i>=0;--i) {
             check(cudaSetDevice(devices[i]),"head rank");
             auto& r=*ranks[i];
+            if(greedy) {
+                auto* bad=reinterpret_cast<unsigned*>(r.src.ptr);
+                if(!vhead_bitplane_argmax(greedy[i],i?r.xq.ptr:input,n,r.slot.ptr,s[i],bad,1))
+                    throw std::runtime_error("TP greedy projection failed");
+                best[i]=reinterpret_cast<Candidate*>(r.shared.ptr);
+                top_one<<<1,32,0,s[i]>>>(vhead_bitplane_winners(greedy[i]),r.slot.ptr,bad,best[i],i*vocab/2,n);
+                check(cudaGetLastError(),"TP greedy packet");
+                continue;
+            }
             native_mmvq(type,i?b:a,i?r.xq.ptr:input,r.parts.ptr,H,vocab/2,n,s[i]);
             best[i]=select64(r.parts.ptr,reinterpret_cast<Candidate*>(r.gu.ptr),
                              reinterpret_cast<Candidate*>(r.shared.ptr),vocab/2,i*vocab/2,n,s[i]);
@@ -555,8 +585,9 @@ struct Native final : Parallel, Recurrent {
         fill_logits<<<(n*vocab+255)/256,256,0,s[0]>>>(y,n*vocab);
         check(cudaGetLastError(),"TP candidate fill");
         auto* inbox=reinterpret_cast<Candidate*>(ranks[0]->inbox.ptr);
-        bus->transfer(1,best[1],0,inbox,n*limit*sizeof(Candidate),s);
-        merge_logits<<<n,2*limit,0,s[0]>>>(best[0],inbox,y,vocab);
+        bus->transfer(1,best[1],0,inbox,n*(greedy?1:limit)*sizeof(Candidate),s);
+        if(greedy) emit_one<<<1,32,0,s[0]>>>(best[0],inbox,y,n,vocab);
+        else merge_logits<<<n,2*limit,0,s[0]>>>(best[0],inbox,y,vocab);
         check(cudaGetLastError(),"TP vocab merge");
         check(cudaSetDevice(devices[1]),"vocab join");
         check(cudaEventRecord(peer.done,s[1]),"vocab event");

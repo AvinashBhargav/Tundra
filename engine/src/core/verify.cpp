@@ -6315,10 +6315,15 @@ bool Verifier::solo_bitplane_eligible(int T) const {
 }
 
 bool Verifier::solo_needs_full_logits() const {
-    if (tundra::frost::active && head_ && head_->distributed())
-        return head_logits_required_ || tmask_ || hist_d_ || sampling_.logit_bias ||
-               sampling_.penalty_last_n>0 || sampling_.top_k<=0 || sampling_.top_k>64 ||
-               sampling_.gumbel || spec_measure_ || spec_q_ || std::getenv("TUNDRA_TP_TRACE_LOGITS");
+    if (tundra::frost::active && head_ && head_->distributed()) {
+        // A cached bit-plane graph has one winner per row. Any later
+        // sampling request must use a graph that materializes its logits.
+        const bool full = head_->sharded_argmax() ? (!sampling_.greedy && sampling_.temperature>0)
+                                                  : (sampling_.top_k<=0 || sampling_.top_k>64);
+        return full || head_logits_required_ || tmask_ || hist_d_ || sampling_.logit_bias ||
+               sampling_.penalty_last_n>0 || sampling_.gumbel || spec_measure_ || spec_q_ ||
+               std::getenv("TUNDRA_TP_TRACE_LOGITS");
+    }
     const bool tmask_on = tmask_ != nullptr && head_logits_ != nullptr && n_vocab_ > 0;
     return strata::core::solo_demand_full_logits(
         head_sampling_, sampling_.greedy, sampling_.temperature,
