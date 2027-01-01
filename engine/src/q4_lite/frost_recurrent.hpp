@@ -35,8 +35,13 @@ struct Recurrent {
     virtual void checkpoint(const strata::core::SessionState&)=0;
     virtual void prompt(const Prompt&,void*)=0;
     virtual void window(const Window&,void*)=0;
-    virtual void instantiate(int)=0;
-    virtual void launch(int,void*)=0;
+    // Mirror the root verifier's independent solo graph variants.
+    static constexpr int variants=8;
+    static int key(bool ar_off,bool long_selection,bool full_logits) {
+        return int(ar_off)*4+int(long_selection)*2+int(full_logits);
+    }
+    virtual void instantiate(int,int)=0;
+    virtual void launch(int,int,void*)=0;
     virtual bool full_head(const void*,const void*,int,int,const void*,float*,int,void*)=0;
     virtual void end_head(void*)=0;
     virtual void rollback(void*)=0;

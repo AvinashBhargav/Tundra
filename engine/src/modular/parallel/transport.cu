@@ -67,8 +67,11 @@ __global__ void exchange(const __grid_constant__ Mesh mesh,int r,float* x,int n)
     const int first=b*blockDim.x+t, step=blocks*blockDim.x;
     auto& state=*mesh.state[r];
     __shared__ Word epoch;
-    if (!t) epoch=++state.seq[b];
+    // A timed-out replay invalidates the group until it is recreated.
+    // Do not publish another epoch or spend a timeout on every layer.
+    if (!t) epoch=atomicAdd(&state.fault,0) ? 0 : ++state.seq[b];
     __syncthreads();
+    if (!epoch) return;
     const int bank=epoch&1;
     for (int hop=1;hop<(Host?2:R);++hop) {
         auto* dst=reinterpret_cast<uint4*>(mesh.box[Host?r:(r+hop)%R]->data[bank][r]);

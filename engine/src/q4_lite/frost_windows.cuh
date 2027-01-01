@@ -8,7 +8,7 @@
     Local ctx[2];
     cudaEvent_t ready{},peer_window_done{};
     cudaGraph_t pending{};
-    cudaGraphExec_t exec[MaxT+1]{};
+    cudaGraphExec_t exec[variants][MaxT+1]{};
     Buffer<unsigned long long> times;
     int reductions=0,extra=0;
     mgpu::TransportCounts start{},layers{};
@@ -16,17 +16,17 @@
 
     void bind(const WeightTable& wt,SessionState& ss,int mt) override {
         if(session) {
-            if(session!=&ss || (mt && max_rows && max_rows!=mt)) throw std::runtime_error("TP session changed");
+            if(session!=&ss || mt>std::max(max_rows,32) || (mt && max_rows && max_rows!=mt)) throw std::runtime_error("TP session changed");
             if(mt) max_rows=mt;
             return;
         }
         Restore restore;
-        check(cudaSetDevice(0),"init root");
+        check(cudaSetDevice(devices[0]),"init root");
         check(cudaEventCreateWithFlags(&ready,cudaEventDisableTiming),"window ready");
         if(!oracle) {
             check(cudaSetDevice(devices[1]),"window event device");
             check(cudaEventCreateWithFlags(&peer_window_done,cudaEventDisableTiming),"window completion");
-            check(cudaSetDevice(0),"window root");
+            check(cudaSetDevice(devices[0]),"window root");
         }
         if(option("TUNDRA_TP_PROFILE")) times.alloc(164+8*Layers+1);
         for(int i=0;i<2;++i) ctx[i].prepare(i,devices[i],mixer?4096:8192,mt,ss,wt,shape);
@@ -53,15 +53,15 @@
     void fork(cudaStream_t cs) {
         if(oracle) return;
         check(cudaEventRecord(ready,cs),"TP input ready");
-        check(cudaSetDevice(1),"TP peer");
+        check(cudaSetDevice(devices[1]),"TP peer");
         check(cudaStreamWaitEvent(peer.stream,ready,0),"TP input wait");
-        check(cudaSetDevice(0),"TP root");
+        check(cudaSetDevice(devices[0]),"TP root");
     }
     void join(cudaStream_t cs) {
         if(oracle) return;
-        check(cudaSetDevice(1),"TP peer");
+        check(cudaSetDevice(devices[1]),"TP peer");
         check(cudaEventRecord(peer.done,peer.stream),"TP peer ready");
-        check(cudaSetDevice(0),"TP root");
+        check(cudaSetDevice(devices[0]),"TP root");
         check(cudaStreamWaitEvent(cs,peer.done,0),"TP output wait");
     }
     bool independent(int n) const {
@@ -88,9 +88,9 @@
         recorded_rows=n;
         const bool split=independent(n);
         if(split) {
-            check(cudaSetDevice(1),"peer capture");
+            check(cudaSetDevice(devices[1]),"peer capture");
             check(cudaStreamBeginCapture(s[1],cudaStreamCaptureModeThreadLocal),"begin peer capture");
-            check(cudaSetDevice(0),"root capture");
+            check(cudaSetDevice(devices[0]),"root capture");
         } else fork(cs);
         try {
             stamp(0,cs);
@@ -161,7 +161,7 @@
             if(!peer_head || !win.fuse_head)
                 gr_write_multi(residual[1],ranks[1]->result.ptr,ctx[1].inj.ptr+MaxT*4,{H,4,256},residual[1],n,s[1]);
             if(peer_head) ctx[1].hc(Layers,0,n,residual[1],*ranks[1],s[1],win.fuse_head);
-            check(cudaSetDevice(0),"root final residual");
+            check(cudaSetDevice(devices[0]),"root final residual");
             if(!win.fuse_head)
                 gr_write_multi(win.residual,ranks[0]->result.ptr,ctx[0].inj.ptr+MaxT*4,{H,4,256},win.residual,n,cs);
             else {
@@ -184,7 +184,7 @@
                 throw std::runtime_error("TP collective count");
         } catch(...) {
             if(split) {
-                cudaSetDevice(1);
+                cudaSetDevice(devices[1]);
                 cudaGraph_t failed{};
                 cudaStreamEndCapture(s[1],&failed);
                 if(failed) cudaGraphDestroy(failed);
@@ -192,9 +192,9 @@
             throw;
         }
         if(split) {
-            check(cudaSetDevice(1),"peer graph");
+            check(cudaSetDevice(devices[1]),"peer graph");
             check(cudaStreamEndCapture(s[1],&pending),"end peer capture");
-            check(cudaSetDevice(0),"root graph");
+            check(cudaSetDevice(devices[0]),"root graph");
         } else join(cs);
         std::fprintf(stderr,"FROST SPMD T=%d AR=%d intra_extra=%d independent=%d ingress=0 verdict=0\n",
                      n,reductions,extra,split);
@@ -209,23 +209,29 @@
             if(packets>2) throw std::runtime_error("TP head transfer count");
         }
     }
-    void instantiate(int n) override {
+    void instantiate(int n,int key) override {
         if(!pending) return;
         Restore restore;
-        check(cudaSetDevice(1),"instantiate rank 1");
-        if(exec[n]) check(cudaGraphExecDestroy(exec[n]),"release old graph");
-        auto status=cudaGraphInstantiate(exec+n,pending,nullptr,nullptr,0);
+        check(cudaSetDevice(devices[1]),"instantiate rank 1");
+        auto& slot=exec[key][n];
+        if(slot) {
+            check(cudaStreamSynchronize(peer.stream),"finish previous peer graph");
+            check(cudaGraphExecDestroy(slot),"release old graph");
+            slot=nullptr;
+        }
+        auto status=cudaGraphInstantiate(&slot,pending,nullptr,nullptr,0);
         cudaGraphDestroy(pending);
         pending=nullptr;
         check(status,"instantiate rank 1");
     }
-    void launch(int n,void* stream) override {
+    void launch(int n,int key,void* stream) override {
         profile_rows=n;
         if(!independent(n)) return;
         Restore restore;
         fork(static_cast<cudaStream_t>(stream));
-        check(cudaSetDevice(1),"launch rank 1");
-        check(cudaGraphLaunch(exec[n],peer.stream),"rank 1 replay");
+        check(cudaSetDevice(devices[1]),"launch rank 1");
+        if(!exec[key][n]) throw std::runtime_error("missing peer graph variant");
+        check(cudaGraphLaunch(exec[key][n],peer.stream),"rank 1 replay");
         check(cudaEventRecord(peer_window_done,peer.stream),"publish peer head input");
     }
     void keep(const int* count,const int* mapped,void* stream) override {
@@ -250,6 +256,7 @@
         auto st=oracle?cs:peer.stream;
         fork(cs);
         check(cudaSetDevice(devices[1]),"peer rollback");
+        if(!oracle) check(cudaStreamWaitEvent(st,peer_window_done,0),"finish window before rollback");
         auto& x=ctx[1];
         copy_from_mapped(x.hist.ptr,x.snap.ptr+MaxT*HS,HS,st);
         copy_from_mapped(x.tail.ptr,x.tails.ptr,10*Tail,st);
@@ -265,6 +272,7 @@
         auto cs=static_cast<cudaStream_t>(stream);
         cudaStream_t s[]={cs,oracle?cs:peer.stream};
         if(l==0) {
+            fork(cs);
             prompt_reductions=0;
             if(!root.position || next!=root.position) {
                 if(root.position) restore(session->gdn_state,8192*67,cs);
@@ -285,12 +293,12 @@
             }
             check(cudaSetDevice(devices[1]),"prompt allocation");
             prompt_peer.prepare(s[1]);
-            check(cudaSetDevice(0),"prompt inputs");
+            check(cudaSetDevice(devices[0]),"prompt inputs");
             stage(root.steps,prompt_peer.steps.ptr,n*kStepCount*4,s);
             stage(root.block,prompt_peer.out.ptr,n*H*4,s);
             check(cudaSetDevice(devices[1]),"prompt broadcast");
             pp::gr_broadcast(prompt_peer.out.ptr,prompt_peer.residual.ptr,n,s[1]);
-            check(cudaSetDevice(0),"prompt root");
+            check(cudaSetDevice(devices[0]),"prompt root");
             if(bus) prompt_start=bus->counts();
         }
         if(l==1) stage(root.ple,prompt_peer.ple.ptr,n*H*4,s);
@@ -365,7 +373,7 @@
     void checkpoint(const SessionState& ss) override {
         if(session!=&ss || next<0) return;
         Restore saved;
-        check(cudaSetDevice(0),"checkpoint device");
+        check(cudaSetDevice(devices[0]),"checkpoint device");
         check(cudaDeviceSynchronize(),"checkpoint sync");
         cudaStream_t s[]={nullptr,oracle?nullptr:peer.stream};
         int words=ctx[0].stride();

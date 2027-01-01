@@ -6432,7 +6432,7 @@ bool Verifier::record_solo_graph(int T, bool is_tree, bool force_full_logits, cu
         return false;
     }
     if (auto* ranks=tundra::frost::recurrent) {
-        try { ranks->instantiate(T); }
+        try { ranks->instantiate(T,ranks->key(ar_off_,sel_long_,force_full_logits)); }
         catch (const std::exception& e) { cudaGraphDestroy(graph); graph=nullptr; err=e.what(); return false; }
     }
     return true;
@@ -7141,7 +7141,7 @@ bool Verifier::prelaunch(int T, const int32_t* tokens, int64_t pos0, std::string
     } else {
         bp_state_.select_solo(/*is_tree=*/false, ar_off_, sel_long_, T);
     }
-    if (auto* ranks=tundra::frost::recurrent) ranks->launch(T,cs_);
+    if (auto* ranks=tundra::frost::recurrent) ranks->launch(T,ranks->key(ar_off_,sel_long_,full_entry!=nullptr),cs_);
     const cudaError_t le = cudaGraphLaunch(exec_t, cs_);
     trace_ev("LAUNCHED", -1, -1, (int64_t) le);
     if (le != cudaSuccess) { err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
@@ -7411,7 +7411,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         // 0.1.43: with the all-resident graph the host serves no layer, so nothing can hold a layer back: every copy first
         if (adapt_gate_ != nullptr && adapt_gate_->active.load(std::memory_order_acquire) && (ar_on() || layer_ar_.active) &&
             !adapt_gate_wait((int32_t) g.n_layers, err)) return false;
-        if (auto* ranks=tundra::frost::recurrent) ranks->launch(T,cs_);
+        if (auto* ranks=tundra::frost::recurrent) ranks->launch(T,ranks->key(ar_off_,sel_long_,run_has_full),cs_);
 #if defined(STRATA_VERIFY_HGL)
         // A blocking instrumented launch cannot also serve the graph's CPU doorbells.
         static const bool threaded_launch = [] {

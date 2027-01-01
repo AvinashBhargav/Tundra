@@ -395,7 +395,7 @@ struct Native final : Parallel, Recurrent {
         {
             const int copies=mixer?1:2;
             if (!mixer && replicas) {
-                check(cudaSetDevice(0),"replica guard");
+                check(cudaSetDevice(devices[0]),"replica guard");
                 const int zero[4]{};
                 diverged.load(zero,4);
             }
@@ -446,13 +446,14 @@ struct Native final : Parallel, Recurrent {
     ~Native() {
         Restore restore;
         cudaSetDevice(devices[1]);
-        for(auto g:exec) if(g) cudaGraphExecDestroy(g);
+        if(peer.stream) cudaStreamSynchronize(peer.stream);
+        for(auto& row:exec) for(auto g:row) if(g) cudaGraphExecDestroy(g);
         if(pending) cudaGraphDestroy(pending);
         if(peer_window_done) cudaEventDestroy(peer_window_done);
         if(ready) cudaEventDestroy(ready);
         ranks[1].reset();
         second.reset();
-        cudaSetDevice(0);
+        cudaSetDevice(devices[0]);
         ranks[0].reset();
         recurrent=nullptr;
         active=nullptr;
@@ -518,9 +519,9 @@ struct Native final : Parallel, Recurrent {
         fork(s[0]);
         int width=vocab/2;
         float *root=ranks[0]->parts.ptr,*inbox=root+n*width;
-        check(cudaSetDevice(1),"full logits rank 1");
+        check(cudaSetDevice(devices[1]),"full logits rank 1");
         native_mmvq(type,b,ranks[1]->xq.ptr,ranks[1]->parts.ptr,H,width,n,s[1]);
-        check(cudaSetDevice(0),"full logits rank 0");
+        check(cudaSetDevice(devices[0]),"full logits rank 0");
         native_mmvq(type,a,input,root,H,width,n,s[0]);
         bus->transfer(1,ranks[1]->parts.ptr,0,inbox,n*width*sizeof(float),s);
         join(s[0]);
@@ -555,9 +556,9 @@ struct Native final : Parallel, Recurrent {
         bus->transfer(1,best[1],0,inbox,n*limit*sizeof(Candidate),s);
         merge_logits<<<n,2*limit,0,s[0]>>>(best[0],inbox,y,vocab);
         check(cudaGetLastError(),"TP vocab merge");
-        check(cudaSetDevice(1),"vocab join");
+        check(cudaSetDevice(devices[1]),"vocab join");
         check(cudaEventRecord(peer.done,s[1]),"vocab event");
-        check(cudaSetDevice(0),"vocab root");
+        check(cudaSetDevice(devices[0]),"vocab root");
         check(cudaStreamWaitEvent(s[0],peer.done,0),"vocab complete");
     }
 
