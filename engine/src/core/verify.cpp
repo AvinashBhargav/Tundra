@@ -766,7 +766,6 @@ bool zero_copy_combine_on() {
 }
 
 bool one_token_self_commit() {
-    if (tundra::frost::recurrent) return false;
 #if defined(STRATA_USE_HIP)
     static const bool on = [] {
         const char* v = std::getenv("STRATA_ONE_TOKEN_COMMIT");   // HIP: opt-in (=1), or STRATA_HALO_Q4=1 on gfx1151
@@ -5834,6 +5833,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         if (inputs_pending) join(1);
         tundra::frost::Window window{T,max_t_,R_,bo_,inj2_,hist_snap_,idx_raw_L_,tail_snap_,
                                      step_,m_step_,m_tok_,m_ple_,m_flag_,fuse_head_gr};
+        window.self_commit=self_commit;
 #if defined(STRATA_HAVE_DFLASH2)
         if (tap_on_) {
             window.tap_inputs=tap_block_;

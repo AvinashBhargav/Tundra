@@ -353,16 +353,17 @@ __global__ __launch_bounds__(128, 8) void product(Route route,
 }
 
 // One warp quantizes 64 SwiGLU outputs. A group may own zero entries.
-template <int F, class Route>
+template <int F, bool Flat = false, class Route>
 __global__ void swiglu(Route route, const float *gu, Q8Blk *h, int stride) {
   int g = blockIdx.y;
-  if (g >= route.size())
+  if (Flat ? g >= route.start[route.size()] : g >= route.size())
     return;
   constexpr int warps = F / 64;
   int warp = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
   int lane = threadIdx.x % 32;
-  for (int i = route.start[g] + warp / warps; i < route.start[g + 1];
-       i += gridDim.x) {
+  const int begin = Flat ? g : route.start[g] + warp / warps;
+  const int end = Flat ? g + 1 : route.start[g + 1];
+  for (int i = begin; i < end; i += gridDim.x) {
     int col = warp % warps * 64;
     const float *x = gu + size_t(i) * stride + col + lane;
     float a = x[0] / (1.f + expf(-x[0])) * x[F];

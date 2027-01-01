@@ -71,7 +71,12 @@ void native_expert_grouped(const NativeExpertLayout &l,
   auto launch = [&]<bool Single>() {
     frost::dispatch<false, false, 4, 1, Single, F>(l.gu_type, route, groups, 1, x, gu,
                                             0, s);
-    frost::swiglu<F><<<dim3(1, groups), F / 2, 0, s>>>(route, gu, h, 2 * F);
+    // Every compacted row can be quantized independently. Spread the
+    // four warps across SMs and avoid serial loops over repeated experts.
+    if constexpr (F == 256)
+      frost::swiglu<F, true><<<dim3(F / 64, entries), 32, 0, s>>>(route, gu, h, 2 * F);
+    else
+      frost::swiglu<F><<<dim3(1, groups), F / 2, 0, s>>>(route, gu, h, 2 * F);
     frost::check(cudaGetLastError());
     frost::dispatch<true, false, 1, 1, Single, F>(l.d_type, route, groups, 1, h, out,
                                            l.down_off, s);

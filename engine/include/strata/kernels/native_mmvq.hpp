@@ -43,6 +43,7 @@ int native_mmvq_b6_rows();
 // Q8_1 stores FP16 scale and FP16 warp sum of the ORIGINAL float inputs; it does
 // not reconstruct that sum from the quantized integers.
 #if defined(STRATA_Q4_OPT) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+void native_qsa_gate_quantize(const float* a, const float* q, void* dst, int rows, int nh, int hd, void* stream);
 bool ad102_qsa_gate_quantize(const float* a, const float* q, void* dst, int rows, int nh, int hd, void* stream);
 #endif
 

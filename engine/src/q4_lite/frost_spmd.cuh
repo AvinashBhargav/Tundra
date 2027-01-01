@@ -62,12 +62,12 @@ struct Local {
     std::vector<std::unique_ptr<Buffer<uint8_t>>> copies;
     int device{},rank{},channels{},blocks{},cap{};
     Buffer<uint8_t> embed;
-    Buffer<uint16_t> hc_matrix;
+    Buffer<uint16_t> hc_matrix,compact;
     int embed_type{};
     size_t embed_row{};
     Buffer<float> R,lo,rs,inj,mix,scratch,ple,hist,snap;
     Buffer<float> memory,raw,h,ab,keys,tails,pool,tail,dead,score,attn;
-    Buffer<int> step,pos,token,block_pos,selected,verdict;
+    Buffer<int> step,pos,token,block_pos,selected,verdict,one;
     PleWeights pw{};
     QsaIndexerBuffers index[10]{};
     QsaIndexerLayers journal{};
@@ -158,6 +158,8 @@ struct Local {
         Restore restore;
         check(cudaSetDevice(dev),"local workspaces");
         int rows=std::max(max_rows,32);
+        const int keep=1;
+        one.load(&keep,1);
         counters.alloc(H/32);
         check(cudaMemset(counters.ptr,0,H/32*sizeof(unsigned)),"HC counters");
         hc_matrix.alloc(256*D);
@@ -217,7 +219,7 @@ struct Local {
         bf16_gemv_fp32_mmvf_multi(ple.ptr,H,pw.value_bf16,value,H,H,H,n,s);
         native_ple_postops_batch_snap(key,residual,value,hist0,pw,key+2*n*D,key+3*n*D,lo.ptr,n,snap0,s);
     }
-    void gdn(int l,int n,Rank& r,cudaStream_t s) {
+    void gdn(int l,int n,Rank& r,cudaStream_t s,bool commit) {
         int c=channels,hv=c/256,gi=l-l/4;
         float* state=memory.ptr+gi*stride();
         float* input=raw.ptr+gi*MaxT*c;
@@ -230,10 +232,10 @@ struct Local {
         r.finish();
         native_mmvq(8,r.layer[l].projection.ptr,r.xq.ptr,r.parts.ptr,H,3*c/2,n,s);
         unpack_gdn<<<dim3(c/256,n),256,0,s>>>(r.parts.ptr,input,scratch.ptr,c,n);
-        gdn_conv_l2_multi(state+c*64,input,r.layer[l].conv.ptr,activated,c,hv,epsilon,n,s);
+        gdn_conv_l2_multi(state+c*64,input,r.layer[l].conv.ptr,activated,c,hv,epsilon,n,s,0,commit);
         r.join(s);
         gdn_step_norm_multi(state,activated,c,gate,beta,scratch.ptr,r.layer[l].norm.ptr,
-                            epsilon,r.shared.ptr,hv/2,hv,n,nullptr,s,0,r.xq.ptr);
+                            epsilon,r.shared.ptr,hv/2,hv,n,commit?one.ptr:nullptr,s,0,r.xq.ptr);
     }
     void commit(const int* keep,cudaStream_t s) {
         int c=channels,hv=c/256;
@@ -266,7 +268,7 @@ struct Local {
             steps,kStepCount,k,v,kv,n,shape,s,nullptr);
         norm(q,w.qn,nh,256,0,s);
         bf16_gemv_fp32_mmvf_multi(mix.ptr,H,w.ik,ik,128,H,128,n,ix);
-        copy_from_mapped(saved,rank?tail.ptr+qi*Tail:index[qi].tail,Tail,ix);
+        if(!win.self_commit) copy_from_mapped(saved,rank?tail.ptr+qi*Tail:index[qi].tail,Tail,ix);
         native_qsa_indexer_append_steps(ik,steps+kStepPos,kStepCount,n,0,w.ikn,epsilon,
                                         index[qi],shape,cells,rope_scaling(),ix);
         bf16_gemv_fp32_mmvf_multi(mix.ptr,H,w.iq,iq,512,H,512,n,ix);
@@ -276,7 +278,7 @@ struct Local {
         r.finish();
         r.join(s);
         qsa_decode_attn_batch(q,pools,selected.ptr,steps,cap,shape,attn.ptr,r.shared.ptr,n,s);
-        native_qsa_gate_apply(r.shared.ptr,qg,r.shared.ptr,n*nh,256,s);
+        native_qsa_gate_quantize(r.shared.ptr,qg,r.xq.ptr,n,nh,256,s);
     }
     void ffn(int l,int n,Rank& r,cudaStream_t s) {
         const auto& w=weights[l];

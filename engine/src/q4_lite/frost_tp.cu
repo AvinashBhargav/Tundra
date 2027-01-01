@@ -205,8 +205,10 @@ struct Rank {
         // disjoint from the concurrent routed experts' scratch.
         auto s=branch(main);
         const auto& w=layer[l];
-        native_mmvq(8,w.gate.ptr,xq.ptr,gu.ptr,H,F,n,s);
-        native_mmvq(8,w.up.ptr,xq.ptr,gu.ptr+n*F,H,F,n,s);
+        if(!native_mmvq_pair(8,w.gate.ptr,w.up.ptr,xq.ptr,gu.ptr,gu.ptr+n*F,H,F,n,s)) {
+            native_mmvq(8,w.gate.ptr,xq.ptr,gu.ptr,H,F,n,s);
+            native_mmvq(8,w.up.ptr,xq.ptr,gu.ptr+n*F,H,F,n,s);
+        }
         native_swiglu_quantize_q8_1(gu.ptr,gu.ptr+n*F,hq.ptr,F*n,1,s);
         native_mmvq(8,w.down.ptr,hq.ptr,shared.ptr,F,H,n,s);
 

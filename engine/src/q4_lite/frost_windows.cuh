@@ -107,7 +107,7 @@
                     broadcast_streams(x.mix.ptr,residual[i],H,4,n,s[i]);
                 }
                 qsa_positions<<<1,128,0,s[i]>>>(i?x.step.ptr:win.steps,x.pos.ptr,shape.n_head,n);
-                copy_from_mapped(snapshots[i]+(i?MaxT:win.max_rows)*HS,history[i],HS,s[i]);
+                if(!win.self_commit) copy_from_mapped(snapshots[i]+(i?MaxT:win.max_rows)*HS,history[i],HS,s[i]);
             }
             for(int l=0;l<Layers;++l) {
                 bool qsa=l%4==3;
@@ -128,8 +128,7 @@
                     int width=x.channels/2;
                     if(qsa) {
                         x.attention(l,win,r,pools(l,i,session->qsa_states[l/4]),shape,cells,st);
-                        native_quantize_q8_1(r.shared.ptr,r.xq.ptr,n*width,1,st);
-                    } else x.gdn(l,n,r,st);
+                    } else x.gdn(l,n,r,st,win.self_commit);
                     native_mmvq(8,r.layer[l].mixer.ptr,r.xq.ptr,r.result.ptr,width,H,n,st);
                 }
                 if(mixer) {
@@ -272,6 +271,12 @@
         auto cs=static_cast<cudaStream_t>(stream);
         cudaStream_t s[]={cs,oracle?cs:peer.stream};
         if(l==0) {
+            if(n>=256 && option("STRATA_PF_R16")) {
+                for(int i=1;i>=0;--i) if(!ctx[i].compact.ptr) {
+                    check(cudaSetDevice(devices[i]),"compact residual device");
+                    ctx[i].compact.alloc(PromptRows*D);
+                }
+            }
             fork(cs);
             prompt_reductions=0;
             if(!root.position || next!=root.position) {
@@ -322,6 +327,29 @@
                 }
             }
             stamp(t+2,cs);
+            if(bus && (mixer || half) && n>512 && option("TUNDRA_TP_STRIPE")) {
+                // Pack and exchange the next rows on the local side streams
+                // while the main streams consume the preceding reduction.
+                cudaStream_t copy[2];
+                for(int i=1;i>=0;--i) {
+                    check(cudaSetDevice(devices[i]),"start prompt copies");
+                    copy[i]=ranks[i]->branch(s[i]);
+                }
+                for(int first=0;first<n;first+=512) {
+                    const int count=std::min(512,n-first);
+                    float* slice[]={values[0]+first*H,values[1]+first*H};
+                    bus->all_reduce(slice,count*H,copy,mgpu::SizeClass::LargePrefill);
+                    for(int i=1;i>=0;--i) {
+                        check(cudaSetDevice(devices[i]),"consume prompt stripe");
+                        ranks[i]->finish();
+                        ranks[i]->join(s[i]);
+                        if(!i && first+count==n) stamp(t+3,cs);
+                        LocalPrompt(views[i],ctx[i],*ranks[i],s[i]).write(half,first,count);
+                    }
+                }
+                ++prompt_reductions;
+                continue;
+            }
             if(mixer || half) {
                 if(bus) bus->all_reduce(values,n*H,s,mgpu::SizeClass::LargePrefill);
                 else {

@@ -23,6 +23,7 @@ struct Window {
     const float* mapped_ple;
     const uint32_t* ready;
     bool fuse_head;
+    bool self_commit{};
     float* taps[40]{};
     int tap_stride{};
     bool tap_inputs{};

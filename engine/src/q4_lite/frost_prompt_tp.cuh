@@ -83,17 +83,36 @@ struct LocalPrompt {
             native_ple_postops_batch(key,p.residual+t*D,value,hist,pw,qn,gated,gate,b,s);
         }
     }
-    // The PLE block must see the written FP32 residual before the next
-    // normalization. Elsewhere, fuse the next read with the current write.
-    void write(int half) {
-        if(half && (l==0 || l==Layers-1)) {
-            pp::gr_write(p.residual,p.block,p.inject,4,n,s);
-            return;
-        }
+    // Keep PLE and interchange in FP32. Opt-in R16 carries the residual
+    // from layer one and alternates the two inject buffers across reads.
+    uint16_t* compact() const { return l && n>=256 ? x.compact.ptr : nullptr; }
+    void write(int half,int first=0,int count=0) {
+        if(!count) count=n;
         auto* xn=reinterpret_cast<uint16_t*>(base);
         auto* rs=reinterpret_cast<float*>(xn+n*(D+256))+n*256;
-        const auto& next=x.weights[l+half].hc[1-half];
-        pp::gr_write_norm_rs(p.residual,p.block,p.inject,4,next.w_norm,epsilon,rs,xn,n,s);
+        auto* block=p.block+first*H;
+        auto* residual=p.residual+first*D;
+        auto* inject=p.inject+first*4;
+        if(auto* r16=compact()) {
+            auto* alternate=r.gu.ptr+first*4;
+            r16+=first*D;
+            if(half && l==Layers-1) {
+                pp::gr_write_r16(r16,block,alternate,4,count,s);
+                pp::gr_r16_to_f32(r16,residual,count*D,s);
+                return;
+            }
+            const auto& next=x.weights[l+half].hc[1-half];
+            if(!pp::gr_write_norm_rs_r16_inject(r16,block,half?alternate:inject,4,next.w_norm,
+                  next.w_inject,epsilon,rs+first*4,xn+first*D,half?inject:alternate,count,s))
+                throw std::runtime_error("unsupported TP R16 geometry");
+            if(half && !p.tap_inputs && (p.tap || p.land))
+                pp::gr_r16_to_f32(r16,residual,count*D,s);
+        } else if(half && (l==0 || l==Layers-1)) {
+            pp::gr_write(residual,block,inject,4,count,s);
+        } else {
+            const auto& next=x.weights[l+half].hc[1-half];
+            pp::gr_write_norm_rs(residual,block,inject,4,next.w_norm,epsilon,rs+first*4,xn+first*D,count,s);
+        }
     }
     void hc(int half) {
         const auto& a=w.hc[half];
@@ -104,8 +123,12 @@ struct LocalPrompt {
         auto* gated=rs+n*4;
         room(gated+n*D);
         reset();
-        if(!half && l<=1)
-            pp::gr_norm_rs(p.residual,a.w_norm,epsilon,rs,xn,n,s);
+        auto* r16=compact();
+        bool fresh=!half && l<=1;
+        if(fresh && r16) {
+            pp::gr_f32_to_r16(p.residual,r16,n*D,s);
+            pp::gr_norm_rs_r16(r16,a.w_norm,epsilon,rs,xn,n,s);
+        } else if(fresh) pp::gr_norm_rs(p.residual,a.w_norm,epsilon,rs,xn,n,s);
         auto matrix=[&](const uint16_t* data,const uint8_t* q8,const float* scales) -> const uint16_t* {
             if(q8) fused_gr_dequant_q8_0(q8,x.hc_matrix.ptr,256*D/32,s);
             else if(scales) hc_q8_to_bf16(data,scales,x.hc_matrix.ptr,256*D,s);
@@ -119,12 +142,15 @@ struct LocalPrompt {
             pp::gr_silu(lo,low,n,s);
         }
         const auto* up=matrix(a.w_up,a.q8_up,a.s_up);
-        if(n<128 || !pp::gr_upmix(low,up,p.residual,rs,a.w_norm,p.mixed,p.bf,p.half,n,s)) {
+        bool fused=n>=128 && (r16?pp::gr_upmix_r16(low,up,r16,rs,a.w_norm,p.mixed,p.bf,p.half,n,s)
+                                  :pp::gr_upmix(low,up,p.residual,rs,a.w_norm,p.mixed,p.bf,p.half,n,s));
+        if(!fused) {
             gemm.bf16(low,up,gated,n,D,256);
-            pp::gr_mix_r(p.residual,rs,a.w_norm,gated,p.mixed,p.bf,n,s,p.half);
+            if(r16) pp::gr_mix_r_r16(r16,rs,a.w_norm,gated,p.mixed,p.bf,n,s,p.half);
+            else pp::gr_mix_r(p.residual,rs,a.w_norm,gated,p.mixed,p.bf,n,s,p.half);
         }
         gemm.set_bf16_nocache(false);
-        gemm.bf16(xn,a.w_inject,p.inject,n,4,D);
+        if(!r16 || fresh) gemm.bf16(xn,a.w_inject,p.inject,n,4,D);
         reset();
     }
     void project(int width,const uint16_t* y) {
@@ -172,14 +198,35 @@ struct LocalPrompt {
         // Use the same tensor-core indexer as the single-rank prompt path.
         // The index vectors are replicated, independent of local KV width.
         static const bool old_sel=std::getenv("STRATA_SELECT_OLD")!=nullptr;
-        for(int t=0;t<n;t+=64) {
-            int b=std::min(64,n-t),active=(p.position+t+b)/4+1;
-            auto& idx=x.index[qi];
-            if(old_sel || !qsa_block_scores_tc(idx.pooled,idx.dead,iq+t*512,p.steps+t*kStepCount,
-                                               b,x.blocks,shape,x.score.ptr,s,active))
-                qsa_block_scores(idx.pooled,idx.dead,iq+t*512,p.steps+t*kStepCount,b,x.blocks,
-                                 shape,x.score.ptr,s,active);
-            qsa_block_topk(x.score.ptr,p.steps+t*kStepCount,b,x.blocks,x.cap,shape,ids+t*x.cap,s,active);
+        // Attention output is dead throughout selection. Reuse that region
+        // for a larger tile and the optional exact two-pass key bounds.
+        auto& idx=x.index[qi];
+        const size_t room_bytes=p.bytes-size_t(y-base)*sizeof(float);
+        const int nbid=(p.position+n)/4;
+        const bool two=!old_sel && qsa_two_pass_on() && nbid+1>=qsa_two_pass_min_blocks();
+        int tile=256;
+        while(tile>64 && (size_t(tile)*x.blocks*sizeof(float)+
+              (two?qsa_two_pass_scratch_bytes(tile,x.blocks):0)>room_bytes)) tile/=2;
+        float* scores=tile==64?x.score.ptr:y;
+        auto* scratch=tile==64?y:y+size_t(tile)*x.blocks;
+        const size_t bytes=room_bytes-size_t(scratch-y)*sizeof(float);
+        bool prepared=two && qsa_two_pass_keys(idx.pooled,nbid,tile,x.blocks,scratch,bytes,s);
+        for(int t=0;t<n;t+=tile) {
+            int b=std::min(tile,n-t),active=(p.position+t+b)/4+1;
+            auto* steps=p.steps+t*kStepCount;
+            bool scored=prepared && active>=qsa_two_pass_min_blocks() &&
+                qsa_block_scores_two_pass(idx.pooled,idx.dead,iq+t*512,steps,b,tile,x.blocks,
+                                          shape,scores,scratch,bytes,s,active);
+            if(!scored && (old_sel || !qsa_block_scores_tc(idx.pooled,idx.dead,iq+t*512,steps,
+                                                            b,x.blocks,shape,scores,s,active)))
+                qsa_block_scores(idx.pooled,idx.dead,iq+t*512,steps,b,x.blocks,shape,scores,s,active);
+            qsa_block_topk(scores,steps,b,x.blocks,x.cap,shape,ids+t*x.cap,s,active);
+        }
+        // The gated output cannot alias q: other CTAs may still read it.
+        auto* gated=reinterpret_cast<uint16_t*>(y);
+        if(qsa_prompt_attn_batch_gated(q,pools,ids,p.steps,x.cap,shape,qg,gated,width,n,s)) {
+            project(width,gated);
+            return;
         }
         if(!qsa_prompt_attn_batch(q,pools,ids,p.steps,x.cap,shape,y,n,s)) {
             for(int t=0;t<n;t+=MaxT) qsa_decode_attn_batch(q+t*width,pools,ids+t*x.cap,
