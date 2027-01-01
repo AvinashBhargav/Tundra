@@ -7,6 +7,12 @@ continuation_ids (the final continuation token is a label). Select a clean
 corpus disjoint from evaluation, for example 128 sequences of 384 tokens.
 For FROST4, --margin adds an unquantized pass for the top-two logit gaps
 and weights each observation by the gap sensitivity and router probability.
+By default the down fit uses FP32 SwiGLU on the decode K32 activation
+path with reference weights. To use actual quantized gate/up projections,
+pass --gu-activations DIR containing gu{layer}-{batch}.pt (zero-based,
+16 sequences per batch). Each file is a dict with router ids [tokens, topk]
+and FP32 gu [tokens, topk, 1024] in the same order, gate then up, before
+folding the per-channel scale into up. The reference forward stays unchanged.
 The FP8 ngram table is cached in host memory. Budget 165 GiB of system RAM.
 """
 
@@ -17,8 +23,6 @@ import time
 import types
 import torch as t
 import torch.nn.functional as F
-from transformers.models.qwen4_moe import modeling_qwen4_moe as hf
-from safetensors import safe_open
 
 
 def seq(r):
@@ -111,6 +115,50 @@ def a8(x):
     )
 
 
+def down_q8(x):
+    """CUDA swiglu epilogue: one FP32 scale per 64 values, nearest-even INT8."""
+    if x.size(-1) % 64:
+        raise ValueError("down width must be a multiple of 64")
+    v = x.float().reshape(-1, 64)
+    peak = v.abs().amax(1, True)
+    # A CUDA scalar divisor can be lowered to multiplication by a rounded
+    # reciprocal. Keep the FP32 division used by the kernel.
+    d = peak / t.full_like(peak, 127.0)
+    inv = t.where(d > 0, d.reciprocal(), 0.0)
+    codes = (v * inv).round().clamp_(-127, 127).to(t.int8)
+    return d, codes
+
+
+def down_a8(x):
+    d, codes = down_q8(x)
+    return (codes * d).view_as(x)
+
+
+def decode_gu_input(x):
+    # Q8_1 stores a half scale, uses roundf for codes and accumulates in FP32.
+    v = x.float().reshape(-1, 32)
+    d = (v.abs().amax(1, True) / 127.0).clamp_max_(65504)
+    y = v / t.where(d > 0, d, 1.0)
+    mag = y.abs()
+    whole = mag.floor()
+    q = y.sign() * (whole + (mag - whole >= 0.5)).clamp_max_(127)
+    return (q * d.half().float()).view_as(x)
+
+
+def swiglu(gu):
+    gate, up = gu.chunk(2, -1)
+    return gate / (1.0 + t.exp(-gate)) * up
+
+
+def recorded_down(path, ids, order):
+    data = t.load(path, weights_only=True, map_location=ids.device)
+    gu = data["gu"]
+    if (not t.equal(data["ids"], ids) or gu.shape != (*ids.shape, 1024)
+            or gu.dtype != t.float32 or not t.isfinite(gu).all()):
+        raise ValueError(f"{path}: expected matching router IDs and finite FP32 gate/up pairs")
+    return swiglu(gu).transpose(0, 1).reshape(-1, 512)[order]
+
+
 def routed(self, x, ids, r):
     # Keep expert-major accumulation order, skip dense one-hot mask.
     y = t.zeros_like(x)
@@ -120,6 +168,11 @@ def routed(self, x, ids, r):
     wt = r.T.contiguous().flatten()[order, None]
     gx = x[ix]
     hh = []
+    cuda_down = self.buf is not None and self.cuda_down
+    actual = recorded_down(self.gu_path, ids, order) if cuda_down and self.gu_path else None
+    projected = []
+    if cuda_down and actual is None:
+        xq = decode_gu_input(x)[ix]
     start = 0
     for i, n in enumerate(ns):
         if not n:
@@ -130,10 +183,14 @@ def routed(self, x, ids, r):
         h = F.silu(g) * u
         if self.buf is not None:
             hh.append(h)
+            if cuda_down and actual is None:
+                projected.append(swiglu(F.linear(xq[s], self.gate_up_proj[i].float())))
         v = F.linear(h, self.down_proj[i])
         y.index_add_(0, ix[s], v * wt[s])
     if self.buf is not None:
-        self.buf.append((gx, t.cat(hh), ids.T.contiguous().flatten()[order], wt, ix))
+        if projected:
+            actual = t.cat(projected)
+        self.buf.append((gx, t.cat(hh), ids.T.contiguous().flatten()[order], wt, ix, actual))
     return y
 
 
@@ -151,7 +208,7 @@ def prepare(batch):
 
 def moments(x, rho, ids):
     dim = x.size(1)
-    u = t.zeros((6, 256, dim), dtype=t.float32, device="cuda")
+    u = t.zeros((6, 256, dim), dtype=t.float32, device=x.device)
     for a, p, q in zip(x.split(32768), rho.split(32768), ids.split(32768)):
         v = a.float()
         for j, f in enumerate([v, v.abs(), v.square()]):
@@ -160,13 +217,15 @@ def moments(x, rho, ids):
     return u
 
 
-def gram(x, rho, scale, n, a8):
+def gram(x, rho, scale, n, quantize, projected=None):
     # Expert order is stable, no padding across expert boundaries.
     H = []
     C = []
-    for v, p, s in zip(x.split(n), rho.split(n), scale):
+    inputs = projected.split(n) if projected is not None else [None] * len(n)
+    for v, p, s, q in zip(x.split(n), rho.split(n), scale, inputs):
+        # The correction target is the original reference even with noisy GU.
         raw = v.float() / s
-        a = a8(raw).float()
+        a = quantize(raw if q is None else q / s).float()
         D = a.size(1)
         u = (a * p).view(-1, D // 8, 8).transpose(0, 1).transpose(1, 2)
         H.append(u @ a.view(-1, D // 8, 8).transpose(0, 1))
@@ -174,10 +233,10 @@ def gram(x, rho, scale, n, a8):
     return t.stack(H), t.stack(C)
 
 
-def summarize(x, ids, p, n, down, margin):
+def summarize(x, ids, p, n, down, margin, down_act_mode="cuda_k64_fp32", projected=None):
     u = moments(x, p, ids)
-    a = t.tensor(n, device="cuda").float()[:, None]
-    sm = t.zeros((256, 2), device="cuda").index_add_(0, ids, t.cat([p, p * p], 1))
+    a = t.tensor(n, device=x.device).float()[:, None]
+    sm = t.zeros((256, 2), device=x.device).index_add_(0, ids, t.cat([p, p * p], 1))
     eff = sm[:, :1] ** 2 / sm[:, 1:].clamp_min(1.0e-20)
     x0 = (u[:3] + 256 * (u[:3].sum(1, True) / len(x))) / (a + 256)
     eb = eff / (eff + 64)
@@ -197,7 +256,8 @@ def summarize(x, ids, p, n, down, margin):
         scale = t.ones_like(w[0])
     if margin:
         return dict(weighted=w.cpu(), eff=eff.cpu(), scale=scale.cpu())
-    H, C = gram(x, p, scale, n, a8)
+    quantize = down_a8 if down and down_act_mode == "cuda_k64_fp32" else a8
+    H, C = gram(x, p, scale, n, quantize, projected)
     beta = (a / (a + 256) * eb)[:, :, None, None]
     H = H / sm[:, :1, None, None].clamp_min(1e-18) * beta
     C = C / sm[:, :1, None, None].clamp_min(1e-18) * beta
@@ -252,14 +312,23 @@ def sensitivities(ctx):
 
 @t.inference_mode()
 def main():
-    global table, rot, emb, idx, files, prefix, cfg
+    global table, rot, emb, idx, files, prefix, cfg, hf
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ("fp8", "corpus", "stats"):
         parser.add_argument("--" + key, type=Path, required=True)
     parser.add_argument(
         "--margin", action="store_true", help="Collect margin-weighted FROST4 statistics"
     )
+    parser.add_argument("--down-act-mode", choices=("cuda_k64_fp32", "legacy_k32"),
+                        default="cuda_k64_fp32", help="Down activation format for GPTAQ")
+    parser.add_argument("--gu-activations", type=Path, help="Recorded quantized gate/up projections")
     args = parser.parse_args()
+    cuda_down = not args.margin and args.down_act_mode == "cuda_k64_fp32"
+    if args.gu_activations and not cuda_down:
+        parser.error("--gu-activations requires cuda_k64_fp32 without --margin")
+    from safetensors import safe_open
+    from transformers.models.qwen4_moe import modeling_qwen4_moe as hf
+
     inp = json.loads(args.corpus.read_text())
     if (
         not inp
@@ -297,7 +366,9 @@ def main():
         e = net.mlp.experts
         e.forward = types.MethodType(routed, e)
         e.buf = []
+        e.cuda_down = cuda_down
         for j, (x, kw) in enumerate(ctx):
+            e.gu_path = args.gu_activations and args.gu_activations / f"gu{l}-{j}.pt"
             ctx[j] = (net(x, **kw), kw)
         del e.forward
         ids = t.cat([a[2] for a in e.buf])
@@ -312,11 +383,15 @@ def main():
         else:
             p = prob.square()
         rec = {"method": "margin" if args.margin else "gptaq"}
+        if not args.margin:
+            rec["down_act_mode"] = args.down_act_mode
+            rec["recorded_gu"] = bool(args.gu_activations)
         for i, name in enumerate(["down", "gu"]):
             # Concatenate and reorder one matrix at a time.
             big = t.cat([a[1 - i] for a in e.buf])[order]
-            rec[name] = summarize(big, ids, p, n, i == 0, args.margin)
-            del big
+            projected = t.cat([a[5] for a in e.buf])[order] if cuda_down and i == 0 else None
+            rec[name] = summarize(big, ids, p, n, i == 0, args.margin, args.down_act_mode, projected)
+            del big, projected
         del e.buf, e, net, d
         rec["n"] = n
         t.save(rec, args.stats / f"stat{l}.pt")
