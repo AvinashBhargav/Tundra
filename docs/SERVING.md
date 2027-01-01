@@ -28,15 +28,43 @@ Anthropic streaming clients receive ping events during long waits, tool identifi
 
 ## LoRA adapters
 
-Load a matching GGUF adapter at startup. Start with one GPU. A scale of 0 disables the adapter's contribution. A scale of 1 uses its trained strength.
+Add a top-level `lora` array to the JSON file you pass to `--config`. Keep the model's other settings. For example, save this block as `adapters.json` beside the prepared `qwen4.json`.
 
-```sh
-bin/tundra serve --config qwen4.json --lora adapters/domain.gguf:0.75
+```json
+{
+  "lora": [
+    {"path": "adapters/domain.lora.gguf", "alias": "work", "scale": 0.75},
+    {"path": "adapters/style.gguf", "scale": 0}
+  ]
+}
 ```
 
-Qwen4 and Flash-Next support dense and routed-expert adapters. On Qwen4 FROST packs, only dense and shared-expert adapters are currently supported; routed-expert adapters require standard GGUF/IQ expert layouts. Hy4.1-Flash and Muse-Glimmer support compatible dense projections. Mistral 5 Nano and DeepSeek V4.1 add adapter loading on their supported runners. Check target tensor names, shapes and base weights before loading. Use a single device with active adapters. Inkling does not accept this flag.
+Place the two GGUF files in `adapters/`. Use `jq` to merge the settings into a new profile, or copy the `lora` field into the profile by hand.
 
-If the running worker advertises `lora_dynamic_scales=1`, include `"lora_scales": [0.5]` in a chat request for a single loaded adapter. For several adapters, provide one scale per adapter in load order or use an object such as `"lora_scales": {"0": 0.5}`. Omitted object entries keep their startup values. Use finite numbers. Only workers with compatible adapter order and defaults can share these requests. A request changes strengths for that generation only.
+```sh
+jq -s 'add' qwen4.json adapters.json > custom.json
+bin/tundra serve --config custom.json --plan
+bin/tundra serve --config custom.json
+```
+
+Tundra loads adapters in array order. Each entry accepts only these fields.
+
+- `path` is required. Relative paths start at the directory containing the **run config**, even when you launch from another directory. Absolute paths and `~/` work too. On Windows, include both the drive and root for a local absolute path, such as `C:/adapters/style.gguf`. Use readable `.gguf` files without semicolons or control characters in the path or colons in the filename.
+- `scale` is a finite number that fits a 32-bit float. The default is `1.0`, the trained strength. Zero keeps the adapter in the list with no effect by default. The file must still be valid.
+- `alias` is an optional, case-sensitive name for requests. Start with an ASCII letter or underscore, then use letters, digits, underscores or hyphens. Use distinct adapter names and aliases. The default name is the filename without the `.gguf` and optional `.lora` suffixes. A numeric name cannot be another adapter's zero-based index.
+
+One source sets the entire list. Repeated `--lora` flags take priority over `TUNDRA_LORA`, then the legacy `STRATA_LORA`, then the JSON array. A higher-priority list replaces the saved adapters and their aliases for that launch. An empty array clears saved adapter arguments. These commands each load just the domain adapter.
+
+```sh
+bin/tundra serve --config custom.json --lora adapters/domain.lora.gguf:0.5
+TUNDRA_LORA='adapters/domain.lora.gguf:0.5' bin/tundra serve --config custom.json
+```
+
+Use `;` between environment entries. An empty variable is unset. A list of separators alone is invalid. CLI and environment paths start at the launch directory. The plan checks paths and runner support for the selected list. The native loader checks adapter architecture, tensor sizes and expert layout when it loads the model.
+
+Start with one GPU. Qwen4 and Flash-Next support dense and routed-expert adapters. Qwen4 FROST packs accept only dense and shared-expert adapters. Routed experts require standard GGUF/IQ layouts. Hy4.1-Flash and Muse-Glimmer accept compatible dense projections. Mistral 5 Nano and DeepSeek V4.1 support adapters on their native runners. Inkling does not accept LoRA.
+
+If the worker advertises `lora_dynamic_scales=1`, a request can set strengths for one generation. For the JSON example, `"lora_scales": {"work": 0.5}`, `"lora_scales": {"0": 0.5}` and `"lora_scales": [0.5, 0]` have the same effect. Objects accept aliases, filenames, paths, default names and zero-based indices. Omitted entries keep their startup strengths. Lists need one finite number per adapter in load order. All replicas must agree on adapter order and defaults.
 
 ## Docker and upgrades
 

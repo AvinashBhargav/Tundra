@@ -469,8 +469,11 @@ def read_config(path) -> dict:
 
 def parse_config_text(text: str, path) -> dict:
     """read_config on text already read (the owner-launched server hashes the bytes it parses, launch attestation)."""
+    from strata_control.profiles import ProfileError, decode_run_config
     try:
-        return json.loads(text)
+        return decode_run_config(text, launch_env=os.environ)
+    except ProfileError as e:
+        raise SystemExit(f"[strata] {path}: {e}") from None
     except json.JSONDecodeError as e:
         raise SystemExit(f"[strata] {path} is not valid JSON: {e.msg} at line {e.lineno}, column {e.colno}. Check the commas "
                          'between the entries of "args" (each option and each value is its own quoted entry, e.g. '

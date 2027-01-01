@@ -9,11 +9,13 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 import tempfile
 import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
+from unittest import mock
 
 from serve import runconfig
 from serve.frontend import ChatTemplate
@@ -131,6 +133,31 @@ class Http(unittest.TestCase):
         self.assertEqual(json.loads((self.path.parent / "strata-q2_0.json.bak").read_text(encoding="utf-8")), CFG)
         status, v = self.call("POST", {"set": {"open_browser": False}})   # no Origin (a script on this PC): allowed
         self.assertEqual((status, v["changed"]), (200, []))
+
+    def test_editing_a_setting_cannot_rewrite_lossy_lora_json(self):
+        for fields in ('"lora": [], "lora": []',
+                       '"lora": [{"path":"a.gguf","path":"b.gguf"}]',
+                       '"lora": [{"path":"a.gguf","scale":1e-400}]'):
+            with self.subTest(fields=fields), mock.patch.dict(os.environ, {"TUNDRA_LORA": "override.gguf"}):
+                original = (json.dumps(CFG)[:-1] + ", " + fields + "}").encode()
+                self.path.write_bytes(original)
+                with self.assertRaisesRegex(ValueError, "lora"):
+                    runconfig.load(self.path)
+                self.assertEqual(self.call("GET")[0], 500)
+                status, body = self.call("POST", {"set": {"lazy_load": True}})
+                self.assertEqual(status, 400, body)
+                self.assertIn("lora", body["error"]["message"])
+                self.assertEqual(self.path.read_bytes(), original)
+                self.assertFalse(Path(str(self.path) + ".bak").exists())
+
+    def test_settings_keep_saved_adapters_even_when_the_launch_overrides_them(self):
+        adapters = [{"path": "a.gguf", "scale": 0.25, "alias": "work"}, {"path": "b.gguf"}]
+        self.path.write_text(json.dumps({**CFG, "lora": adapters}), encoding="utf-8")
+        with mock.patch.dict(os.environ, {"TUNDRA_LORA": "override.gguf"}):
+            status, body = self.call("POST", {"set": {"lazy_load": True}})
+            self.assertEqual(status, 200, body)
+            self.assertTrue(self.saved()["lazy_load"])
+            self.assertEqual(self.saved()["lora"], adapters)
 
     def test_only_from_strata_s_own_page(self):
         before = self.path.read_bytes()

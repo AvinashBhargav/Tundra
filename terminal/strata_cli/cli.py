@@ -642,9 +642,9 @@ def _success(payload: dict, *, machine: bool, human: str | None = None) -> int:
     return 0
 
 
-def _source(ref: str) -> tuple[Path, dict | None, str | None, dict]:
+def _source(ref: str, *, launch_env=None) -> tuple[Path, dict | None, str | None, dict]:
     path, saved, revision = profiles.resolve(ref)
-    return path, saved, revision, profiles.read_run_config(path)
+    return path, saved, revision, profiles.read_run_config(path, launch_env=launch_env)
 
 
 def _models(a: argparse.Namespace) -> int:
@@ -1187,10 +1187,10 @@ def _validate_glimmer_sm86_args(words: list[str], kv: str | None = None, kv_word
 
 
 def _launch_plan(ref: str, cli: argparse.Namespace | None = None) -> tuple[dict, list[str]]:
-    path, saved, revision, cfg = _source(ref)
+    path, saved, revision, cfg = _source(ref, launch_env=os.environ)
     moved_notes = io.StringIO()
     if _move_saved_q4lite(path, cfg, moved_notes) is not cfg:
-        path, saved, revision, cfg = _source(ref)                # the moved config, as written (its own validation again)
+        path, saved, revision, cfg = _source(ref, launch_env=os.environ)   # validate the moved config again
     if cli is not None and getattr(cli, "engine", "strata") == "strata":
         cfg = _glimmer_runner(cfg)
     values, origins = _effective(cfg, saved, cli)
@@ -1271,7 +1271,8 @@ def _launch_plan(ref: str, cli: argparse.Namespace | None = None) -> tuple[dict,
     from serve.server import engine_args
     # --tp, --offload, --cvec, --specdec, --no-... (terminal/modular_flags.py): written into the engine's arguments as the server does at its
     # start, so the plan shows the line that will run. A flag this model family cannot take is a ModularFlagError here (exit code 2).
-    effective_cfg = modular_env.apply(effective_cfg, engine=getattr(cli, "engine", "strata") == "strata")
+    effective_cfg = modular_env.apply(effective_cfg, engine=getattr(cli, "engine", "strata") == "strata",
+                                      config_path=path)
     if getattr(cli, "gpu", None) is not None:
         effective_cfg["gpu"] = cli.gpu
     replica_plans = []

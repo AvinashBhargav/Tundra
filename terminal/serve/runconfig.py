@@ -13,7 +13,7 @@ import json
 import shutil
 from pathlib import Path
 
-from strata_control import user_args
+from strata_control import profiles, user_args
 from strata_control import atomic as _atomic_mod
 
 # (key, kind, help).  kind: "bool", "int>=0", "num>=0", ("enum", values), "names", or ("sampling", check) for a key
@@ -184,7 +184,7 @@ def save(path: str | Path, cfg: dict) -> Path:
 
 
 def load(path: str | Path) -> dict:
-    cfg = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+    cfg = profiles.decode_run_config(Path(path).read_text(encoding="utf-8-sig"))
     if not isinstance(cfg, dict):
         raise ValueError(f"{Path(path).name} is not a JSON object")
     return cfg

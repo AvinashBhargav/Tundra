@@ -60,6 +60,37 @@ class Fallback(unittest.TestCase):
         self.assertNotIn("split_fallback", engine.info)
         self.assertEqual(out, "")
 
+    def test_a_failed_adapter_load_never_falls_back_to_base_weights(self):
+        for key in ("user_args", "args"):
+            for words in (["--lora", "domain.gguf"], ["--lora=domain.gguf"]):
+                with self.subTest(key=key, words=words):
+                    cfg = split_cfg()
+                    cfg.setdefault(key, []).extend(words)
+                    FakeEngine.started = []
+                    FakeEngine.fail_exes = {cfg["exe"]}
+                    with self.assertRaises(S.EngineDied):
+                        self.run_start(cfg)
+                    self.assertEqual(len(FakeEngine.started), 1)
+                    self.assertTrue(any(w.partition("=")[0] == "--lora" for w in FakeEngine.started[0][1]))
+
+    def test_empty_adapter_list_clears_fallback_flags_and_environment(self):
+        cfg = split_cfg()
+        cfg["lora"] = []
+        cfg["args"] += ["--lora", "old.gguf"]
+        fb = cfg["split_fallback"]
+        fb["args"] += ["--lora=stale.gguf"]
+        fb["user_args"] = ["--lora", "stale-user.gguf", "--batch", "2"]
+        fb["env"]["TUNDRA_LORA"] = "stale-env.gguf"
+        FakeEngine.fail_exes = {cfg["exe"]}
+        engine, _ = self.run_start(S.modular_env.apply(cfg, {}))
+        self.assertTrue(engine.info["split_fallback"])
+        self.assertEqual(len(FakeEngine.started), 2)
+        for _, args, _, env in FakeEngine.started:
+            self.assertFalse(any(w.partition("=")[0] == "--lora" for w in args))
+            self.assertFalse(any(k.endswith("_LORA") for k in env))
+        self.assertIn("--batch", FakeEngine.started[1][1])
+        self.assertIn("--lora=stale.gguf", fb["args"])
+
     def test_a_split_engine_that_fails_is_replaced_by_the_normal_layer_split_with_one_line(self):
         FakeEngine.fail_exes = {"/e/strata-split-2"}
         engine, out = self.run_start(split_cfg())

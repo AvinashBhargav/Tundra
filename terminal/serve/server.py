@@ -395,6 +395,7 @@ from serve import oomd_pacer  # noqa: E402
 from serve import lastrun  # noqa: E402
 from serve import hy4_kind  # noqa: E402
 from serve import modular_env  # noqa: E402
+from serve.modular_env import canonical_lora_adapter_name  # noqa: E402
 from serve import agent_template  # noqa: E402
 from serve import hy4_dialect  # noqa: E402
 from serve import inkling_kind  # noqa: E402
@@ -629,7 +630,6 @@ LORA_RESOLVED_KEY = "_resolved_lora_scales"
 LORA_EXPLICIT_KEY = "_lora_scales_explicit"
 LORA_FORCE_SEND_KEY = "_lora_scales_force_send"
 LORA_SIGNATURE_KEY = "_lora_adapter_signature"
-_LORA_ASCII_INT = re.compile(r"[+-]?[0-9]+")
 
 
 class LoraCompatibilityError(ValueError):
@@ -649,16 +649,6 @@ def format_lora_adapters_info(adapters: list[dict]) -> str:
         f"{urllib.parse.quote(str(a['name']), safe='')}:{float(a['default_scale']) + 0.0!r}"
         for a in adapters
     )
-
-
-def canonical_lora_adapter_name(path: str) -> str:
-    """Canonical adapter name matching C++ tundra::core::lora_canonical_adapter_name()."""
-    base = str(path or "").replace("\\", "/").rsplit("/", 1)[-1]
-    if base.lower().endswith(".gguf") and len(base) > 5:
-        base = base[:-5]
-    if base.lower().endswith(".lora") and len(base) > 5:
-        base = base[:-5]
-    return base or "adapter"
 
 
 def parse_lora_adapters_info(text: str) -> list[dict]:
@@ -897,7 +887,7 @@ def resolve_lora_scales(raw, adapters: list[dict]) -> tuple[tuple[float, ...] | 
                     f"'0'..'{len(adapters) - 1}' or a list"
                 )
             idx = matches[0]
-        elif key.isascii() and _LORA_ASCII_INT.fullmatch(key):
+        elif modular_env.LORA_INDEX.fullmatch(key):
             idx = int(key)
             if idx < 0 or idx >= len(adapters):
                 raise ValueError(
@@ -6424,6 +6414,7 @@ class Service:
         self.recent_reasoning: collections.OrderedDict[str, list[tuple[str, str]]] = collections.OrderedDict()
         self.fit_max_tokens = fit_max_tokens          # default: clamp the output cap to the room left; False (--no-fit-max-tokens) = 400
         self.aliases: list[str] = []                  # #297: other names of the model (the config's `aliases`)
+        self.lora_bindings: list[dict] = []
         self.strict_model: bool = os.environ.get("STRATA_STRICT_MODEL", "").strip().lower() in ("1", "true", "yes", "on")
         self.any_model: bool = os.environ.get("STRATA_ANY_MODEL", "").strip().lower() in ("1", "true", "yes", "on")
         self.opencc = None                            # opt-in OpenCC output filter converter (--opencc / config "opencc" / $STRATA_OPENCC / opencc.txt)
@@ -8798,6 +8789,17 @@ class Service:
             raise ValueError(
                 "lora_scales: this engine does not advertise per-request dynamic LoRA scale support"
             )
+        if dynamic_ok and self.lora_bindings:
+            # A restarted worker may have a different stack. INFO reports float32 defaults
+            # with nine significant digits. Keep those exact defaults for routing and cache keys.
+            if len(adapters) != len(self.lora_bindings) or any(
+                ad["name"] != binding["name"] or
+                struct.pack("<f", ad["default_scale"]) != struct.pack("<f", binding["default_scale"])
+                for ad, binding in zip(adapters, self.lora_bindings)
+            ):
+                raise LoraCompatibilityError("lora_scales: worker adapters do not match the configured LoRA stack")
+            for ad, binding in zip(adapters, self.lora_bindings):
+                ad["aliases"] = (*ad["aliases"], *binding["aliases"])
         resolved, explicit = resolve_lora_scales(raw, adapters)
         if resolved is not None:
             req[LORA_RESOLVED_KEY] = resolved
@@ -12469,15 +12471,18 @@ def start_engine_or_fallback(cfg: dict, exe: str, effort_end: list[str] | None, 
                              batch_telemetry=None):
     """Start the run config's engine. A config written for the all-cards split engine (strata_control/split_engine.py) carries the
     normal layer-split config under "split_fallback": if that engine refuses or fails to come up, say so in one plain line and start the
-    normal one instead, so a start never fails because of the option. Any other config starts exactly as before."""
+    normal one instead. A launch with LoRA must keep its adapter list and cannot use this fallback."""
     fb = cfg.get("split_fallback")
     extra = [*(effort_end or []), *loop_think_id_args(cfg, exe, tok)]
+    launch_args = engine_args(cfg, exe) + extra
     try:
-        return StrataEngine(exe, engine_args(cfg, exe) + extra, cwd=cfg.get("cwd"), log=cfg.get("log"), env=env, lazy=lazy,
+        return StrataEngine(exe, launch_args, cwd=cfg.get("cwd"), log=cfg.get("log"), env=env, lazy=lazy,
                             retry_args=mtp_retry_args(cfg, exe, extra or None), retry_vram_args=nodraft_retry_args(cfg, exe, extra or None),
                             inkling=inkling_kind.is_inkling(cfg), muse=muse_kind.is_muse(cfg))
     except Exception as e:
-        if not isinstance(fb, dict) or not fb.get("exe"):
+        # A split fallback has separate arguments. Never retry an adapter load as the base model.
+        if (not isinstance(fb, dict) or not fb.get("exe")
+                or any(str(w).partition("=")[0] == "--lora" for w in launch_args)):
             raise
         msg = str(e).strip()
         why = msg.splitlines()[0][:200] if msg else type(e).__name__
@@ -13116,7 +13121,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                     help="how the KV cache is stored: auto, fp16, bf16, fp8, q8 or q4. The flag wins over \"kv_type\" in the "
                          "config, which wins over $TUNDRA_KV_TYPE; auto keeps the config's arguments and the engine's rule")
     ap.add_argument("--lora", dest="lora", action="append", default=None, metavar="FILE[:SCALE]",
-                    help="load a runtime GGUF LoRA adapter (repeatable; default scale 1.0, 0 is a no-op; also $TUNDRA_LORA)")
+                    help="load a GGUF LoRA adapter (repeatable, default scale 1.0, 0 is a no-op). "
+                         "Overrides $TUNDRA_LORA and the run config's lora list")
     ap.add_argument("--agent-template", "--agent-mode", choices=["off", "on"], default=None,
                     help="working rules for agents in the system message: which tools are there, effort modes, honest reports (off; also $TUNDRA_AGENT_TEMPLATE)")
     ap.add_argument("--clock-inject", choices=["off", "on"], default=None,
@@ -13197,7 +13203,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     split_joined_args(cfg)
     hy41_cvec.apply(ap, a, cfg)
     try:                                                # --tp, --offload, --cvec, --specdec, --no-... of `serve` (serve/modular_env.py): written into the engine's arguments, or the start stops here
-        cfg = modular_env.apply(cfg, engine=a.engine == "strata")
+        cfg = modular_env.apply(cfg, engine=a.engine == "strata", config_path=a.config)
     except ValueError as exc:
         ap.error("\n".join(getattr(exc, "errors", None) or [str(exc)]))
     for line in modular_env.lines(cfg):
@@ -13489,6 +13495,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                   sampling_defaults=sampling_defaults,
                   fit_max_tokens=a.fit_max_tokens or (not a.no_fit_max_tokens and cfg.get("fit_max_tokens") is not False))
     svc.launch_attestation = launch_attestation
+    svc.lora_bindings = cfg.get(modular_env.MARK, {}).get("lora_adapters", [])
     svc.tools_off = modular_env.disabled(cfg, "tools")          # --no-tools / --no-thinking of `serve` (serve/modular_env.py)
     svc.thinking_off = modular_env.disabled(cfg, "thinking")
     spawn = getattr(engine, "spawn", None)                       # --kv-type, the run config's "kv_type" or TUNDRA_KV_TYPE, for /v1/status

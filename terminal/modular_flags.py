@@ -30,7 +30,10 @@ cannot take stops the start with exit code 2: nothing is dropped in silence
 and in a direct run of an engine program. A flag wins over TUNDRA_<NAME>, which
 wins over STRATA_<NAME>.
 
-`--kv-type` is the one setting a run config can also name: its "kv_type" key. One source
+`--lora` replaces the entire adapter list. Without a flag or an environment
+setting, serve reads "lora" from the run config (serve/modular_env.py).
+
+A run config can also name the KV format with its "kv_type" key. One source
 decides, the first of these that names a format: the flag, the key, TUNDRA_KV_TYPE,
 STRATA_KV_TYPE, the same two variables in the run config's "env" block, then auto, the
 default, which changes nothing. An empty variable is not set. Only the source that
@@ -123,7 +126,8 @@ modular engine options (every model family):
   --cvec-gate think|always     conditional reasoning gate for additive --cvec (TUNDRA_CVEC_GATE, default think)
   --cvec-deadline N            optional hardened reasoning deadline exit window (TUNDRA_CVEC_DEADLINE, default 0)
   --lora FILE.gguf[:SCALE]     a runtime GGUF LoRA adapter, repeatable (TUNDRA_LORA, ';' between entries;
-                               default scale 1.0, 0 is a no-op)
+                               default scale 1.0, 0 is a no-op). Replaces TUNDRA_LORA,
+                               which in turn replaces the config's "lora" list
   --specdec auto|dflash2|dfly|dspark|mtp|off
                                speculative decoding (TUNDRA_SPECDEC, default auto)
   --router-plugin NAME[:ARG]   a custom expert router hook (TUNDRA_ROUTER_PLUGIN)
@@ -557,6 +561,18 @@ def parse_lora(text: str) -> LoraAdapter:
     return LoraAdapter(head, scale, scale_explicit=True)
 
 
+def check_lora_file(path: str) -> None:
+    """Check readability before starting a worker. The native loader validates the GGUF contents."""
+    try:
+        file = Path(path)
+        if not file.is_file():
+            raise ValueError(f"file not found: {path}")
+        with file.open("rb") as stream:
+            stream.read(1)
+    except OSError as exc:
+        raise ValueError(f"cannot read LoRA adapter {path}: {exc.strerror or exc}") from exc
+
+
 def parse_nonneg_int(text: str) -> int:
     text = text.strip()
     if not _INTEGER.fullmatch(text):
@@ -680,12 +696,15 @@ class _Reader:
         if not item.path.lower().endswith(".gguf"):
             self.fail(origin, f"a .gguf file is expected, got '{item.path}'")
             return None
-        item.path = self.path(item.path)
+        try:
+            item.path = self.path(item.path)
+            if check_files:
+                check_lora_file(item.path)
+        except (RuntimeError, ValueError) as exc:
+            self.fail(origin, str(exc))
+            return None
         if ";" in item.path:
             self.fail(origin, "a LoRA adapter path cannot contain ';'")
-            return None
-        if check_files and not Path(item.path).is_file():
-            self.fail(origin, f"file not found: {item.path}")
             return None
         return item
 
@@ -944,6 +963,8 @@ def parse(argv, environ=None, *, check_files: bool = True, cwd=None):
         scale_flags = _env(environ, "LORA_SCALE_FLAG")
         scale_env = _env(environ, "LORA_SCALE")
         entries = [entry.strip() for entry in found[1].split(";") if entry.strip()] if found else []
+        if found and not entries:
+            read.fail(found[0], "a file is expected")
         read_all = True
         for entry in entries:
             item = read.lora(found[0], entry, check_files)

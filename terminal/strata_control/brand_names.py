@@ -47,7 +47,7 @@ def engine_name(value):
 
 
 #: Names whose empty value is not set (terminal/modular_flags.py): an empty one does not replace the older spelling.
-_EMPTY_IS_UNSET = ("KV_TYPE",)
+_EMPTY_IS_UNSET = ("KV_TYPE", "LORA", "LORA_SCALE", "LORA_SCALE_FLAG")
 
 
 def internal_env(values):

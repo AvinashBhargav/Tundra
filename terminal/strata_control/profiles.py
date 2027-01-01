@@ -155,9 +155,40 @@ def validate_profile(value: object, *, expected_name: str | None = None) -> dict
     return value
 
 
-def read_run_config(path: Path) -> dict:
+def decode_run_config(text: str, *, launch_env=None) -> dict:
+    """Keep the usual JSON types, but catch lossy decoding inside the adapter list."""
+    cfg = json.loads(text)
+    if not isinstance(cfg, dict) or "lora" not in cfg:
+        return cfg
+    # Both launchers put CLI adapters in the environment before reading the run config.
+    # Readers that may save the file always check the original list.
+    if launch_env is not None and any(launch_env.get(k, "").strip() for k in ("TUNDRA_LORA", "STRATA_LORA")):
+        del cfg["lora"]
+        return cfg
+    # The normal decoder keeps the last duplicate and turns 1e-400 into a disabled
+    # adapter. Inspect the original pairs and numeric tokens only for this option.
+    pairs = json.loads(text, object_pairs_hook=tuple, parse_float=str)
+    stacks = [value for key, value in pairs if key == "lora"]
+    if len(stacks) != 1:
+        raise ProfileError('duplicate "lora" field in run config')
+    if isinstance(stacks[0], list):
+        for i, fields in enumerate(stacks[0]):
+            if not isinstance(fields, tuple):
+                continue  # the serving schema reports a non-object
+            entry = dict(fields)
+            if len(entry) != len(fields):
+                raise ProfileError(f"lora[{i}]: duplicate field in adapter")
+            scale = entry.get("scale")
+            if isinstance(scale, str) and cfg["lora"][i].get("scale") == 0 and re.search("[1-9]", scale.lower().partition("e")[0]):
+                raise ProfileError(f"lora[{i}].scale: non-zero value underflows to zero")
+    return cfg
+
+
+def read_run_config(path: Path, *, launch_env=None) -> dict:
     try:
-        cfg = json.loads(path.read_text(encoding="utf-8-sig"))
+        cfg = decode_run_config(path.read_text(encoding="utf-8-sig"), launch_env=launch_env)
+    except ProfileError:
+        raise
     except (OSError, ValueError) as exc:
         raise ProfileError(f"cannot read run config ({type(exc).__name__})", 5) from None
     if isinstance(cfg, dict):                                # paths into a version folder of Strata's own that an update removed: the current one

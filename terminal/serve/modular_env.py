@@ -53,10 +53,11 @@ import os
 import re
 import struct
 import sys
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 #: The key of a run config that holds what this module settled (never written to a file).
 MARK = "_modular"
+LORA_INDEX = re.compile(r"[+-]?[0-9]+")
 #: Hy4.1 has 42 blocks: the last layer a control vector can name (downstream/hy41/src/hy4flash_gguf/cvec_load.hpp).
 HY41_LAST_LAYER = 41
 #: The request keys that offer tools to the model, on the three APIs.
@@ -831,19 +832,115 @@ def _without_vision(args: _Args, cfg: dict) -> None:
         args.drop(flag, 0)
 
 
-def apply(cfg: dict, environ=None, *, engine: bool = True) -> dict:
+def canonical_lora_adapter_name(path: str) -> str:
+    """Match the native name advertised by tundra::core::lora_canonical_adapter_name()."""
+    base = str(path or "").replace("\\", "/").rsplit("/", 1)[-1]
+    for suffix in (".gguf", ".lora"):
+        if len(base) > len(suffix) and base.lower().endswith(suffix):
+            base = base[:-len(suffix)]
+    return base or "adapter"
+
+
+def _profile_lora(shared, entries, config_path):
+    """Build the same ordered specs as --lora, keeping request aliases on the server only."""
+    if not isinstance(entries, list):
+        raise shared.ModularFlagError(['"lora": expected an array of adapter objects'])
+    items, bindings, owners = [], [], {}
+    for i, entry in enumerate(entries):
+        label = f"lora[{i}]"
+        if not isinstance(entry, dict):
+            raise shared.ModularFlagError([f"{label}: expected an object with a path"])
+        unknown = entry.keys() - {"path", "scale", "alias"}
+        if unknown:
+            raise shared.ModularFlagError([f"{label}: unknown field(s): {', '.join(sorted(unknown))}"])
+        raw = entry.get("path")
+        if not isinstance(raw, str) or not raw.strip() or not raw.lower().endswith(".gguf"):
+            raise shared.ModularFlagError([f"{label}.path: expected a nonempty .gguf file path"])
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+            raise shared.ModularFlagError([f"{label}.path: control characters are not allowed"])
+        scale = entry.get("scale", 1.0)
+        if type(scale) not in (float, int):
+            raise shared.ModularFlagError([f"{label}.scale: expected a finite number"])
+        try:
+            scale = shared.parse_lora_scale(str(scale))
+        except ValueError as exc:
+            raise shared.ModularFlagError([f"{label}.scale: {exc}"]) from exc
+        alias = entry.get("alias")
+        if "alias" in entry and (not isinstance(alias, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]*", alias)):
+            raise shared.ModularFlagError([f"{label}.alias: expected an identifier matching [A-Za-z_][A-Za-z0-9_-]*"])
+        try:
+            path = Path(raw).expanduser()
+            if not path.is_absolute():
+                # A drive or root alone can discard the config directory when joined on Windows.
+                win = PureWindowsPath(path)
+                if win.drive or win.root:
+                    raise ValueError("use a full drive path or a path relative to the run config")
+                if not config_path:
+                    raise ValueError("a relative path requires the run config's file location")
+                path = Path(config_path).resolve().parent / path
+            # Preserve a .gguf symlink's name even if its target is a content-addressed blob.
+            full = str(path.parent.resolve() / path.name)
+            if any(ord(ch) < 32 or ord(ch) == 127 for ch in full):
+                raise ValueError("the resolved path contains control characters")
+            if ";" in full or ":" in path.name:
+                raise ValueError(f"expected a path without ';' and a filename without ':': {full}")
+            shared.check_lora_file(full)
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise shared.ModularFlagError([f"{label}.path: {exc}"]) from exc
+        name = canonical_lora_adapter_name(full)
+        if LORA_INDEX.fullmatch(name):
+            index = int(name)
+            if 0 <= index < len(entries) and index != i:
+                raise shared.ModularFlagError([f"{label}.path: name {name!r} conflicts with another adapter's index"])
+        keys = tuple(dict.fromkeys(key for key in (name, path.name, full, raw, alias) if key))
+        for key in keys:
+            if key in owners:
+                raise shared.ModularFlagError([f"{label}: duplicate adapter name or alias {key!r} (see {owners[key]})"])
+            owners[key] = label
+        items.append(shared.LoraAdapter(full, scale, scale_explicit="scale" in entry))
+        bindings.append({"name": name, "default_scale": scale, "aliases": keys})
+    return items, bindings
+
+
+def _without_extra_lora(section, *keys):
+    """Replica and split arguments are appended after the family has built its adapter list."""
+    if not isinstance(section, dict):
+        return section
+    out = dict(section)
+    for key in keys:
+        words = section.get(key)
+        if isinstance(words, list) and any(str(word).partition("=")[0] == "--lora" for word in words):
+            out[key] = _Args._without([str(word) for word in words], "--lora", 1)
+    return out
+
+
+def apply(cfg: dict, environ=None, *, engine: bool = True, config_path=None) -> dict:
     """The run config with the settled flags written in, for the engine and for the server.  `cfg` itself is not
     changed; a config that asks for nothing comes back as it is.  `engine=False` (the mock engine) keeps the engine's
     arguments and takes only the four capability switches.  ModularFlagError: a wrong variable, or a setting the
     family's engine cannot take."""
     shared = flags()
-    if shared is None or not isinstance(cfg, dict):
+    if not isinstance(cfg, dict):
+        return cfg
+    if shared is None:
+        if "lora" in cfg:
+            raise ValueError('"lora" is not supported in this server build (modular_flags unavailable)')
         return cfg
     config = settled(environ)
     kv, origin, source, asked = _kv_asked(shared, cfg, config)
-    if config is None and origin == "default":
+    if config is None and origin == "default" and "lora" not in cfg:
         return cfg
     config = config or shared.ModularConfig()
+    bindings = []
+    if not config.lora and "lora" in cfg:
+        config.lora, bindings = _profile_lora(shared, cfg["lora"], config_path)
+    elif config_path and config.lora:
+        # Direct server starts can bypass the CLI's file checks.
+        try:
+            for item in config.lora:
+                shared.check_lora_file(item.path)
+        except ValueError as exc:
+            raise shared.ModularFlagError([f"--lora: {exc}"]) from exc
     out = dict(cfg)
     typed = config.to_argv()
     if KV_FLAG in typed:                             # the KV format has a line of its own: the key of the run config can name it too
@@ -852,11 +949,26 @@ def apply(cfg: dict, environ=None, *, engine: bool = True) -> dict:
             "kv": {"type": kv, "origin": origin, "source": source, "engine": [], "stored": kv, "flag": False}}
     if config.agent():                               # for the server, not for the engine (serve/agent_template.py)
         mark["agent"] = config.agent()
+    if bindings:
+        mark["lora_adapters"] = bindings
+    if config.lora or "lora" in cfg:
+        if isinstance(cfg.get("replicas"), list):
+            out["replicas"] = [_without_extra_lora(replica, "args") for replica in cfg["replicas"]]
+        if isinstance(cfg.get("split_serve"), dict):
+            out["split_serve"] = _without_extra_lora(cfg["split_serve"], "prefill_args", "decode_args")
+        if isinstance(cfg.get("split_fallback"), dict):
+            out["split_fallback"] = _without_extra_lora(cfg["split_fallback"], "args", "user_args")
+        # child_env merges the profile's env after scrubbing the process environment.
+        for prefix in (shared.ENV_PREFIX, shared.LEGACY_ENV_PREFIX):
+            for key in ("LORA", "LORA_SCALE", "LORA_SCALE_FLAG"):
+                mark["env"][prefix + key] = None
     if engine and isinstance(cfg.get("args"), list):
         family = family_of(cfg)
         rules = shared.FAMILY_SUPPORT[family]
         errors = shared.family_errors(family, config)
         args = _Args(out)
+        if "lora" in cfg and not config.lora:
+            args.drop("--lora")                      # an empty list clears legacy args and user_args
         if not errors:
             try:
                 _TRANSLATE[family](args, config, out, mark["env"], rules.label)
