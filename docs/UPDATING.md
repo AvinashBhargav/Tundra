@@ -1,7 +1,7 @@
 # Updating Tundra
 
-One command moves your Tundra folder to the newest release. Your models, your profiles and your Python
-environment stay exactly where they are.
+Stop the server and run the command for your platform from the extracted Tundra folder.
+It updates the channel you have installed. Your models, profiles and Python environment stay in place.
 
 ```sh
 bin/tundra update            # Linux
@@ -38,16 +38,29 @@ bin/tundra update --dry-run    # also downloads and verifies the archive and lis
 
 ## Stable and nightly
 
-`stable` is the default and follows the normal releases. `nightly` follows a rolling test build that is
-rebuilt often and may break.
+The release archives start on `stable`. Switch to `nightly` for the latest features and fixes from
+`main`. Nightly builds can be less reliable. Run the stable command to switch back, even when the
+stable version number is lower. After a switch, `update` without flags follows the new channel.
 
+Linux
 ```sh
-bin/tundra update --nightly             # the same as --channel nightly
-bin/tundra update --channel stable      # back to normal releases
-bin/tundra update --tag v0.3.2          # one exact release
+bin/tundra update --channel stable
+bin/tundra update --nightly
 ```
 
-The scheduled Linux build runs at 03:00 UTC. It builds separate `q4_lite` and `flash_next` archives, checks their runtime compatibility and runs a Docker smoke test before updating the rolling pre-release. A failed run can leave the last passing build in place. Keep the geometry that matches your installed model.
+Windows (Command Prompt)
+```bat
+bin\tundra.cmd update --channel stable
+bin\tundra.cmd update --nightly
+```
+
+Use `--tag v0.3.2` to select an exact release. Add `--check` to preview a switch or `--dry-run` to
+download and verify the archive without installing it.
+
+The nightly build is scheduled for 03:00 UTC. It checks both Linux archives (`q4_lite` and
+`flash_next`) and the Windows ZIP (`q4_lite`) before publishing the `nightly` pre-release.
+If a build fails, the updater uses the last successful build. Until the first successful
+publication it reports that no nightly release is available and leaves the installation unchanged.
 
 For a Docker deployment, select the desired `TUNDRA_VERSION` and rebuild the image. Retain the mounted model and configuration directories.
 

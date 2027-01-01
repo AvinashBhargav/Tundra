@@ -1,15 +1,10 @@
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="../brand/assets/tundra-wordmark-dark.svg">
-    <img src="../brand/assets/tundra-wordmark-light.svg" width="420" alt="Tundra">
-  </picture>
-</p>
+<p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="../brand/assets/tundra-wordmark-dark.svg">
+  <img src="../brand/assets/tundra-wordmark-light.svg" width="420" alt="Tundra">
+</picture></p>
 <h3 align="center">Ampere-first LLM inference engine.</h3>
-<p align="center"><a href="#why-tundra">Why Tundra</a> · <a href="#install">Install</a> · <a href="#models">Models</a> · <a href="#hardware">Hardware</a> · <a href="../../docs/RESEARCH.md">Research</a> · <a href="BENCHMARKS.md">Benchmarks</a> · <a href="BUILDING.md">Build</a></p>
+<p align="center"><a href="#why-tundra">Why Tundra</a> · <a href="#install">Install</a> · <a href="#update">Update</a> · <a href="#models">Models</a> · <a href="#hardware">Hardware</a> · <a href="../../docs/RESEARCH.md">Research</a> · <a href="BENCHMARKS.md">Benchmarks</a> · <a href="BUILDING.md">Build</a></p>
 <p align="center">
-  <img src="https://img.shields.io/badge/NVIDIA_Ampere-sm__86_%2F_sm__80-0369A1?labelColor=0F172A" alt="NVIDIA Ampere sm_86 / sm_80">
-  <img src="https://img.shields.io/badge/CUDA-12.8-0284C7?labelColor=0F172A" alt="CUDA 12.8">
-  <img src="https://img.shields.io/badge/Linux_%26_Windows-x86__64-0369A1?labelColor=0F172A" alt="Linux and Windows x86_64">
+  <img src="https://img.shields.io/badge/NVIDIA_Ampere-sm__86_%2F_sm__80-0369A1?labelColor=0F172A" alt="NVIDIA Ampere sm_86 / sm_80"> <img src="https://img.shields.io/badge/CUDA-12.8-0284C7?labelColor=0F172A" alt="CUDA 12.8"> <img src="https://img.shields.io/badge/Linux_%26_Windows-x86__64-0369A1?labelColor=0F172A" alt="Linux and Windows x86_64">
   <a href="https://github.com/alesha-pro/Tundra/releases/tag/v0.3.2"><img src="https://img.shields.io/badge/version-v0.3.2-0284C7?labelColor=0F172A" alt="v0.3.2"></a>
   <a href="../../LICENSE"><img src="https://img.shields.io/badge/License-MIT-0369A1?labelColor=0F172A" alt="MIT License"></a>
 </p>
@@ -42,7 +37,6 @@ python3 -m venv .venv && . .venv/bin/activate && python -m pip install -r requir
 ```
 
 ### Windows 10/11 x64 (Command Prompt)
-
 ```bat
 curl.exe -fLO https://github.com/alesha-pro/Tundra/releases/download/v0.3.2/tundra-0.3.2-windows-x86_64-cuda12.8.zip
 mkdir tundra && tar.exe -xf tundra-0.3.2-windows-x86_64-cuda12.8.zip -C tundra && cd tundra
@@ -51,10 +45,17 @@ python -m venv .venv && call .venv\Scripts\activate.bat && python -m pip install
 
 Point your API client at `http://127.0.0.1:8080/v1`.
 
-## Models
-Choose a model below. For [Ling-3.2-Air](../../docs/LING.md), build the separate source runner.
+## Update
+Stop the server and run one command from your Tundra folder. [Updates](../../docs/UPDATING.md) keep your models, profiles and `.venv` in place.
+- **Stable** installs the latest full release, even if you're on nightly.
+  - Linux `bin/tundra update --channel stable`
+  - Windows (Command Prompt) `bin\tundra.cmd update --channel stable`
+- **Nightly** is the latest successful build from `main`, with new features and fixes ahead of the next release.
+  - Linux `bin/tundra update --nightly`
+  - Windows (Command Prompt) `bin\tundra.cmd update --nightly`
 
-On Windows use `bin\tundra.cmd` in place of `bin/tundra`. [Setup and options](BUILDING.md#model-profiles).
+## Models
+Choose a model below. For [Ling-3.2-Air](../../docs/LING.md), build the separate source runner. On Windows use `bin\tundra.cmd` in place of `bin/tundra`. [Setup and options](BUILDING.md#model-profiles).
 
 <details><summary><img src="../../docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen4-35B-A3B</b></summary>
 

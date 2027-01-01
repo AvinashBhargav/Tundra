@@ -213,8 +213,8 @@ def publish(server: Server, tmp_path: Path, *, version=NEW, commit=NEW_COMMIT, t
     if name is None:
         if platform == "windows":
             name = f"tundra-{version}-windows-x86_64-cuda12.8.zip"
-        elif geometry == "flash_next":
-            name = f"tundra-{version}-flash_next-linux-x86_64-cuda12.8.tar.gz"
+        elif geometry == "flash_next" or channel == "nightly":
+            name = f"tundra-{version}-{geometry}-linux-x86_64-cuda12.8.tar.gz"
         else:
             name = f"tundra-{version}-linux-x86_64-cuda12.8.tar.gz"
     archive = pack(tree, tmp_path / name) if archive_hook is None else archive_hook(tree, tmp_path / name)
@@ -293,6 +293,55 @@ def test_no_nightly_release_yet(install, server):
     assert code == up.NOT_FOUND and "no nightly release" in err
 
 
+@pytest.mark.parametrize("platform,geometry", [("linux", "q4_lite"), ("linux", "flash_next"), ("windows", "q4_lite")])
+def test_switch_channels_and_follow_installed_channel(install, server, tmp_path, monkeypatch, platform, geometry):
+    """Exercise both release endpoints and the actual swap, including Windows' deferred commands."""
+    users = user_snapshot(install)
+    meta = json.loads((install / up.META).read_text())
+    meta.update(platform=platform, geometry=geometry)
+    (install / up.META).write_text(json.dumps(meta))
+    monkeypatch.setattr(up, "host_platform", lambda: platform)
+    scripts = []
+    monkeypatch.setattr(up, "launch_windows_helper", lambda script, root: scripts.append(script))
+    nightly = OLD + ".20270101"
+    for channel, flags, version, endpoint in (
+        ("nightly", ["--nightly"], nightly, "tags/nightly"),
+        ("stable", ["--channel", "stable"], OLD, "latest"),
+    ):
+        target = publish(server, tmp_path, platform=platform, geometry=geometry, version=version, channel=channel,
+                         tag="nightly" if channel == "nightly" else f"v{version}", latest=channel == "stable",
+                         prerelease=channel == "nightly", commit=NEW_COMMIT if channel == "nightly" else OLD_COMMIT)
+        before = snapshot(install)
+        code, out, err = update(install, server, *flags, "--check", "--json")
+        assert code == 0, err
+        check = json.loads(out)
+        assert check["update_available"] and check["asset"] == target["name"]
+        assert server.paths()[-1] == f"/repos/{up.REPO}/releases/{endpoint}"
+        code, out, err = update(install, server, *flags, "--dry-run")
+        assert code == 0 and "SHA-256 verified" in out, err
+        assert snapshot(install) == before and not scripts
+        code, out, err = update(install, server, *flags, "--yes")
+        assert code == 0, err
+        if platform == "windows":
+            model = CmdModel(scripts.pop().read_bytes().decode(), str(install), install,
+                             f"{up.STAGE_DIR}/apply-update.cmd", alive=1)
+            assert model.run() == 0 and not model.paused, model.said
+        installed = up.read_install(install)
+        assert (installed.channel, installed.version, installed.geometry) == (channel, version, geometry)
+        assert user_snapshot(install) == users
+        code, out, err = update(install, server, "--yes")
+        assert code == 0 and "up to date" in out, err
+        assert server.paths()[-1] == f"/repos/{up.REPO}/releases/{endpoint}"
+
+
+@pytest.mark.parametrize("nightly", ["0.2.1.20270101", OLD])
+def test_explicit_switch_to_lower_or_same_nightly(install, server, tmp_path, nightly):
+    publish(server, tmp_path, version=nightly, commit=OLD_COMMIT, tag="nightly", latest=False,
+            prerelease=True, channel="nightly")
+    code, _, err = update(install, server, "--channel", "nightly", "--yes")
+    assert code == 0 and up.read_install(install).channel == "nightly", err
+
+
 def test_tag_pins_a_release(install, server, tmp_path):
     publish(server, tmp_path, version="0.2.1", latest=False)
     code, out, _ = update(install, server, "--check", "--tag", "v0.2.1")
@@ -352,6 +401,8 @@ def test_asset_matching_accepts_a_geometry_suffix(tmp_path):
 def test_no_matching_archive_fails_closed(install, server, tmp_path):
     publish(server, tmp_path, platform="windows")                   # the release has only a Windows archive
     before = snapshot(install)
+    code, out, err = update(install, server, "--check", "--json")
+    assert code == 0 and not json.loads(out)["update_available"], err
     code, _, err = update(install, server, "--yes")
     assert code == up.NOT_FOUND and "has no archive for this build (linux x86_64 cuda12.8 q4_lite)" in err
     assert snapshot(install) == before
@@ -1231,7 +1282,10 @@ def test_standalone_run_updates_a_pre_meta_folder(install, server, tmp_path, cap
 
 def test_nightly_commit_from_the_notes(install, server, tmp_path):
     """A nightly built from a branch names its commit in the notes; the same commit is not offered again."""
-    publish(server, tmp_path, version=OLD, commit="main", tag="nightly", latest=False, prerelease=True)
+    meta = json.loads((install / up.META).read_text())
+    meta["channel"] = "nightly"
+    (install / up.META).write_text(json.dumps(meta))
+    publish(server, tmp_path, version=OLD, commit="main", tag="nightly", latest=False, prerelease=True, channel="nightly")
     doc = json.loads(server.routes[f"/repos/{up.REPO}/releases/tags/nightly"][1])
     doc["body"] = f"Rolling build.\n\nCommit: {OLD_COMMIT}\n"
     server.routes[f"/repos/{up.REPO}/releases/tags/nightly"] = (200, json.dumps(doc).encode(), "application/json")

@@ -32,6 +32,9 @@ jobs:
       matrix: ${{ steps.plan.outputs.matrix }}
       full_pair: ${{ steps.plan.outputs.full_pair }}
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Compute nightly build matrix and version
         id: plan
         env:
@@ -42,6 +45,7 @@ jobs:
           import datetime as dt
           import json
           import os
+          from pathlib import Path
 
           event = os.environ.get("EVENT_NAME", "")
           req = "both" if event == "schedule" else (os.environ.get("REQ_GEOMETRY") or "both")
@@ -62,7 +66,9 @@ jobs:
           legs = all_legs if req == "both" else [leg for leg in all_legs if leg["geometry"] == req]
           if not legs:
               raise SystemExit(f"unknown geometry: {req}")
-          version = "0.3.0." + dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d")
+          # Older stable clients compare numeric versions even when switching channels.
+          base = json.loads(Path("brand/brand.json").read_text(encoding="utf-8"))["version"]
+          version = base + "." + dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d")
           full_pair = "true" if len(legs) == 2 else "false"
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
               fh.write(f"version={version}\n")
@@ -111,12 +117,58 @@ jobs:
           tar xzf "${{ matrix.out }}"/*.tar.gz -C smoke
           ver_out="$(smoke/bin/tundra --version)"
           echo "$ver_out"
-          printf "%s\n" "$ver_out" | grep -Fq "$NIGHTLY_VERSION"
+          printf "%s\n" "$ver_out" | grep -Fq "tundra $NIGHTLY_VERSION (nightly"
           grep -Eq "^tokenizers==" smoke/requirements.txt
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
           path: ${{ matrix.out }}/
+          if-no-files-found: error
+  windows:
+    needs: plan
+    if: needs.plan.outputs.full_pair == 'true' || inputs.geometry == 'q4_lite'
+    runs-on: windows-2022
+    timeout-minutes: 330
+    env:
+      NIGHTLY_VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
+        with:
+          arch: x64
+      - uses: Jimver/cuda-toolkit@c35baa1a18fd1fc9dcf47c5bd839bf30559c0bc3 # v0.2.24
+        with:
+          cuda: "12.8.1"
+          method: local
+      - name: Build and verify the Windows sm_86 archive
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -m pip install cmake==3.31.10 ninja -r terminal/requirements.txt
+          $env:CUDAToolkit_ROOT = $env:CUDA_PATH.Replace("\","/")
+          cmake -S engine --preset ampere-first -DSTRATA_NANO_SM86=ON
+          cmake --build engine/build/ampere-first --target ampere-products -j 3
+          python downstream/ci/package.py engine/build/ampere-first --version $env:NIGHTLY_VERSION --channel nightly --arch 86 --out dist
+          Get-Content dist/SHA256SUMS | ForEach-Object {
+            $hash, $name = $_ -split '  ', 2
+            if ((Get-FileHash "dist/$name" -Algorithm SHA256).Hash -ne $hash) { throw $name }
+          }
+          New-Item -ItemType Directory smoke | Out-Null
+          tar.exe -xf "dist/tundra-$env:NIGHTLY_VERSION-windows-x86_64-cuda12.8.zip" -C smoke
+          $version = & .\smoke\bin\tundra.cmd --version
+          if ($version -notlike "tundra $env:NIGHTLY_VERSION (nightly*") { throw "Unexpected version: $version" }
+          & .\smoke\bin\tundra.cmd update --help
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tundra-nightly-windows-x86_64-cuda12.8
+          path: dist/
+          compression-level: 0
           if-no-files-found: error
   docker-smoke:
     needs: linux
@@ -128,6 +180,7 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
+          pattern: tundra-nightly-linux-*
           path: nightly-artifacts
       - name: Smoke test Linux CUDA archives in a clean container
         run: |
@@ -142,8 +195,9 @@ jobs:
     needs:
       - plan
       - linux
+      - windows
       - docker-smoke
-    if: (github.event_name == 'schedule' || inputs.publish == true) && needs.plan.outputs.full_pair == 'true'
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || inputs.publish == true) && needs.plan.outputs.full_pair == 'true'
     concurrency:
       group: tundra-nightly-publish
       cancel-in-progress: false
@@ -162,7 +216,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: nightly-artifacts
-      - name: Prepare and verify complete nightly geometry pair
+      - name: Verify both Linux archives and the Windows ZIP
         run: |
           set -euo pipefail
           mkdir -p release-assets
@@ -177,6 +231,9 @@ jobs:
             dest="release-assets/tundra-${NIGHTLY_VERSION}-${geom}-linux-x86_64-cuda12.8.tar.gz"
             cp "$1" "$dest"
           done
-          (cd release-assets && sha256sum *.tar.gz > SHA256SUMS && sha256sum -c SHA256SUMS)
+          dir="nightly-artifacts/tundra-nightly-windows-x86_64-cuda12.8"
+          (cd "$dir" && sha256sum -c SHA256SUMS)
+          cp "$dir/tundra-${NIGHTLY_VERSION}-windows-x86_64-cuda12.8.zip" release-assets/
+          (cd release-assets && sha256sum *.tar.gz *.zip > SHA256SUMS && sha256sum -c SHA256SUMS)
       - name: Publish rolling nightly pre-release with backup and rollback
         run: downstream/ci/publish_nightly.sh

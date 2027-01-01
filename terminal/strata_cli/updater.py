@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: MIT
 """`tundra update`: move a Tundra release folder to a newer release, or back to the previous one.
 
-    tundra update                    the newest stable release for this folder's build (asks first)
+    tundra update                    the newest release on this folder's channel (asks first)
+    tundra update --channel stable   the latest stable release, even from a nightly build
     tundra update --nightly          the rolling nightly pre-release instead (same as --channel nightly)
     tundra update --tag v0.2.3       one release by its tag
     tundra update --check            say what is installed, what is newest and its highlights; change nothing
@@ -1274,7 +1275,7 @@ def add_arguments(p: argparse.ArgumentParser) -> None:
     p.description = ("Update this Tundra folder to the newest release from GitHub. Models, profiles, .venv and caches are never "
                      "touched, and the replaced files are kept for one --rollback.")
     group = p.add_argument_group("release updates")
-    group.add_argument("--channel", choices=CHANNELS, default=None, help="stable (the default) or nightly")
+    group.add_argument("--channel", choices=CHANNELS, default=None, help="switch to stable or nightly (default: stay on the installed channel)")
     group.add_argument("--nightly", action="store_true", help="the same as --channel nightly")
     group.add_argument("--tag", default=None, metavar="vX.Y.Z", help="update to this release instead of the newest one")
     group.add_argument("--rollback", action="store_true", help="put back the version the last update replaced")
@@ -1401,11 +1402,17 @@ def _run(a, ui: Ui, result: dict) -> int:
     http = make_http(api_base, install.version)
     release = fetch_release(http, api_base, channel, a.tag)
     latest = release.version
-    newer = is_newer(latest, install.version, channel=channel, latest_commit=release.commit, current_commit=install.commit)
+    # A channel change also replaces install-meta.json. The target can have the
+    # same version or a lower one, e.g. 0.3.1.20270101 back to 0.3.1.
+    switching = not a.tag and channel != install.channel
+    available = switching or is_newer(latest, install.version, channel=channel, latest_commit=release.commit,
+                                      current_commit=install.commit)
     result.update({"mode": "release", "channel": channel, "installed": install.version, "installed_commit": install.commit,
-                   "latest": latest, "tag": release.tag, "update_available": newer, "highlights": highlights(release.body)})
+                   "latest": latest, "tag": release.tag, "update_available": available, "highlights": highlights(release.body)})
     ui.say(f"Tundra update ({channel} channel)")
     ui.say(f"  Installed: {install.describe()}")
+    if switching:
+        ui.say(f"  Channel:   {install.channel} -> {channel}")
     if install.inferred:
         ui.say(f"             read from the folder (no {META}); build {install.geometry or 'unknown'} from {install.geometry_source}")
     published = f", published {release.published[:10]}" if release.published else ""
@@ -1422,9 +1429,11 @@ def _run(a, ui: Ui, result: dict) -> int:
         ui.say(f"  Archive:   {exc}")
     notes = result["highlights"]
     if a.check:
-        if newer:
-            how = "Run the same command without --check" if install.inferred else "Run 'bin/tundra update'"
-            ui.say(f"  Status:    Tundra {latest} is available. {how} to upgrade.")
+        if asset is None:
+            result["update_available"] = False
+            ui.say("  Status:    no matching archive.")
+        elif available:
+            ui.say(f"  Status:    Tundra {latest} is available. Run the same command without --check to install it.")
         else:
             ui.say("  Status:    up to date.")
         if notes:
@@ -1433,11 +1442,11 @@ def _run(a, ui: Ui, result: dict) -> int:
             for line in notes:
                 ui.say("  " + line)
         return OK
-    if not newer and not a.tag and not a.dry_run:
+    if not available and not a.tag and not a.dry_run:
         ui.say("  Status:    up to date. Nothing to do.")
         return OK
-    if a.tag and version_key(latest) and version_key(install.version) and version_key(latest) < version_key(install.version):
-        ui.say("  Note:      this release is older than the installed one.")
+    if (a.tag or switching) and version_key(latest) and version_key(install.version) and version_key(latest) < version_key(install.version):
+        ui.say("  Note:      this release has a lower version number than the installed one.")
     previous = read_backup(root)
     if previous and previous.get("state") != "done" and not a.dry_run:
         raise UpdateError("An earlier update did not finish. Run 'bin/tundra update --rollback' first.", REFUSED)

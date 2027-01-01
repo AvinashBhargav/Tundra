@@ -9,7 +9,7 @@
 #   NIGHTLY_VERSION numeric nightly version (for example 0.3.0.20261231)
 #
 # Optional environment:
-#   ASSETS_DIR      directory containing both geometry archives and SHA256SUMS (default: release-assets)
+#   ASSETS_DIR      directory containing both Linux archives, the Windows ZIP and SHA256SUMS (default: release-assets)
 #   TAG             release tag name (default: nightly)
 
 set -euo pipefail
@@ -24,14 +24,20 @@ for var in GH_REPO GITHUB_SHA NIGHTLY_VERSION; do
   fi
 done
 
-ARCHIVE_Q4="tundra-${NIGHTLY_VERSION}-q4_lite-linux-x86_64-cuda12.8.tar.gz"
-ARCHIVE_FN="tundra-${NIGHTLY_VERSION}-flash_next-linux-x86_64-cuda12.8.tar.gz"
-EXPECTED_ASSETS="$(printf '%s\n%s\n%s\n' "$ARCHIVE_Q4" "$ARCHIVE_FN" "SHA256SUMS" | LC_ALL=C sort)"
-
-for name in "$ARCHIVE_Q4" "$ARCHIVE_FN" "SHA256SUMS"; do
+archives=(
+  "tundra-${NIGHTLY_VERSION}-q4_lite-linux-x86_64-cuda12.8.tar.gz"
+  "tundra-${NIGHTLY_VERSION}-flash_next-linux-x86_64-cuda12.8.tar.gz"
+  "tundra-${NIGHTLY_VERSION}-windows-x86_64-cuda12.8.zip"
+)
+EXPECTED_ASSETS="$(printf '%s\n' "${archives[@]}" SHA256SUMS | LC_ALL=C sort)"
+upload_paths=()
+for name in "${archives[@]}" SHA256SUMS; do
   if [ ! -f "$ASSETS_DIR/$name" ]; then
     echo "ERROR: missing required release asset $ASSETS_DIR/$name" >&2
     exit 1
+  fi
+  if [ "$name" != SHA256SUMS ]; then
+    upload_paths+=("$ASSETS_DIR/$name")
   fi
 done
 (cd "$ASSETS_DIR" && sha256sum -c SHA256SUMS)
@@ -188,8 +194,7 @@ if [ "$REL_EXISTS" -eq 0 ]; then
   trap rollback_create EXIT
 
   gh release create "$TAG" -R "$GH_REPO" --draft --prerelease --target "$GITHUB_SHA" --title "$TITLE" --notes "$NOTES"
-  gh release upload "$TAG" -R "$GH_REPO" \
-    "$ASSETS_DIR/$ARCHIVE_Q4" "$ASSETS_DIR/$ARCHIVE_FN" "$ASSETS_DIR/SHA256SUMS" --clobber
+  gh release upload "$TAG" -R "$GH_REPO" "${upload_paths[@]}" "$ASSETS_DIR/SHA256SUMS" --clobber
   verify_asset_set "$EXPECTED_ASSETS"
 
   if [ "$TAG_EXISTS" -eq 1 ]; then
@@ -274,7 +279,7 @@ rollback_update() {
 trap rollback_update EXIT
 
 # Upload new archives and SHA256SUMS, then retire superseded assets BEFORE moving refs/tags/nightly.
-gh release upload "$TAG" -R "$GH_REPO" "$ASSETS_DIR/$ARCHIVE_Q4" "$ASSETS_DIR/$ARCHIVE_FN" --clobber
+gh release upload "$TAG" -R "$GH_REPO" "${upload_paths[@]}" --clobber
 gh release upload "$TAG" -R "$GH_REPO" "$ASSETS_DIR/SHA256SUMS" --clobber
 
 if [ -n "$OLD_ASSETS" ]; then

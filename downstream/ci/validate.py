@@ -225,7 +225,7 @@ def workflow(text, release):
 def nightly_workflow(text):
     data = yaml.load(text, Loader=yaml.BaseLoader)
     require(set(data["on"]) == {"schedule", "workflow_dispatch"}, "nightly events")
-    require(set(data["jobs"]) == {"plan", "linux", "docker-smoke", "publish"}, "nightly jobs")
+    require(set(data["jobs"]) == {"plan", "linux", "windows", "docker-smoke", "publish"}, "nightly jobs")
     require(data["permissions"] == {"contents": "read"}, "nightly permissions")
     require(data.get("env", {}).get("CUDA_VISIBLE_DEVICES") == "", "nightly CPU build")
 
@@ -244,9 +244,16 @@ def nightly_workflow(text):
     require(any(s.get("uses") == "actions/checkout@v4" for s in steps), "nightly checkout")
     require(steps[-1]["uses"] == "actions/upload-artifact@v4", "nightly artifacts")
     commands = "\n".join(s.get("run", "") for s in steps)
-    for cmd in ("SpillGate", "--ceiling 2.34", "--channel nightly", "package.py --scan", "SHA256SUMS", "tokenizers=="):
+    for cmd in ("libssl-dev", "SpillGate", "--ceiling 2.34", "--channel nightly", "package.py --scan", "SHA256SUMS", "tokenizers=="):
         require(cmd in commands, "nightly missing " + cmd)
     require("--ceiling 2.35" not in commands, "nightly loose ABI ceiling")
+
+    windows = data["jobs"]["windows"]
+    require(windows["runs-on"] == "windows-2022", "nightly Windows runner")
+    require(windows["steps"][-1]["uses"] == "actions/upload-artifact@v4", "nightly Windows artifact")
+    win_cmds = "\n".join(s.get("run", "") for s in windows["steps"])
+    for cmd in ("ampere-first", "ampere-products", "--channel nightly", "Get-FileHash", "tundra.cmd --version"):
+        require(cmd in win_cmds, "nightly Windows missing " + cmd)
 
     smoke = data["jobs"]["docker-smoke"]
     require(smoke["runs-on"] == "ubuntu-24.04", "nightly smoke runner")
@@ -256,6 +263,8 @@ def nightly_workflow(text):
     publish = data["jobs"]["publish"]
     require(publish["runs-on"] == "ubuntu-24.04", "nightly publish runner")
     require(publish.get("permissions") == {"contents": "write"}, "nightly publish permissions")
+    require(set(publish["needs"]) == {"plan", "linux", "windows", "docker-smoke"}, "nightly publish dependencies")
+    require("github.ref == 'refs/heads/main'" in publish["if"], "nightly publish must use main")
     require("full_pair == 'true'" in str(publish.get("if", "")), "nightly publish must require full pair")
     pub_conc = publish.get("concurrency") or {}
     require(
@@ -271,6 +280,7 @@ def nightly_workflow(text):
         "SHA256SUMS",
         "publish_nightly.sh",
         "tundra-${NIGHTLY_VERSION}-${geom}-linux-x86_64-cuda12.8.tar.gz",
+        "tundra-${NIGHTLY_VERSION}-windows-x86_64-cuda12.8.zip",
     ):
         require(token in pub_cmds, "nightly publish missing " + token)
     pub_script = (HERE / "publish_nightly.sh").read_text(encoding="utf-8")

@@ -109,7 +109,6 @@ def test_product_colors_match_the_artwork():
 def test_nightly_workflow_and_docker_smoke(tmp_path):
     import os
     import subprocess
-    import sys
 
     root = validate.HERE.parents[1]
     nightly_path = root / ".github/workflows/nightly.yml"
@@ -118,6 +117,10 @@ def test_nightly_workflow_and_docker_smoke(tmp_path):
     for old, new in (
         ("contents: read", "contents: write"),
         ("--ceiling 2.34", "--ceiling 2.35"),
+        ("libssl-dev", ""),
+        ("Get-FileHash", "true"),
+        ("      - windows\n", ""),
+        ("github.ref == 'refs/heads/main'", "true"),
         ("docker_smoke_linux.sh", "true"),
         ("publish_nightly.sh", "true"),
         ("tundra-nightly-publish", "tundra-nightly-${{ github.ref }}"),
@@ -131,50 +134,6 @@ def test_nightly_workflow_and_docker_smoke(tmp_path):
     assert os.access(pub_script, os.X_OK)
     subprocess.run(["bash", "-n", str(pub_script)], check=True)
 
-    # Published nightly filenames must be matched by terminal/strata_cli/updater.py for both geometries.
-    term_dir = str(root / "terminal")
-    if term_dir not in sys.path:
-        sys.path.insert(0, term_dir)
-    from strata_cli import updater
-
-    version = "0.3.0.20261231"
-    assets = [
-        updater.Asset(
-            name=f"tundra-{version}-{geom}-linux-x86_64-cuda12.8.tar.gz",
-            size=1024,
-            browser_url=f"https://example.invalid/{geom}.tar.gz",
-            api_url=f"https://example.invalid/api/{geom}",
-        )
-        for geom in ("q4_lite", "flash_next")
-    ]
-    release = updater.Release(
-        tag="nightly",
-        name="Tundra Nightly",
-        prerelease=True,
-        body="",
-        commit="a" * 40,
-        published="2026-12-31T03:00:00Z",
-        url="https://example.invalid/releases/tag/nightly",
-        assets=assets,
-    )
-    assert release.version == version
-    for geom in ("q4_lite", "flash_next"):
-        install = updater.Install(
-            root=tmp_path,
-            version="0.3.2",
-            commit="0000000",
-            channel="nightly",
-            platform="linux",
-            arch="x86_64",
-            cuda="cuda12.8",
-            geometry=geom,
-            managed_paths=["bin"],
-            owned_files=None,
-            inferred=False,
-        )
-        matched = updater.match_asset(release, install)
-        assert matched.name == f"tundra-{version}-{geom}-linux-x86_64-cuda12.8.tar.gz"
-
     script = validate.HERE / "docker_smoke_linux.sh"
     assert script.is_file()
     assert os.access(script, os.X_OK)
@@ -187,6 +146,48 @@ def test_nightly_workflow_and_docker_smoke(tmp_path):
     script_text = script.read_text(encoding="utf-8")
     for required in ("tokenizers==", "import tokenizers", "bin/tundra --version", "ldd", "libcudart.so.12"):
         assert required in script_text
+
+
+@pytest.mark.skipif(__import__("os").name == "nt", reason="Linux workflow commands")
+def test_nightly_plan_and_release_assets(tmp_path):
+    """Run the workflow's plan and packaging steps with three stand-in build artifacts."""
+    import hashlib
+    import os
+    import subprocess
+    import yaml
+
+    root = validate.HERE.parents[1]
+    jobs = yaml.load((root / ".github/workflows/nightly.yml").read_text(), Loader=yaml.BaseLoader)["jobs"]
+    output = tmp_path / "plan"
+    plan = next(s["run"] for s in jobs["plan"]["steps"] if s.get("id") == "plan")
+    subprocess.run(["bash", "-e", "-c", plan], cwd=root, check=True,
+                   env=dict(os.environ, GITHUB_OUTPUT=str(output), EVENT_NAME="schedule"))
+    values = dict(line.split("=", 1) for line in output.read_text().splitlines())
+    version = values["version"]
+    base = json.loads((root / "brand/brand.json").read_text())["version"]
+    assert version.rpartition(".")[0] == base and version.rpartition(".")[2].isdigit()
+    assert values["full_pair"] == "true"
+    matrix = json.loads(values["matrix"])
+    assert {leg["geometry"] for leg in matrix} == {"q4_lite", "flash_next"}
+
+    def artifact(name, suffix):
+        folder = tmp_path / "nightly-artifacts" / name
+        folder.mkdir(parents=True)
+        archive = folder / f"tundra-{version}-{suffix}"
+        archive.write_bytes(name.encode())
+        (folder / "SHA256SUMS").write_text(f"{hashlib.sha256(name.encode()).hexdigest()}  {archive.name}\n")
+
+    for leg in matrix:
+        artifact(leg["artifact"], "linux-x86_64-cuda12.8.tar.gz")
+    artifact(jobs["windows"]["steps"][-1]["with"]["name"], "windows-x86_64-cuda12.8.zip")
+    prepare = next(s["run"] for s in jobs["publish"]["steps"] if "sha256sum" in s.get("run", ""))
+    subprocess.run(["bash", "-c", prepare], cwd=tmp_path, check=True, env=dict(os.environ, NIGHTLY_VERSION=version))
+    sums = (tmp_path / "release-assets/SHA256SUMS").read_text()
+    assert {line.split()[1] for line in sums.splitlines()} == {
+        f"tundra-{version}-q4_lite-linux-x86_64-cuda12.8.tar.gz",
+        f"tundra-{version}-flash_next-linux-x86_64-cuda12.8.tar.gz",
+        f"tundra-{version}-windows-x86_64-cuda12.8.zip",
+    }
 
 
 @pytest.mark.skipif(__import__("os").name == "nt", reason="POSIX shell test for publish_nightly.sh")
@@ -351,9 +352,10 @@ def test_publish_nightly_create_replace_and_rollback(tmp_path):
     def make_assets(folder: Path, version: str, tag_bytes: bytes):
         folder.mkdir(parents=True, exist_ok=True)
         lines = []
-        for geom in ("q4_lite", "flash_next"):
-            name = f"tundra-{version}-{geom}-linux-x86_64-cuda12.8.tar.gz"
-            data = tag_bytes + f"-{geom}-{version}".encode()
+        for suffix in ("q4_lite-linux-x86_64-cuda12.8.tar.gz", "flash_next-linux-x86_64-cuda12.8.tar.gz",
+                       "windows-x86_64-cuda12.8.zip"):
+            name = f"tundra-{version}-{suffix}"
+            data = tag_bytes + name.encode()
             (folder / name).write_bytes(data)
             lines.append(f"{hashlib.sha256(data).hexdigest()}  {name}\n")
         (folder / "SHA256SUMS").write_text("".join(lines), encoding="utf-8")
@@ -388,6 +390,7 @@ def test_publish_nightly_create_replace_and_rollback(tmp_path):
         assert files == sorted([
             f"tundra-{expected_version}-q4_lite-linux-x86_64-cuda12.8.tar.gz",
             f"tundra-{expected_version}-flash_next-linux-x86_64-cuda12.8.tar.gz",
+            f"tundra-{expected_version}-windows-x86_64-cuda12.8.zip",
             "SHA256SUMS",
         ])
         assets = [
@@ -406,14 +409,18 @@ def test_publish_nightly_create_replace_and_rollback(tmp_path):
             def read(self, url, limit, accept=None):
                 return Path(url.removeprefix("file://")).read_bytes()
 
-        for geom in ("q4_lite", "flash_next"):
+        for platform, geom in (("linux", "q4_lite"), ("linux", "flash_next"), ("windows", "q4_lite")):
             install = updater.Install(
                 root=tmp_path, version="0.3.2", commit="0" * 40, channel="nightly",
-                platform="linux", arch="x86_64", cuda="cuda12.8", geometry=geom,
+                platform=platform, arch="x86_64", cuda="cuda12.8", geometry=geom,
                 managed_paths=["bin"], owned_files=None, inferred=False,
             )
             matched = updater.match_asset(release, install)
-            got_hash, _ = updater.expected_sha256(_LocalHttp(), release, matched, "linux")
+            if platform == "linux":
+                assert matched.name == f"tundra-{expected_version}-{geom}-linux-x86_64-cuda12.8.tar.gz"
+            else:
+                assert matched.name == f"tundra-{expected_version}-windows-x86_64-cuda12.8.zip"
+            got_hash, _ = updater.expected_sha256(_LocalHttp(), release, matched, platform)
             actual_hash = hashlib.sha256((adir / matched.name).read_bytes()).hexdigest()
             assert got_hash == actual_hash
 
@@ -422,6 +429,12 @@ def test_publish_nightly_create_replace_and_rollback(tmp_path):
     v1_dir = tmp_path / "assets-v1"
     make_assets(v1_dir, "0.3.0.20261230", b"build-1")
     sha1 = "1" * 40
+    windows = next(v1_dir.glob("*.zip"))
+    parked = windows.rename(tmp_path / windows.name)
+    incomplete = run_publish(v1_dir, "0.3.0.20261230", sha1)
+    assert incomplete.returncode != 0 and "missing required release asset" in incomplete.stderr
+    assert not (state_dir / "db.json").exists()
+    parked.rename(windows)
     for fail_mode, want_rc in (
         ("upload_sums", 1),
         ("create_lost_response", 42),
