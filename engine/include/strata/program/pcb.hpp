@@ -19,6 +19,13 @@ constexpr int max_slots = 32;
 constexpr int queue_size = 64;
 constexpr int min_chunk = 64;
 
+// A short tail is legal only when it completes the scheduled prompt.
+inline int64_t prefill_rows(int64_t remaining, int64_t capacity, int budget, int decode) {
+    const auto limit = decode ? std::min<int64_t>(capacity, budget) : capacity;
+    const auto n = std::min(remaining, limit - decode);
+    return n > 0 && (n == remaining || n >= min_chunk) ? n : 0;
+}
+
 // One scheduler owns all launches. The input thread can only return consumed
 // credits or close a generation. Put the epoch in the CAS to avoid ABA.
 class Credits {

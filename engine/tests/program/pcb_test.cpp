@@ -8,6 +8,20 @@ using namespace strata::program::pcb;
 static void require(bool ok) { if (!ok) std::abort(); }
 
 int main() {
+    require(prefill_rows(8192, 2048, 256, 8) == 248);
+    require(prefill_rows(8192, 2048, 256, 0) == 2048);
+    require(prefill_rows(63, 256, 128, 8) == 63);
+    require(prefill_rows(65, 70, 128, 8) == 0);
+    for (int budget : {128, 256, 512}) {
+        for (int b = 1; b <= 32; ++b) {
+            int64_t left = 32768;
+            while (left) {
+                const auto take = prefill_rows(left, 2048, budget, b);
+                require(take + b <= budget && take <= left && (take >= 64 || take == left));
+                left -= take;
+            }
+        }
+    }
     Channels ch;
     auto& slow = ch.slots[1];
     slow.open(1);
@@ -41,6 +55,22 @@ int main() {
         if (i == 95) require(strata::core::SharedKvPressure::defer_kv_admission(100, 4, 1, 1, [](int64_t) { return false; }));
     }
     require(arena.free_pages() == 0);
+    arena.release_from(pages, active, 0);
+    require(arena.free_pages() == 100);
+    // Cancel a shared prompt after its speculative tail became private.
+    int32_t sibling[100];
+    std::fill_n(sibling, 100, -1);
+    int64_t sibling_active = 0, shared = 0;
+    require(arena.prepare_write(pages, 100, active, 0, 259, err).ok);
+    require(arena.share_prefix(pages, 100, sibling, 100, sibling_active, 259, shared, err));
+    require(arena.estimate_write_pages(sibling, 100, 259, 5) == 2);
+    require(arena.prepare_write(sibling, 100, sibling_active, 259, 5, err).ok);
+    require(arena.free_pages() == 33);
+    arena.release_from(sibling, sibling_active, 0);
+    require(arena.exclusive_pages(pages, active) == active && arena.free_pages() == 35);
+    arena.release_from(pages, active, 0);
+    require(arena.free_pages() == 100);
+    for (auto r : arena.refcount) require(r == 0);
 #ifndef _WIN32
     int fd[2];
     require(socketpair(AF_UNIX, SOCK_STREAM, 0, fd) == 0);

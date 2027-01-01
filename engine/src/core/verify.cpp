@@ -10611,6 +10611,56 @@ int Verifier::slot_row_draw(int S, int t, strata::kernels::SamplerParams& sp, co
     return 1;
 }
 
+#ifdef STRATA_RTX30_CUDA
+bool Verifier::packed_head_ready() const {
+    return ss_ && !ss_->meta_only && head_ && head_->loaded() && !head_->is_split() &&
+           head_mixed_ && head_logits_ && xq_ && !next_ && !lb_ && !released_.load();
+}
+
+bool Verifier::sample_packed(const int* rows, int S, const int32_t* tokens, const int64_t* pos,
+                             const float* packed, int32_t* out, std::string& err) {
+    const OnDevice on_device(device_);
+    if (!packed || !packed_head_ready()) { err = "packed head unavailable"; return false; }
+    if (const char* why = batch_rows_error(rows, S, pos, (int) slots_.size(),
+                                          std::min(max_t_, strata::kernels::kVerifyMaxT), 0, false, 0)) {
+        err = why;
+        return false;
+    }
+    const int N = (int) g_->n_embd;
+    last_batch_ = true;
+    last_t_ = S;
+    for (int t = 0; t < S; ++t) {
+        last_rows_[t] = rows[t];
+        last_tokens_[t] = tokens[t];
+        last_pos_b_[t] = pos[t];
+        BlockBuffers bb = ss_->block;
+        bb.R = const_cast<float*>(packed) + t * g_->hc * N;
+        bb.mixed = head_mixed_ + t * N;
+        if (!lm_head_mix(*wt_, *g_, bb, cs_, err)) return false;
+    }
+    try {
+        strata::kernels::native_quantize_q8_1(head_mixed_, xq_, N, S, cs_);
+        strata::kernels::native_mmvq(head_->type(), head_->weights(), xq_, head_logits_, N, (int)n_vocab_, S, cs_);
+        strata::kernels::argmax_rows(head_logits_, S, (int)n_vocab_, arg_scratch_, m_out_, cs_);
+        if (nan_guard_on())
+            strata::kernels::logits_nonfinite_rows(head_logits_, S, (int)n_vocab_, m_nf_, cs_);
+    } catch (const std::exception& ex) {
+        err = ex.what();
+        return false;
+    }
+    bp_state_.mark_materialized();
+    split_logits_materialized_ = true;
+    const auto status = cudaStreamSynchronize(cs_);
+    if (status != cudaSuccess) { err = cudaGetErrorString(status); return false; }
+    if (!sample_rows(S, err)) return false;
+    for (int t = 0; t < S; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
+    note_nonfinite(S, last_pos_b_);
+    ++windows;
+    progress_beat();
+    return true;
+}
+#endif
+
 bool Verifier::sample_rows(int S, std::string& err) {
 #if defined(STRATA_GPU_METAL)
     (void) S;

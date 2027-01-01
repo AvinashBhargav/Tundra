@@ -445,12 +445,14 @@ public:
     std::function<bool(size_t seg_idx, const float* R_rows, int64_t T, int64_t pos0, std::string& err)> on_multi_chunk;
 
     /// Check whether `run_suffix_batch` can run `segs` on this instance without mutating any session state.
-    bool suffix_batch_can_run(const std::vector<Seg>& segs, std::string* why = nullptr) const;
+    bool suffix_batch_can_run(const std::vector<Seg>& segs, std::string* why = nullptr, bool mixed = false) const;
 
     /// Opt-in (STRATA_SUFFIX_BATCH_PREFILL=1): zero-extra-VRAM 0-ULP chunk-major batched suffix prefill across
     /// multiple segments (each with its own `pos0` and `stage_ss[0]`). Runs PLE/HC/attention/router/shared-expert
     /// per segment at exact M=S_i and runs routed MoE experts ONCE across all packed tokens in existing `m.T` buffers.
-    bool run_suffix_batch(const std::vector<Seg>& segs, std::string& err);
+    /// With packed_out, all rows must fit one iteration and have independent sessions.
+    /// The caller consumes the packed residual before the next use of the workspace.
+    bool run_suffix_batch(const std::vector<Seg>& segs, std::string& err, const float** packed_out = nullptr);
 
     bool layer_major_mid() const {
         const Prefill* p = this;

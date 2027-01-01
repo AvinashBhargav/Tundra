@@ -25125,10 +25125,18 @@ int main(int argc, char** argv) {
             return true;
         };
 #endif
+        // Valid for the duration of a single synchronous scheduler iteration.
+        struct MixedRead {
+            const int64_t* tokens = nullptr;
+            int64_t pos = 0, remaining = 0, count = 0;
+            const float* residual = nullptr;
+            int decode = 0;
+        };
+        MixedRead* reading = nullptr;
         auto batch_step = [&]() -> bool {
             reap_expired_holds(!in_conc_prompt_read);
             int skv_retries = 0;
-            bool allow_fixed = true;
+            bool allow_fixed = !reading;
             bool skv_no_drafts = false;
         retry_batch_df2:
             if (channels) {
@@ -25183,6 +25191,7 @@ int main(int argc, char** argv) {
 #if defined(STRATA_GPU_METAL)
             if (!strata::core::kqp_metal_enabled() && win_cap > 8) win_cap = 8;
 #endif
+            if (rotate_slots) win_cap = std::min(win_cap, batch_win_cap);
             // Preserve the scheduler's pressure backoff and the verifier's actual allocation.
             const auto batch_plan = linear_on ? verification_plan((int) bs.size(), win_cap, true) : exec::ExecutionPlan{};
             if (linear_on) {
@@ -25890,6 +25899,12 @@ int main(int argc, char** argv) {
                 return false;
             };
             bool batch_fatal_swap = false;
+            int64_t read_pages = 0;
+            if (reading) {
+                reading->count = pcb::prefill_rows(reading->remaining, sp.chunk(), o.max_batched_tokens, S);
+                if (reading->count)
+                    read_pages = strata::core::shared_kv_estimate_write_pages(ss, reading->pos, reading->count);
+            }
             auto batch_evict_or_drop_victim = [&](bool force_victim) -> bool {
                 if (force_victim && !settle_shared_kv_uploads()) return false;
                 // Non-destructive fallbacks first: drop dummy fixed_graph padding rows or speculative drafts
@@ -25907,7 +25922,7 @@ int main(int argc, char** argv) {
                     if (slot_need_out) slot_need_out->assign((size_t) A, 0);
                     for (size_t k = 0; k < bslot_ss.size(); ++k) {
                         if (!bslot_ss[k][0] || !bslot_ss[k][0]->shared_kv || !bslot_ss[k][0]->shared_kv->arena) continue;
-                        int64_t need_k = 0;
+                        int64_t need_k = read_pages;
                         for (int a = 0; a < A; ++a) {
                             const int b = active[a];
                             const int64_t est = strata::core::shared_kv_estimate_write_pages(
@@ -26012,7 +26027,7 @@ int main(int argc, char** argv) {
                 release_slot_shared_kv(victim);
                 return true;
             };
-            if (any_shared_kv() && shared_kv_min_free_pages() < (int64_t) S) {
+            if (any_shared_kv() && shared_kv_min_free_pages() < (int64_t) S + read_pages) {
                 if (skv_retries < (int) bs.size() + 4 && batch_evict_or_drop_victim(/*force_victim=*/false)) {
                     ++skv_retries;
                     next_slot = saved_next_slot;
@@ -26028,8 +26043,40 @@ int main(int argc, char** argv) {
                 return false;
             }
             if (adapt_zero_stall && !ajob && !pending.empty()) apply_pending(false);
-            ver.bind_control_rows(bs, rows, S);
-            if (!ver.run_slot_rows(rows, S, tok, pos, win_pool_fn, win_pool_user, outb, err) || drive.d.failed) {
+            bool packed = false;
+#ifdef STRATA_RTX30_CUDA
+            if (reading && reading->count && S == A) {
+                using Seg = strata::prefill::Prefill::Seg;
+                std::vector<Seg> segs;
+                segs.reserve(S + 1);
+                int64_t anchors[strata::kernels::kVerifyMaxT];
+                for (int t = 0; t < S; ++t) {
+                    anchors[t] = tok[t];
+                    segs.push_back({anchors + t, 1, pos[t], {bslot_ss[0][rows[t]].get()}});
+                }
+                segs.push_back({reading->tokens, reading->count, reading->pos, {&ss}});
+                std::string why;
+                if (sp.suffix_batch_can_run(segs, &why, true)) {
+                    // Session state advances once inside prefill. No verifier
+                    // replay or prefix commit is legal after this point.
+                    const float* residual = nullptr;
+                    if (!sp.run_suffix_batch(segs, err, &residual) ||
+                        !ver.sample_packed(rows, S, tok, pos, residual, outb, err)) {
+                        std::fprintf(stderr, "mixed batch failed: %s\n", err.c_str());
+                        return false;
+                    }
+                    reading->decode = S;
+                    reading->residual = residual + S * g.hc * g.n_embd;
+                    packed = true;
+                } else {
+                    static bool reported = false;
+                    if (!reported) std::fprintf(stderr, "mixed batch unavailable: %s\n", why.c_str());
+                    reported = true;
+                }
+            }
+#endif
+            if (!packed) ver.bind_control_rows(bs, rows, S);
+            if (!packed && (!ver.run_slot_rows(rows, S, tok, pos, win_pool_fn, win_pool_user, outb, err) || drive.d.failed)) {
                 if (!drive.d.failed && strata::core::shared_kv_is_pool_oom_error(err) &&
                     cudaPeekAtLastError() == cudaSuccess && skv_retries < (int) bs.size() + 4 &&
                     batch_evict_or_drop_victim(/*force_victim=*/true)) {
@@ -26112,7 +26159,7 @@ int main(int argc, char** argv) {
             }();
             const bool need_prefix_commit = any_multi_row || metal_spec_batch || (batch_mtp && !kqp_ring_batch_mtp);
             const bool async_commit_active = need_prefix_commit && batch_async_commit;
-            if (!(async_commit_active ? ver.commit_slot_prefixes_async(keep.data(), err)
+            if (!packed && !(async_commit_active ? ver.commit_slot_prefixes_async(keep.data(), err)
                                       : (need_prefix_commit ? ver.commit_slot_prefixes(keep.data(), err) : ver.commit_slots(err)))) {
                 std::printf("ERR %s\n", err.c_str());
                 return false;
@@ -33240,6 +33287,45 @@ int main(int argc, char** argv) {
                     }
                     return true;
                 }
+#ifdef STRATA_RTX30_CUDA
+                // The final prompt anchor enters the ordinary slot window
+                // after admission. Intermediate chunks have no prompt logits.
+                if (rotate_slots && channels && !batch_sfx_on && !slot_kv_elastic && !slot_gdn_elastic &&
+                    !piped && !planned && req_imgs.empty() && co_set.empty() && !kvg.on &&
+                    !batch_direct_slot && o.prefill_yield_tokens <= 0 && ver.packed_head_ready()) {
+                    int64_t steps = 0, decode_rows = 0, prompt_rows = 0;
+                    while (a0 < b0 && batch_on()) {
+                        if (sp.should_stop && sp.should_stop()) { e = "cancelled"; return false; }
+                        MixedRead step{ids.data() + a0, a0, b0 - a0};
+                        share_gate();
+                        in_prompt_read = true;
+                        reading = &step;
+                        const bool ok = batch_step();
+                        reading = nullptr;
+                        in_prompt_read = false;
+                        if (!ok) { batch_fatal = true; e = err.empty() ? "mixed step failed" : err; return false; }
+                        if (!step.residual) {
+                            // Backpressured writers cannot stall a prompt. If
+                            // the packed layout is unavailable, interleave.
+                            const auto take = pcb::prefill_rows(b0 - a0, C, o.max_batched_tokens, batch_on() ? 1 : 0);
+                            if (!take) break;
+                            if (!prepare_piece(a0, a0 + take, false) || !run(a0, a0 + take)) return false;
+                            a0 += take;
+                            continue;
+                        }
+                        if (sp.on_stage_chunk && !sp.on_stage_chunk(a0 + step.count, e)) return false;
+                        if (sp.on_chunk && !sp.on_chunk(step.residual, step.count, a0, e)) return false;
+                        ++steps;
+                        decode_rows += step.decode;
+                        prompt_rows += step.count;
+                        a0 += step.count;
+                    }
+                    if (steps)
+                        std::fprintf(stderr, "mixed batch: steps=%lld decode=%lld prefill=%lld budget=%d\n",
+                                     (long long)steps, (long long)decode_rows, (long long)prompt_rows, o.max_batched_tokens);
+                    if (a0 == b0) return true;
+                }
+#endif
                 // Opt-in: STRATA_PREFILL_YIELD_TOKENS=N / --prefill-yield-tokens N (unset / 0: this block is skipped and
                 // nothing below changes).  Beside decoding writer slots the read goes in sub-pieces of N tokens on the
                 // read's chunk grid (prefill_yield.hpp: the plan's chunk, else the buffers'), and between two sub-pieces
@@ -34096,6 +34182,8 @@ int main(int argc, char** argv) {
                 // Keep the lead's token count, cut and state unchanged. The normal loan
                 // rules can shrink the request before packing if the cache cannot cover it.
                 int64_t scratch_rows = to - at;
+                if (rotate_slots && channels && batch_on() && co_set.empty() && req_imgs.empty() && !win)
+                    scratch_rows = std::min<int64_t>(o.max_batched_tokens, scratch_rows + batch_win_cap);
                 if (sb_needs_part && !plan_lend && ((at == 0 && co_lcp_cut <= 0) ||
                     (co_lcp_cut > 0 && at == co_lcp_cut)) && !kvg.on &&
                     !slot_kv_elastic && !batch_df2 && !multi_gpu && stages.empty() &&

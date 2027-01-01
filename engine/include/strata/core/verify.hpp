@@ -390,6 +390,12 @@ public:
                    std::string& err);
     /// The same over the S slots `rows` (row t is slot rows[t], any distinct slots in any order): the slots not
     /// listed are not touched, so an idle slot keeps its state (a finished conversation it may continue later).
+#ifdef STRATA_RTX30_CUDA
+    bool packed_head_ready() const;
+    // The prefix of a packed residual contains the requested logit rows.
+    bool sample_packed(const int* rows, int S, const int32_t* tokens, const int64_t* pos,
+                       const float* packed, int32_t* out, std::string& err);
+#endif
     bool run_slot_rows(const int* rows, int S, const int32_t* tokens, const int64_t* pos, PoolMultiFn pool, void* user,
                        int32_t* out, std::string& err);
     bool run_slot_rows_nohead(const int* rows, int S, const int32_t* tokens, const int64_t* pos, std::string& err);
