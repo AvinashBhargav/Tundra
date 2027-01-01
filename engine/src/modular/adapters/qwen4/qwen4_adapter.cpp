@@ -226,8 +226,8 @@ std::vector<std::string> qwen4_native_args(const Qwen4Plan& p, std::vector<std::
         // Lending slots restores full GGUF blobs into half-width expert slots.
         if (!has("--no-prefill-borrow")) a.emplace_back("--no-prefill-borrow");
         auto chunk = std::find(a.begin(), a.end(), "--prefill");
-        if (chunk != a.end() && chunk + 1 != a.end() && chunk[1] == "auto") chunk[1] = "512";
-        put("--prefill", "512");
+        if (chunk != a.end() && chunk + 1 != a.end() && chunk[1] == "auto") chunk[1] = "2048";
+        put("--prefill", "2048");
         if (!c.lora_adapters.empty() || has("--lora"))
             throw std::invalid_argument("FROST TP2 does not support adapters");
     }

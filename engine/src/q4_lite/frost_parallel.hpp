@@ -29,17 +29,8 @@ inline bool local_attention() {
   return !(p && p[0]=='0' && !p[1]);
 }
 struct Parallel {
-  virtual void append(int layer, int rows, const strata::core::QsaState& state,
-                      const float* k, const float* v, int stride, const int* step, void* stream) = 0;
-  virtual void attend(int layer, int rows, const strata::core::QsaState& state,
-                      const float* q, const float* qg, const int* ids, const int* step, int cap,
-                      float* y, void* stream, bool prompt) = 0;
   bool mixer = local_attention();
-  virtual void project(int l, int rows, const void* x, int stride, bool bf16,
-                       float* y, void* stream, bool prompt) = 0;
   virtual ~Parallel() = default;
-  virtual void ffn(int layer, int n, const float* x, const int* ids, const float* weights,
-                   const uint16_t* gate, float* y, void* stream, bool prompt) = 0;
   virtual void candidates(const void* a, const void* b, int type, int vocab,
                           const void* x, float* y, int rows, void* stream) = 0;
   virtual bool peer_enabled() const = 0;

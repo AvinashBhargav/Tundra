@@ -1348,15 +1348,16 @@ __global__ void f32_to_r16_kernel(const float* __restrict__ src, uint16_t* __res
 }
 
 // ---------------------------------------------------------------- GDN
+template<int VHeads = HV>
 __global__ void gdn_gates_kernel(const float* __restrict__ ab, const float* __restrict__ dt,
                                  const float* __restrict__ ssm_a, float* __restrict__ gate, float* __restrict__ beta,
                                  int64_t T) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= T * HV) return;
-    const int64_t t = i / HV, h = i % HV;
-    const float v = ab[t * 2 * HV + h] + dt[h];
+    if (i >= T * VHeads) return;
+    const int64_t t = i / VHeads, h = i % VHeads;
+    const float v = ab[t * 2 * VHeads + h] + dt[h];
     gate[i] = (v > 20.0f ? v : log1pf(__expf(v))) * ssm_a[h];
-    beta[i] = sigm(ab[t * 2 * HV + HV + h]);
+    beta[i] = sigm(ab[t * 2 * VHeads + VHeads + h]);
 }
 __global__ void gdn_gates4_kernel(const float4* __restrict__ ab, const float4* __restrict__ dt,
                                   const float4* __restrict__ ssm_a, float4* __restrict__ gate,
@@ -1467,6 +1468,7 @@ __device__ __forceinline__ float l2_warp_sq(float v) {
     for (int o = 8; o > 0; o >>= 1) sq = __fadd_rn(sq, __shfl_xor_sync(0xffffffffu, sq, o));
     return sq;
 }
+template<int Channels = C, int KHeads = HK>
 __global__ void __launch_bounds__(128, 8) gdn_conv_l2_reg_kernel(const float* __restrict__ hist,
                                                               const float* __restrict__ qkv,
                                                               const float* __restrict__ w,
@@ -1478,30 +1480,30 @@ __global__ void __launch_bounds__(128, 8) gdn_conv_l2_reg_kernel(const float* __
     const int64_t t0 = tile * CONV_L2_TILE;
     if (t0 >= T) return;
     const int64_t t1 = t0 + CONV_L2_TILE < T ? t0 + CONV_L2_TILE : T;
-    auto input = [&](int64_t t) -> float { return t >= 0 ? qkv[t * C + c] : hist[c * 3 + (int) (t + 3)]; };
+    auto input = [&](int64_t t) -> float { return t >= 0 ? qkv[t * Channels + c] : hist[c * 3 + (int) (t + 3)]; };
     float v0 = input(t0 - 3), v1 = input(t0 - 2), v2 = input(t0 - 1);
     const float w0 = w[c * 4], w1 = w[c * 4 + 1], w2 = w[c * 4 + 2], w3 = w[c * 4 + 3];
-    if (blockIdx.x >= 2 * HK) {
+    if (blockIdx.x >= 2 * KHeads) {
         int64_t t = t0;
         for (; t + 3 < t1; t += 4) {
-            const float x0 = qkv[(t + 0) * C + c];
-            const float x1 = qkv[(t + 1) * C + c];
-            const float x2 = qkv[(t + 2) * C + c];
-            const float x3 = qkv[(t + 3) * C + c];
+            const float x0 = qkv[(t + 0) * Channels + c];
+            const float x1 = qkv[(t + 1) * Channels + c];
+            const float x2 = qkv[(t + 2) * Channels + c];
+            const float x3 = qkv[(t + 3) * Channels + c];
             const float s0 = v0 * w0 + v1 * w1 + v2 * w2 + x0 * w3;
             const float s1 = v1 * w0 + v2 * w1 + x0 * w2 + x1 * w3;
             const float s2 = v2 * w0 + x0 * w1 + x1 * w2 + x2 * w3;
             const float s3 = x0 * w0 + x1 * w1 + x2 * w2 + x3 * w3;
-            h[(t + 0) * C + c] = s0 / (1.0f + __expf(-s0));
-            h[(t + 1) * C + c] = s1 / (1.0f + __expf(-s1));
-            h[(t + 2) * C + c] = s2 / (1.0f + __expf(-s2));
-            h[(t + 3) * C + c] = s3 / (1.0f + __expf(-s3));
+            h[(t + 0) * Channels + c] = s0 / (1.0f + __expf(-s0));
+            h[(t + 1) * Channels + c] = s1 / (1.0f + __expf(-s1));
+            h[(t + 2) * Channels + c] = s2 / (1.0f + __expf(-s2));
+            h[(t + 3) * Channels + c] = s3 / (1.0f + __expf(-s3));
             v0 = x1; v1 = x2; v2 = x3;
         }
         for (; t < t1; ++t) {
-            const float x = qkv[t * C + c];
+            const float x = qkv[t * Channels + c];
             const float s = v0 * w0 + v1 * w1 + v2 * w2 + x * w3;
-            h[t * C + c] = s / (1.0f + __expf(-s));
+            h[t * Channels + c] = s / (1.0f + __expf(-s));
             v0 = v1; v1 = v2; v2 = x;
         }
         return;
@@ -1511,10 +1513,10 @@ __global__ void __launch_bounds__(128, 8) gdn_conv_l2_reg_kernel(const float* __
     int buf = 0;
     int64_t t = t0;
     for (; t + 3 < t1; t += 4, buf ^= 1) {
-        const float x0 = qkv[(t + 0) * C + c];
-        const float x1 = qkv[(t + 1) * C + c];
-        const float x2 = qkv[(t + 2) * C + c];
-        const float x3 = qkv[(t + 3) * C + c];
+        const float x0 = qkv[(t + 0) * Channels + c];
+        const float x1 = qkv[(t + 1) * Channels + c];
+        const float x2 = qkv[(t + 2) * Channels + c];
+        const float x3 = qkv[(t + 3) * Channels + c];
         const float s0 = v0 * w0 + v1 * w1 + v2 * w2 + x0 * w3;
         const float s1 = v1 * w0 + v2 * w1 + x0 * w2 + x1 * w3;
         const float s2 = v2 * w0 + x0 * w1 + x1 * w2 + x2 * w3;
@@ -1539,13 +1541,13 @@ __global__ void __launch_bounds__(128, 8) gdn_conv_l2_reg_kernel(const float* __
         const float ss1 = part[buf][1][0] + part[buf][1][1] + part[buf][1][2] + part[buf][1][3];
         const float ss2 = part[buf][2][0] + part[buf][2][1] + part[buf][2][2] + part[buf][2][3];
         const float ss3 = part[buf][3][0] + part[buf][3][1] + part[buf][3][2] + part[buf][3][3];
-        h[(t + 0) * C + c] = o0 * rsqrtf(ss0 + eps);
-        h[(t + 1) * C + c] = o1 * rsqrtf(ss1 + eps);
-        h[(t + 2) * C + c] = o2 * rsqrtf(ss2 + eps);
-        h[(t + 3) * C + c] = o3 * rsqrtf(ss3 + eps);
+        h[(t + 0) * Channels + c] = o0 * rsqrtf(ss0 + eps);
+        h[(t + 1) * Channels + c] = o1 * rsqrtf(ss1 + eps);
+        h[(t + 2) * Channels + c] = o2 * rsqrtf(ss2 + eps);
+        h[(t + 3) * Channels + c] = o3 * rsqrtf(ss3 + eps);
     }
     for (; t < t1; ++t, buf ^= 1) {
-        const float x = qkv[t * C + c];
+        const float x = qkv[t * Channels + c];
         const float s = v0 * w0 + v1 * w1 + v2 * w2 + x * w3;
         const float o = s / (1.0f + __expf(-s));
         v0 = v1; v1 = v2; v2 = x;
@@ -1553,7 +1555,7 @@ __global__ void __launch_bounds__(128, 8) gdn_conv_l2_reg_kernel(const float* __
         if (lane == 0) part[buf][0][warp] = q;
         __syncthreads();
         const float ss = part[buf][0][0] + part[buf][0][1] + part[buf][0][2] + part[buf][0][3];
-        h[t * C + c] = o * rsqrtf(ss + eps);
+        h[t * Channels + c] = o * rsqrtf(ss + eps);
     }
 }
 #endif
@@ -1797,28 +1799,32 @@ __global__ void __launch_bounds__(CB * RG) gdn_rec_cols_kernel(float* __restrict
 // gdn_rec_cols_kernel with the next token's inputs (q/k rows, v, gate, beta) loaded into registers while this token
 // computes (software pipelining).  The same arithmetic in the same order: the same bits, and the same CB-column split.
 // STRATA_GDN_PIPELINE=0: gdn_rec_cols_kernel.
-__global__ void __launch_bounds__(CB * RG) gdn_rec_cols_pipe_kernel(float* __restrict__ state, const float* __restrict__ h,
-                                                                      const float* __restrict__ gate,
-                                                                      const float* __restrict__ beta,
-                                                                      float* __restrict__ oc_out, int64_t T) {
+template<int Channels, int KHeads, int VHeads>
+__device__ __forceinline__ void gdn_rec_cols_pipe(float* __restrict__ state, const float* __restrict__ h,
+                                                   const float* __restrict__ gate, const float* __restrict__ beta,
+                                                   float* __restrict__ oc_out, int64_t T) {
     constexpr int NT = CB * RG, LPT = S / NT;   // threads, q/k rows loaded per thread
     __shared__ float sk[S], sq[S], red[RG][CB];
     const int head = blockIdx.x / NCB, cb = blockIdx.x % NCB;
     const int c = threadIdx.x, rg = threadIdx.y, tid = rg * CB + c, col = cb * CB + c;
-    const int qh = head % HK;
+#ifdef STRATA_GDN_PAIR_GROUPED
+    const int qh = head / (VHeads/KHeads);
+#else
+    const int qh = head % KHeads;
+#endif
     float s[RPG];
-    float* base = state + ((size_t) (rg * RPG) * HV + head) * S + col;
-    const size_t rs = (size_t) HV * S;
+    float* base = state + ((size_t) (rg * RPG) * VHeads + head) * S + col;
+    const size_t rs = (size_t) VHeads * S;
 #pragma unroll
     for (int r = 0; r < RPG; ++r) s[r] = base[r * rs];
     float nq[LPT], nk[LPT], nv = 0.0f, ng = 0.0f, nb = 0.0f;
     auto fetch = [&](int64_t t) {
-        const float* ht = h + t * C;
+        const float* ht = h + t * Channels;
 #pragma unroll
-        for (int u = 0; u < LPT; ++u) { nq[u] = ht[qh * S + tid + u * NT]; nk[u] = ht[HK * S + qh * S + tid + u * NT]; }
-        nv = ht[2 * HK * S + head * S + col];
-        ng = gate[t * HV + head];
-        nb = beta[t * HV + head];
+        for (int u = 0; u < LPT; ++u) { nq[u] = ht[qh * S + tid + u * NT]; nk[u] = ht[KHeads * S + qh * S + tid + u * NT]; }
+        nv = ht[2 * KHeads * S + head * S + col];
+        ng = gate[t * VHeads + head];
+        nb = beta[t * VHeads + head];
     };
     if (T > 0) fetch(0);
     for (int64_t t = 0; t < T; ++t) {
@@ -1848,11 +1854,22 @@ __global__ void __launch_bounds__(CB * RG) gdn_rec_cols_pipe_kernel(float* __res
         __syncthreads();
         red[rg][c] = o;
         __syncthreads();
-        if (rg == 0) oc_out[t * HV * S + head * S + col] = (red[0][c] + red[1][c] + red[2][c] + red[3][c]) * rsqrtf((float) S);
+        if (rg == 0) oc_out[t * VHeads * S + head * S + col] = (red[0][c] + red[1][c] + red[2][c] + red[3][c]) * rsqrtf((float) S);
     }
 #pragma unroll
     for (int r = 0; r < RPG; ++r) base[r * rs] = s[r];
 }
+__global__ void __launch_bounds__(CB * RG) gdn_rec_cols_pipe_kernel(
+        float* state, const float* h, const float* gate, const float* beta, float* out, int64_t T) {
+    gdn_rec_cols_pipe<C, HK, HV>(state, h, gate, beta, out, T);
+}
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+template<int V>
+__global__ void __launch_bounds__(CB * RG, 8) gdn_local_scan(
+        float* state, const float* h, const float* gate, const float* beta, float* out, int64_t T) {
+    gdn_rec_cols_pipe<V*256, V/2, V>(state, h, gate, beta, out, T);
+}
+#endif
 // v100/gdn-chunk: gdn_rec_cols_pipe_kernel with the two 32-deep FMA chains (k^T W and q^T W) split into 4
 // accumulators each.  The chain is the recurrence's per-token floor (a 32-step dependent FFMA chain is ~128
 // cycles before the barriers); the split keeps the load pattern, the barriers and the (S, h_v, S) state
@@ -3807,19 +3824,20 @@ bool gdn_fused_impl(float* history, const float* qkv, const float* conv_w, float
     return true;
 }
 #endif   // __HIPCC__
+template<int VHeads = HV>
 __global__ void __launch_bounds__(S) gdn_out_norm_kernel(const float* __restrict__ z, const float* __restrict__ gamma,
                                                          float eps, float* __restrict__ y, uint16_t* __restrict__ y16,
                                                          int64_t ld16) {
     __shared__ float wsum[4];
     const int64_t t = blockIdx.x;
     const int head = blockIdx.y, col = threadIdx.x;
-    const size_t at = (size_t) t * HV * S + (size_t) head * S + col;
+    const size_t at = (size_t) t * VHeads * S + (size_t) head * S + col;
     const float oc = y[at];
     float sp = warp_sum(oc * oc);
     if ((col & 31) == 0) wsum[col >> 5] = sp;
     __syncthreads();
     const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
-    const float v = oc * rsqrtf(ss / (float) S + eps) * gamma[col] * sigm(z[t * HV * S + head * S + col]);
+    const float v = oc * rsqrtf(ss / (float) S + eps) * gamma[col] * sigm(z[t * VHeads * S + head * S + col]);
     y16[(size_t) t * ld16 + (size_t) head * S + col] = hf(v);   // (the FP32 normalized value is not stored: nothing reads it)
 }
 #if !defined(__HIPCC__)
@@ -6043,6 +6061,26 @@ void f32_to_r16(const float* src, uint16_t* dst, int64_t n, void* stream) {
     if (n4 > 0) f32_to_r16_kernel<<<blocks_for(n4), 256, 0, (cudaStream_t) stream>>>(src, dst, n4);
     check("f32_to_r16");
 }
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+void gdn_local_prompt(float* state, const float* qkv, const float* z, const float* conv, const float* norm,
+                      const float* ab, const float* dt, const float* a, float* gate, float* beta, float* h,
+                      float* y, uint16_t* output, int heads, int rows, void* stream) {
+    auto run = [&]<int V>() {
+        constexpr int KHeads = V/2, Channels = V*256;
+        auto s = static_cast<cudaStream_t>(stream);
+        float* history = state + V*S*S;
+        gdn_gates_kernel<V><<<blocks_for(rows*V),256,0,s>>>(ab,dt,a,gate,beta,rows);
+        gdn_conv_l2_reg_kernel<Channels,KHeads><<<dim3(Channels/S,(rows+CONV_L2_TILE-1)/CONV_L2_TILE),S,0,s>>>(
+            history,qkv,conv,h,rows,1.e-6f);
+        gdn_conv_hist_kernel<<<Channels/S,S,0,s>>>(history,qkv,rows,Channels);
+        gdn_local_scan<V><<<V*NCB,dim3(CB,RG),0,s>>>(state,h,gate,beta,y,rows);
+        gdn_out_norm_kernel<V><<<dim3(rows,V),S,0,s>>>(z,norm,1.e-6f,y,output,V*S);
+        check("local GDN prompt");
+    };
+    if (heads == 16) run.template operator()<16>();
+    else run.template operator()<32>();
+}
+#endif
 void gdn_gates(const float* ab, const float* dt, const float* ssm_a, float* gate, float* beta, int64_t T, void* stream) {
     if (T <= 0) return;
     if constexpr ((HV & 3) == 0) {

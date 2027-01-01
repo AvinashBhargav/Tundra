@@ -3444,7 +3444,7 @@ bool Prefill::carve(size_t T, void* alloc) {
     Alloc& stable = partial ? second : o;
     m.emb = stable.take<float>(T * N, ok); m.R = stable.take<float>(T * D, ok);
     // Zero-extra-VRAM R16 alias: lives in the lower half of m.R; conversion uses idle m.region once at l==1 and once after L-1.
-    m.R16 = pf_r16() ? reinterpret_cast<uint16_t*>(m.R) : nullptr;
+    m.R16 = !tundra::frost::recurrent && pf_r16() ? reinterpret_cast<uint16_t*>(m.R) : nullptr;
 #if defined(STRATA_USE_HIP)
     // R9700 (STRATA_R9700_Q4=1, fast form): BF16 residual in its own buffer (Rb16), never shared with the CUDA R16 alias.
     const bool want_rb16 = strata::core::r9700_pf_fast() && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_R16", true);
@@ -3464,7 +3464,7 @@ bool Prefill::carve(size_t T, void* alloc) {
 #endif
     m.xn = gr_unfused() ? o.take<float>(T * D, ok) : nullptr;   // F-1: not needed (gr_mix_r reads R)
     m.grs = o.take<float>(T * HC, ok);
-    const bool hcr = m.slab || pf_hc_region();   // STRATA_PF_HC_REGION: xn16 / lo / lo16 / gated (and their _lo) are taken in the region
+    const bool hcr = tundra::frost::recurrent || m.slab || pf_hc_region();   // STRATA_PF_HC_REGION: xn16 / lo / lo16 / gated (and their _lo) are taken in the region
     if (!hcr) {
         m.xn16 = o.take<uint16_t>(T * (D + (hc_pad() ? XN_PAD : 0)), ok); m.lo = o.take<float>(T * LR, ok); m.lo16 = o.take<uint16_t>(T * LR, ok);
         m.gated = o.take<float>(T * D, ok);
@@ -3483,6 +3483,17 @@ bool Prefill::carve(size_t T, void* alloc) {
     m.max_blocks = strata::kernels::tilecert_qsa::align_max_blocks(
         ss.qsa_states[ss.qsa_primary()].max_cells, s.idx_block, tilecert_qsa_on());
     m.sel_batch = selector_rows(T);
+    if (tundra::frost::recurrent) {
+        // Both expert caches are fully resident. No streaming ring, staging
+        // slots or full-width expert workspaces are used on this path.
+        m.ring = m.ring_rule = m.ring_room = m.ring_room_at = 0;
+        m.region_bytes = T * 3 * D * sizeof(float);
+        m.region = o.take<uint8_t>(m.region_bytes, ok);
+        m.ple_emb = m.bo;
+        m.ple_norm = o.take<float>(strata::kernels::NG_HC_DIM, ok);
+        m.T = int64_t(T);
+        return ok && m.region && !partial && !m.borrowed;
+    }
 #if defined(STRATA_USE_HIP)
     if (strata::core::r9700_pf_fast() && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_SEL_BATCH", true) && T >= 512) {
         m.sel_batch = std::min<int64_t>((int64_t) T, 1024);
@@ -6455,6 +6466,34 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 pt.mark(kPfPle, cs);
                 if (!ple_land()) return false;
             }
+            if (auto* tp=tundra::frost::recurrent) {
+                tundra::frost::Prompt part{int(l),int(T),int(p0),m.R,m.bo,m.mixed,m.inj,
+                                           m.mixed_bf,m.mixed_h,m.steps_dev,m.ple_emb,&m.gemm,
+                                           m.region,m.region_bytes};
+#if defined(STRATA_HAVE_DFLASH2)
+                if ((tap_rows>0 || land_rows>0) && l<int64_t(tap_slot.size()) && tap_slot[l]>=0) {
+                    part.tap_inputs=tap_block_;
+                    part.tap_width=int(tap_local_.size())*N;
+                    if (tap_rows>0) {
+                        part.tap=tap_dev_+tap_slot[l]*N;
+                        part.tap_first=tap_t0;
+                        part.tap_rows=tap_rows;
+                    }
+                    if (land_rows>0 && tap_land_dev_) {
+                        part.land=tap_land_dev_+tap_slot[l]*N;
+                        part.land_first=land_t0;
+                        part.land_rows=land_rows;
+                        part.land_stride=tap_land_stride_;
+                    }
+                }
+#endif
+                try {
+                    if (!l) tp->bind(*m.wt,ss,0);
+                    tp->prompt(part,m.cs);
+                } catch (const std::exception& e) { err=e.what(); return false; }
+                if (l==1 && m.ple_copy && m.ple_raw_free) cudaEventRecord(m.ple_raw_free,m.cs);
+                continue;
+            }
             // ---- the PLE block at layer 1, token by token (its conv reads the previous tokens' rows)
 #ifdef STRATA_WITH_LOOP
             if (l == 1 && pass == 0 && ple_on && ple_batch) {
@@ -6763,7 +6802,6 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     need_mixed_f32 = true;
 #endif
 #endif
-                if (tundra::frost::active) need_mixed_f32=true;
                 float* const mixed_out = need_mixed_f32 ? m.mixed : nullptr;
                 uint16_t* const mixed_h_out = need_mixed_h ? m.mixed_h : nullptr;
                 bool upmixed = false;
@@ -6941,10 +6979,6 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                                 wg->native_type, wg->native_data, m.qkv, T, C, ZV, N);
                     }
 #endif
-                    if (auto* tp=tundra::frost::recurrent) {
-                        tp->inputs(l,T,m.mixed,false,m.qkv,m.z,nullptr,m.cs);
-                        qkvz_cat_done=true;
-                    }
                     if (!qkvz_cat_done) {
                         if (!qkv_is_bf16 && !native_proj(m.gemm, wqkv, m.mixed_h, m.qkv, T, v.name("attn_qkv.weight"), err, 0, 0, m.mixed_bf)) return false;
 #ifdef STRATA_WITH_LOOP
@@ -7045,9 +7079,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                        ld_y);
                     pt.mark(kPfGdnOut, cs);
                     if (!kva_state_only) {   // KVA: the out projection feeds only the residual write and the MoE half
-                        if (auto* tp=tundra::frost::active)
-                            tp->project(l,T,m.y_h,ld_y,gdn_y_bf16,m.bo,m.cs,true);
-                        else if (!native_proj(m.gemm, wo, m.y_h, m.bo, T, v.name("ssm_out.weight"), err, 0, ld_y, gdn_y_bf16 ? m.y_h : nullptr)) return false;
+                        if (!native_proj(m.gemm, wo, m.y_h, m.bo, T, v.name("ssm_out.weight"), err, 0, ld_y, gdn_y_bf16 ? m.y_h : nullptr)) return false;
 #ifdef STRATA_WITH_LOOP
                         if (loop_on) strata::kernels::loop_lora_add_f16(m.y_h, (int) (ld_y ? ld_y : ZV), m.bo, (int) N, pass, l, strata::kernels::LoopTarget::kGdnOut, (int) T, m.cs);
 #endif
@@ -7108,9 +7140,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                               wv->native_type, wv->native_data, m.Kc, T, kKvW, kKvW, N);
                     }
 #endif
-                    if (auto* tp=tundra::frost::recurrent) {
-                        tp->inputs(l,T,m.mixed,false,m.Qf,m.Kc,m.Vc,m.cs);
-                    } else if (!kv_cat_done) {
+                    if (!kv_cat_done) {
                         if (!native_proj(m.gemm, wk, m.mixed_h, m.Kc, T, v.name("attn_k.weight"), err, 0, 0, m.mixed_bf)) return false;
 #ifdef STRATA_WITH_LOOP
                         if (loop_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.Kc, kKvW, pass, l, strata::kernels::LoopTarget::kQsaK, (int) T, m.cs);
@@ -7137,7 +7167,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #endif
                     }
                     // KVA: the query projections have no consumer when only the KV/indexer state advances
-                    if (!tundra::frost::recurrent && !kva_state_only && !(prune_all && l==39) && !native_proj(m.gemm, wq, m.mixed_h, m.Qf, T, v.name("attn_q.weight"), err, 0, 0, m.mixed_bf)) return false;
+                    if (!kva_state_only && !(prune_all && l==39) && !native_proj(m.gemm, wq, m.mixed_h, m.Qf, T, v.name("attn_q.weight"), err, 0, 0, m.mixed_bf)) return false;
 #ifdef STRATA_WITH_LOOP
                     if (loop_on && !kva_state_only) strata::kernels::loop_lora_add(m.mixed, (int) N, m.Qf, kQFull, pass, l, strata::kernels::LoopTarget::kQsaQ, (int) T, m.cs);
 #endif
@@ -7206,13 +7236,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #endif
                     const bool host_by_dma = core::kv_host_dma_use(kv_host_dma, staged, m.stage.present());
                     const strata::kernels::KvHostPools* host_w = host_by_dma ? nullptr : &st.host;
-                    if (auto* tp=tundra::frost::active) {
-                        if (st.kv_mode!=0 || !st.kv_int8 || st.kv_rot || st.shared_kv) {
-                            err="TP prompt attention needs linear, resident INT8 KV";
-                            return false;
-                        }
-                        tp->append(l,T,st,m.Kc,kv_cat_done?m.Kc+kKvW:m.Vc,kv_cat_done?2*kKvW:kKvW,m.steps_dev,m.cs);
-                    } else if (st.kv_hybrid) {   // K8V4: K INT8 unrotated, V rotated Q4_0 (only V and the output rotate)
+                    if (st.kv_hybrid) {   // K8V4: K INT8 unrotated, V rotated Q4_0 (only V and the output rotate)
                         // streamed: each half writes its part of the host copy and of the staging pool
                         strata::kernels::fwht256_inplace_cuda(m.Vc, T * 2, m.cs);
                         const strata::kernels::KvHostPools hk = strata::kernels::kv_hybrid_k_half(st.host),
@@ -7575,9 +7599,6 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             }
                         }
                     }
-                    if (auto* tp=tundra::frost::active) {
-                        tp->attend(l,T,st,m.q,m.Qf,m.sel_ids,m.steps_dev,m.cap,m.bo,m.cs,true);
-                    } else {
                     const strata::kernels::QsaAttnPools pools = staged ? pools_of(m.stage, m.ident_table, st.storage)
                                                                        : core::qsa_attn_pools(st);
                     pt.mark(kPfQsaAttn, cs);
@@ -7679,7 +7700,6 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         }
                     }
 #endif
-                    }
                     ++qsa_index;
                     if (!kv_prefetch_after(l + 1, qsa_index)) return false;
                 } else {
@@ -7782,14 +7802,6 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         }
                     }
                     // the shared expert and its scalar gate
-                    if (auto* tp = tundra::frost::active) {
-                        if (!wgi->data || !need_mixed_f32) {
-                            err = "FROST TP2 expects a shared gate and FP32 mixer output";
-                            return false;
-                        }
-                        tp->ffn(l,T,m.mixed,m.ids,m.w,static_cast<const uint16_t*>(wgi->data),
-                                m.bo,m.cs,true);
-                    } else {
                     // Run m.sg first while m.mixed_bf is still warm in L2 from gr_upmix + router (bit-exact reorder).
                     auto shared_expert = [&]() -> bool {
                         if (wgi->kind != core::WeightKind::Bf16InF32) { err = "prefill: shared gate is not BF16"; return false; }
@@ -10591,7 +10603,6 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     moe_combine_deferred = combine_deferred;
                     moe_combine_dm16 = dm16_used;
 #endif
-                    }
                 }
 #ifdef STRATA_WITH_LOOP
                 if (loop_on && strata::kernels::loop_adapter().dual_coda)   // strata_dual_coda_loop_v1: the block's LoRA on its HC-mixed input, added to its output

@@ -3070,8 +3070,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                 *wnm = need(v, "ssm_norm.weight", err), *wdt = need(v, "ssm_dt.bias", err),
                                 *wsa = need(v, "ssm_a", err);
                 if (!wqkv || !wg || !wout || !wa || !wb || !wc || !wnm || !wdt || !wsa) return false;
-                if (!tundra::frost::tp2 && (!native_of(wqkv, v.name("attn_qkv.weight"), err) || !native_of(wg, v.name("attn_gate.weight"), err) ||
-                    !native_of(wout, v.name("ssm_out.weight"), err)))
+                if (!native_of(wqkv, v.name("attn_qkv.weight"), err) || !native_of(wg, v.name("attn_gate.weight"), err) ||
+                    !native_of(wout, v.name("ssm_out.weight"), err))
                     return false;
 #ifdef STRATA_WITH_LOOP
                 const int64_t gi = stp.gdn_slot;
@@ -3139,10 +3139,6 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
                 if (!q8_attn) quant_in(xm, (int) N);
                 bool gdn_qkvz_fused = false;
-                if (auto* tp=tundra::frost::recurrent) {
-                    tp->inputs(l,n,xq_,true,qkv+tb*C,z_+tb*ZV,nullptr,cs);
-                    gdn_qkvz_fused=true;
-                }
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION) && (STRATA_VERIFY_MAX_T > 16)
                 if (n > 16 && n <= 32 && wqkv->native_type == 8 && wg->native_type == 8) {
                     gdn_qkvz_fused = strata::kernels::native_t32_dense_exact_q8_multi(
@@ -3415,10 +3411,6 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     return false;
                 }
                 }
-                if (auto* ranks=tundra::frost::recurrent) {
-                    ss.flush_gdn_deferred_layer(gi,cs);
-                    ranks->step(l,tb,te,state,hb,gate,beta,z_,EPS,bo_+tb*N,cs);
-                } else {
                 // the recurrence from the untouched state over tokens [0, te); parallel across up to kVerifyMaxT slot runs!
                 int n_gdn_grp = 0;
                 if (batch_rec_ && g_batch_gdn_groups) {
@@ -3521,13 +3513,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     gdn_step_norm_multi(state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_, (int) HK,
                                         (int) HV, te, self_commit ? one_ : nullptr, cs, tb, gdn_qfuse ? (void*) xq_ : nullptr);
                 }
-                }
                 } // !gdn_coop_done
-                if (!tundra::frost::recurrent) {
-                    if (!(batch_rec_ ? gdn_q_done : gdn_qfuse)) quant_in(y_ + (size_t) tb * ZV, (int) ZV);
-                    else il_ready = false;
-                    mm(wout, bo_ + tb * N, (int) ZV, (int) N);
-                }
+                stamp(l, 6, grp);
+                // STRATA_QFUSE / R9700_Q4_GDN_FUSE_Q8: done above by gdn_step_norm_multi / gdn_tree_wy_norm / gdn_step_norm_groups_q8;
+                // fallback batch paths pass no q8_1 destination (#1139) and quantize here as without QFUSE.
+                if (!(batch_rec_ ? gdn_q_done : gdn_qfuse)) quant_in(y_ + (size_t) tb * ZV, (int) ZV);
+                else il_ready = false;
+                mm(wout, bo_ + tb * N, (int) ZV, (int) N);
 #ifdef STRATA_WITH_LOOP
                 if (has_gdn_l) loop_lora_add(y_ + (size_t) tb * ZV, (int) ZV, bo_ + (size_t) tb * N, (int) N, pass, l, LoopTarget::kGdnOut, n, cs);
 #endif
@@ -3578,8 +3570,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                 *wqn = need(v, "attn_q_norm.weight", err), *wkn = need(v, "attn_k_norm.weight", err),
                                 *wiqn = need(v, "indexer.q_norm.weight", err), *wikn = need(v, "indexer.k_norm.weight", err);
                 if (!wik || !wq || !wk || !wv || !wo || !wiq || !wqn || !wkn || !wiqn || !wikn) return false;
-                if (!tundra::frost::tp2 && (!native_of(wq, v.name("attn_q.weight"), err) || !native_of(wk, v.name("attn_k.weight"), err) ||
-                    !native_of(wv, v.name("attn_v.weight"), err) || !native_of(wo, v.name("attn_output.weight"), err)))
+                if (!native_of(wq, v.name("attn_q.weight"), err) || !native_of(wk, v.name("attn_k.weight"), err) ||
+                    !native_of(wv, v.name("attn_v.weight"), err) || !native_of(wo, v.name("attn_output.weight"), err))
                     return false;
                 auto norm_rope_on = [&](float* data, const WeightRef* norm, int rows, int cols, const int32_t* pos,
                                         cudaStream_t sx) {
@@ -3628,10 +3620,6 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 // beside the K/V side; the indexer query joins before the block scores, the query before attention
                 const bool qbr = br && qb && !any_qsa_l;
                 bool qsa_qkv_fused = false;
-                if (auto* tp=tundra::frost::recurrent) {
-                    tp->inputs(l,n,xq_,true,qfull_+tb*NH*2*HD,kcur_+tb*NKV*HD,vcur_+tb*NKV*HD,cs);
-                    qsa_qkv_fused=true;
-                }
                 auto try_fuse_qsa_qkv = [&]() {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION) && (STRATA_VERIFY_MAX_T > 16)
                     if (!qsa_qkv_fused && n > 16 && n <= 32 &&
@@ -4340,11 +4328,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     }
                 }
 #endif
-                if (auto* tp=tundra::frost::active) {
-                    if (batch_rec_ || tree_rec_ || st.kv_mode != 0 || !st.kv_int8 || st.kv_rot || st.shared_kv)
-                        throw std::runtime_error("TP attention needs linear, resident INT8 KV");
-                    tp->append(l,n,st,kcur_+tb*NKV*HD,vcur_+tb*NKV*HD,NKV*HD,step_+tb*kStepCount,cs);
-                } else if (appended_q8_groups) {
+                if (appended_q8_groups) {
                     // Already appended all slot runs in one launch.
                 } else if (dec_batch && !g_no_batch_kv && !batch_rec_) {
                     const int32_t* step_b = step_ + tb * kStepCount;
@@ -4448,16 +4432,6 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     }
                 }
                 stamp(l, 10, grp);
-                if (auto* tp=tundra::frost::active) {
-                    if (!qsa_sidem) idx_select(cs);
-                    else if (cudaStreamWaitEvent(cs,mjoin_,0)!=cudaSuccess)
-                        throw std::runtime_error("TP indexer join failed");
-                    if (qsa_side_proj && cudaStreamWaitEvent(cs,pjoin_,0)!=cudaSuccess)
-                        throw std::runtime_error("TP query join failed");
-                    if (qbr) join(0);
-                    tp->attend(l,n,st,qcur_+tb*NH*HD,qfull_+tb*NH*2*HD,sel_+size_t(tb)*cap_,
-                               step_+tb*kStepCount,cap_,bo_+tb*N,cs,false);
-                } else {
                 bool qsa_gated_q8_done = false;
                 bool qsa_fused_gq = false;
                 if (stream_opt_ok) {
@@ -4724,7 +4698,6 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (gate_quantized) il_ready = false;
                 else if (!qsa_gated_q8_done && !qsa_fused_gq) quant_in(attn32_ + tb * NH * HD, (int) (NH * HD));
                 mm(wo, bo_ + tb * N, (int) (NH * HD), (int) N);
-                }
 #ifdef STRATA_WITH_LOOP
                 if (has_qsa_l)
                     loop_lora_add(attn32_ + (size_t) tb * NH * HD, (int) (NH * HD), bo_ + (size_t) tb * N, (int) N,
@@ -4811,7 +4784,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         }
         sh9_[grp] = {};
 #endif
-        const bool sh_fork = !tundra::frost::active &&
+        const bool sh_fork =
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
             !sh9_want &&
 #endif
@@ -5096,16 +5069,6 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             if (!moe_route(wt, g, l, K, mb, mixed_ + t * N, cs, err, nullptr)) return false;
         }
         }
-        if (auto* tp = tundra::frost::active) {
-            auto* scalar = need(v, "ffn_gate_inp_shexp.weight", err);
-            if (!scalar || !scalar->data || !layer_ar_here) {
-                err = "FROST TP2 needs fully resident verify and a shared gate";
-                return false;
-            }
-            tp->ffn(l,n,xm,ids_ + tb*K,w_ + tb*K,static_cast<const uint16_t*>(scalar->data),
-                    bo_ + tb*N,cs,false);
-            return true;
-        }
         stamp(l, 33, grp);   // the routing (projection + top-k) done; what follows in 17 is the plan / doorbell
         strata::dispatch::notef("router layer: batched native router=%ld, shared-expert gate in the router launch=%ld, route_prior=%ld", (long) (dec_batch && n > 1 && w_router != nullptr && native_router_enabled() && NE == 512 && K == 10), (long) sg_ready, (long) (g_route_prior() > 0.0f));
         // STRATA_ROUTE_PRIOR=lambda (changes the output): the top-10 picked again with a logit bonus for the resident
@@ -5358,7 +5321,6 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         PdlScope pdl_layer(strata::core::layer_ar_pdl_for_layer(pdl_on, layer_ar_pdl_env_on_, pdl_supported(), G,
                                                                 layer_ar_, l));
         const int tb = tb_[grp], te = te_[grp], n = te - tb;
-        if (!tundra::frost::active) {
         const uint32_t ring = layer_ar_active
             ? layer_ar_.ring_for(l, grp, G)
 #ifdef STRATA_WITH_LOOP
@@ -5775,7 +5737,6 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         }
         if (remote_opt_) remote_opt_->combine(bo_ + tb * N, y_dummy_ + tb * N, tb, n,
                               device_plan_ ? skip_ + grp : nullptr, ring, cs);
-        }
 #ifdef STRATA_WITH_LOOP
         if (loop_on && loop_adapter().dual_coda)   // strata_dual_coda_loop_v1: mlp LoRA on the MoE's HC-mixed input, added to its output
             loop_lora_add_gated(mixed_ + (size_t) tb * N, (int) N, bo_ + (size_t) tb * N, (int) N, pass, l,
@@ -5865,23 +5826,43 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         return true;
     };
 
-    for (int grp = 0; grp < G; ++grp)
-#ifdef STRATA_WITH_LOOP
-        if (!pre(0, grp)) return false;
-    for (size_t sidx = 0; sidx < loop_plan.size(); ++sidx)
-#else
-        if (!pre(lb_, grp)) return false;
-    for (int64_t l = lb_; l < le_; ++l)
-#endif
-        for (int grp = 0; grp < G; ++grp) {
-#ifdef STRATA_WITH_LOOP
-            if (!post(sidx, grp)) return false;
-            if (sidx + 1 < loop_plan.size() && !pre(sidx + 1, grp)) return false;
-#else
-            if (!post(l, grp)) return false;
-            if (l + 1 < le_ && !pre(l + 1, grp)) return false;
-#endif
+    if (auto* ranks=tundra::frost::recurrent) {
+        if (batch_rec_ || tree_rec_ || !ple_on || !ar_on() || T>8 || lb_!=0 || le_!=40) {
+            err="TP2 requires a resident, linear 1..8 token window";
+            return false;
         }
+        if (inputs_pending) join(1);
+        tundra::frost::Window window{T,max_t_,R_,bo_,inj2_,hist_snap_,idx_raw_L_,tail_snap_,
+                                     step_,m_step_,m_tok_,m_ple_,m_flag_,fuse_head_gr};
+#if defined(STRATA_HAVE_DFLASH2)
+        if (tap_on_) {
+            window.tap_inputs=tap_block_;
+            window.tap_stride=int(tap_layers_.size())*N;
+            for (int l=0;l<40 && l<int(tap_slot_.size());++l)
+                if (tap_slot_[l]>=0) window.taps[l]=tap_dev_+tap_slot_[l]*N;
+        }
+#endif
+        try { ranks->window(window,cs); }
+        catch (const std::exception& e) { err=e.what(); return false; }
+    } else {
+        for (int grp = 0; grp < G; ++grp)
+#ifdef STRATA_WITH_LOOP
+            if (!pre(0, grp)) return false;
+        for (size_t sidx = 0; sidx < loop_plan.size(); ++sidx)
+#else
+            if (!pre(lb_, grp)) return false;
+        for (int64_t l = lb_; l < le_; ++l)
+#endif
+            for (int grp = 0; grp < G; ++grp) {
+#ifdef STRATA_WITH_LOOP
+                if (!post(sidx, grp)) return false;
+                if (sidx + 1 < loop_plan.size() && !pre(sidx + 1, grp)) return false;
+#else
+                if (!post(l, grp)) return false;
+                if (l + 1 < le_ && !pre(l + 1, grp)) return false;
+#endif
+            }
+    }
 #ifdef STRATA_WITH_LOOP
     if (cyc && !cvis->head) {   // a cyclic visit before the last: the materialized residual (and m_prev) on
         float* hout = cyc_out_[(size_t) cyc_visit_];
@@ -6416,6 +6397,10 @@ bool Verifier::record_solo_graph(int T, bool is_tree, bool force_full_logits, cu
     cuda_provider::WindowPlan moe_plan;
     if (!prepare_window(T, false, is_tree, moe_plan, err)) return false;
 #endif
+    if (auto* ranks=tundra::frost::recurrent) {
+        try { ranks->bind(*wt_,*ss_,max_t_); }
+        catch (const std::exception& e) { err=e.what(); return false; }
+    }
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
         err = "verify: begin capture failed";
         return false;
@@ -6434,6 +6419,7 @@ bool Verifier::record_solo_graph(int T, bool is_tree, bool force_full_logits, cu
 #endif
     force_full_logits_rec_ = false;
     tree_rec_ = false;
+    if (ok && tundra::frost::recurrent) tundra::frost::recurrent->end_head(cs_);
     const cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
     if (!ok) {
         if (graph) { cudaGraphDestroy(graph); graph = nullptr; }
@@ -6444,6 +6430,10 @@ bool Verifier::record_solo_graph(int T, bool is_tree, bool force_full_logits, cu
         if (graph) { cudaGraphDestroy(graph); graph = nullptr; }
         err = std::string("verify: end capture: ") + cudaGetErrorString(ce);
         return false;
+    }
+    if (auto* ranks=tundra::frost::recurrent) {
+        try { ranks->instantiate(T); }
+        catch (const std::exception& e) { cudaGraphDestroy(graph); graph=nullptr; err=e.what(); return false; }
     }
     return true;
 }
@@ -6724,6 +6714,10 @@ bool Verifier::capture_commit(std::string& err, const strata::core::FullSoloGrap
                                 (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
     const int64_t TS = (s.idx_block - 1) * ID;
     const int64_t HS = (int64_t) NG_HIST * NG_HC_DIM;
+    if (auto* ranks=tundra::frost::recurrent) {
+        try { ranks->bind(*wt_,ss,max_t_); }
+        catch (const std::exception& e) { err=e.what(); return false; }
+    }
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
         err = "verify: begin commit capture failed";
         return false;
@@ -6732,7 +6726,7 @@ bool Verifier::capture_commit(std::string& err, const strata::core::FullSoloGrap
     try {
         ss.flush_gdn_deferred(cs_);
         copy_i32_from_mapped(commit_, m_commit_, 2 + MT, cs_);
-        if (auto* ranks=tundra::frost::recurrent) ranks->keep(commit_,cs_);
+        if (auto* ranks=tundra::frost::recurrent) ranks->keep(commit_,m_commit_,cs_);
         int64_t qsa_index = 0, gdn_index = 0;
         for (int64_t l = 0; l < lb_; ++l) (is_qsa_layer(g, l) ? qsa_index : gdn_index) += 1;
         // engine-latency (STRATA_COMMIT_BATCH, default on; =0 keeps the per-layer loop): every GDN layer's conv history and
@@ -6747,7 +6741,7 @@ bool Verifier::capture_commit(std::string& err, const strata::core::FullSoloGrap
         const bool commit_loop_on = loop_adapter().loaded() && !bypass_loaded_;
         const bool commit_batch_eff = commit_batch && !commit_loop_on;
 #endif
-        bool gdn_batched = false;
+        bool gdn_batched = tundra::frost::recurrent != nullptr;
 #ifdef STRATA_WITH_LOOP
         if (commit_batch_eff) {
 #else
@@ -6761,7 +6755,7 @@ bool Verifier::capture_commit(std::string& err, const strata::core::FullSoloGrap
                     norms_ok = need(LayerView(*wt_, l), "ssm_norm.weight", err) != nullptr;
                 }
             if (!norms_ok) ok = false;
-            else if (n_gdn > 0)
+            else if (!gdn_batched && n_gdn > 0)
                 gdn_batched = gdn_commit_layers(
                     ss.gdn_state + (size_t) (gdn_index - ss.gdn_ord0) * gdn_floats, (int64_t) gdn_floats,
                     (int64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size, qkv_L_ + (size_t) gdn_index * MT * C,
@@ -7147,6 +7141,7 @@ bool Verifier::prelaunch(int T, const int32_t* tokens, int64_t pos0, std::string
     } else {
         bp_state_.select_solo(/*is_tree=*/false, ar_off_, sel_long_, T);
     }
+    if (auto* ranks=tundra::frost::recurrent) ranks->launch(T,cs_);
     const cudaError_t le = cudaGraphLaunch(exec_t, cs_);
     trace_ev("LAUNCHED", -1, -1, (int64_t) le);
     if (le != cudaSuccess) { err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
@@ -7416,6 +7411,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         // 0.1.43: with the all-resident graph the host serves no layer, so nothing can hold a layer back: every copy first
         if (adapt_gate_ != nullptr && adapt_gate_->active.load(std::memory_order_acquire) && (ar_on() || layer_ar_.active) &&
             !adapt_gate_wait((int32_t) g.n_layers, err)) return false;
+        if (auto* ranks=tundra::frost::recurrent) ranks->launch(T,cs_);
 #if defined(STRATA_VERIFY_HGL)
         // A blocking instrumented launch cannot also serve the graph's CPU doorbells.
         static const bool threaded_launch = [] {
@@ -8690,6 +8686,7 @@ bool Verifier::drop_window(std::string& err) {
         ++qi;
     }
 #endif
+    if (auto* ranks=tundra::frost::recurrent) ranks->rollback(cs_);
     if (ss.ple.ready() && ple_stage()) copy_from_mapped(ss.ple.hist, hist_snap_ + (size_t) max_t_ * HS, HS, cs_);
     const cudaError_t e = cudaStreamSynchronize(cs_);
     if (e != cudaSuccess) { err = std::string("verify: drop window: ") + cudaGetErrorString(e); return false; }

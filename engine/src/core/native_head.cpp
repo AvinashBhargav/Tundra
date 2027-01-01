@@ -1,4 +1,5 @@
 #include "../q4_lite/frost_parallel.hpp"
+#include "../q4_lite/frost_recurrent.hpp"
 #include "strata/core/native_head.hpp"
 #ifdef STRATA_RTX30_CUDA
 #include "tundra/comm/projection.hpp"
@@ -418,6 +419,9 @@ void NativeHead::project(const void* x, float* y, int count, void* stream, bool 
         if (candidates) {
             group->candidates(weights_,tp_->part[1].weights,type_,n_out_,x,y,count,stream);
             return;
+        }
+        if (auto* ranks = tundra::frost::recurrent) {
+            if (ranks->full_head(weights_, tp_->part[1].weights, type_, n_out_, x, y, count, stream)) return;
         }
         tp_->part[1].link.direct = group->peer_enabled();
     }

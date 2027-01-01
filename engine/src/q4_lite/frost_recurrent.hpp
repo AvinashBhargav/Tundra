@@ -2,20 +2,46 @@
 #pragma once
 #include <cstdint>
 
+namespace strata::core { struct SessionState; class WeightTable; }
 namespace tundra::frost {
+struct Prompt {
+    int layer, rows, position;
+    float *residual, *block, *mixed, *inject;
+    uint16_t *bf, *half;
+    int* steps;
+    const float* ple;
+    void *gemm, *scratch;
+    uint64_t bytes;
+    float *tap{}, *land{};
+    int tap_first{}, tap_rows{}, tap_width{}, land_first{}, land_rows{}, land_stride{};
+    bool tap_inputs{};
+};
+struct Window {
+    int rows, max_rows;
+    float *residual, *out, *inject, *snapshots, *keys, *tails;
+    const int *steps, *mapped_steps, *mapped_tokens;
+    const float* mapped_ple;
+    const uint32_t* ready;
+    bool fuse_head;
+    float* taps[40]{};
+    int tap_stride{};
+    bool tap_inputs{};
+};
 // A prefix restoration may replace the state between windows. The canonical
 // session image is the source for the first window following a discontinuity.
 struct Recurrent {
     int64_t next=-1;
-    // Packed Q8_1 verifier input or FP32 prompt input. GDN has QKV
-    // and Z outputs, QSA has separate Q (with gates), K and V outputs.
-    virtual void inputs(int layer,int rows,const void* x,bool packed,
-                        float* a,float* b,float* c,void* stream)=0;
+    virtual void bind(const strata::core::WeightTable&,strata::core::SessionState&,int)=0;
+    virtual void checkpoint(const strata::core::SessionState&)=0;
+    virtual void prompt(const Prompt&,void*)=0;
+    virtual void window(const Window&,void*)=0;
+    virtual void instantiate(int)=0;
+    virtual void launch(int,void*)=0;
+    virtual bool full_head(const void*,const void*,int,int,const void*,float*,int,void*)=0;
+    virtual void end_head(void*)=0;
+    virtual void rollback(void*)=0;
     virtual void restore(const float* state,int stride,void* stream)=0;
-    virtual void step(int layer,int start,int end,const float* state,const float* h,
-                      const float* gate,const float* beta,const float* z,float eps,
-                      float* y,void* stream)=0;
-    virtual void keep(const int* keep,void* stream)=0;
+    virtual void keep(const int* keep,const int* mapped,void* stream)=0;
 };
 inline Recurrent* recurrent=nullptr;
 } // namespace tundra::frost

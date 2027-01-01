@@ -37144,6 +37144,9 @@ int main(int argc, char** argv) {
                     const Clock::time_point tw3 = Clock::now();
                     auto msd = [](Clock::time_point a0, Clock::time_point b0) { return std::chrono::duration<double, std::milli>(b0 - a0).count(); };
                     dt_run += msd(tw0, tw1); dt_commit += msd(tw1, tw2); dt_draft += msd(tw2, tw3);
+                    if (tundra::frost::active && tundra::frost::option("TUNDRA_TP_PROFILE"))
+                        std::fprintf(stderr,"FROST round T=%d verify_ms=%.6f commit_emit_ms=%.6f draft_ms=%.6f end_ms=%.6f\n",
+                                     int(T),msd(tw0,tw1),msd(tw1,tw2),msd(tw2,tw3),msd(d0,tw3));
                     ++dec_windows; dec_T += merged ? 1 : T;   // a merged window's prompt rows are not decode rows
                 }
                 pcie_auto_step(req_pcie_frac);   // the default share, refined from the CPU pool's speed (PcieAuto); a request's own share is left alone
