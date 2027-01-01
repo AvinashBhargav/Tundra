@@ -21,14 +21,20 @@ inline bool option(const char* name) {
   const char* p = std::getenv(name);
   return p && std::atoi(p) != 0;
 }
-inline bool local_attention() { return tp2 && option("TUNDRA_TP_SHARD_MIXER"); }
+// Splitting the KV cache keeps the default 256K plan within the memory
+// budget. Full mixer replicas are an explicit throughput experiment.
+inline bool local_attention() {
+  if (!tp2) return false;
+  const char* p = std::getenv("TUNDRA_TP_SHARD_MIXER");
+  return !(p && p[0]=='0' && !p[1]);
+}
 struct Parallel {
   virtual void append(int layer, int rows, const strata::core::QsaState& state,
                       const float* k, const float* v, int stride, const int* step, void* stream) = 0;
   virtual void attend(int layer, int rows, const strata::core::QsaState& state,
                       const float* q, const float* qg, const int* ids, const int* step, int cap,
                       float* y, void* stream, bool prompt) = 0;
-  bool mixer = option("TUNDRA_TP_SHARD_MIXER");
+  bool mixer = local_attention();
   virtual void project(int l, int rows, const void* x, int stride, bool bf16,
                        float* y, void* stream, bool prompt) = 0;
   virtual ~Parallel() = default;
