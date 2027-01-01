@@ -23,9 +23,13 @@ struct Probe {
 };
 Probe probe(int ranks, const int* devices, TransportConfig config);
 
-// One ordered sequence per transport. During capture fork the participating
-// streams from a single root and join them before ending capture. Buffers and
-// this object must outlive every execution of that graph.
+struct TransportCounts {
+    size_t reductions{}, transfers{};
+};
+// Counts reflect operations enqueued, including those recorded into a graph.
+// Posted and mapped exchanges can be captured independently on each rank.
+// Event-based backends need a common capture. Buffers and this object must
+// outlive every execution, with the same operation order on all ranks.
 class Transport {
     struct Impl;
     std::unique_ptr<Impl> p;
@@ -33,6 +37,7 @@ public:
     Transport(int ranks, const int* devices, int max_elements, TransportConfig config = {});
     ~Transport();
     Probe links() const;
+    TransportCounts counts() const;
     Algorithm select(int elements, SizeClass kind) const;
     void all_reduce(float* const* values, int elements, const cudaStream_t* streams,
                     SizeClass kind = SizeClass::SmallDecode);

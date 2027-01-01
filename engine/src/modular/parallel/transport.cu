@@ -137,6 +137,7 @@ struct Transport::Impl {
     Probe link{};
     TransportConfig cfg{};
     int cap{};
+    TransportCounts counts{};
 
     void device(int i) const { check(cudaSetDevice(q[i].dev),"select transport rank"); }
     ~Impl() {
@@ -248,12 +249,13 @@ Transport::Transport(int ranks,const int* devices,int cap,TransportConfig cfg) :
 }
 Transport::~Transport()=default;
 Probe Transport::links() const { return p->link; }
+TransportCounts Transport::counts() const { return p->counts; }
 Algorithm Transport::select(int n, SizeClass kind) const {
     if(n<=0 || n>p->cap) throw std::out_of_range("transport capacity");
     size_t bytes=size_t(n)*(p->cfg.wire==WireFormat::FP32_Strict?4:2);
     if (kind==SizeClass::SmallDecode && p->link.spin && bytes<=slot_bytes && bytes%16==0) {
         if (p->link.peer) return Algorithm::Posted;
-        if (n<=(p->mesh.size==2?8192:2048)) return Algorithm::Mapped;
+        if (p->mesh.size==2 || n<=2048) return Algorithm::Mapped;
     }
     return !p->link.peer ? Algorithm::PinnedDma :
            p->mesh.size==4 ? Algorithm::Xor4 : Algorithm::UvaD2D;
@@ -261,6 +263,7 @@ Algorithm Transport::select(int n, SizeClass kind) const {
 void Transport::all_reduce(float* const* x,int n,const cudaStream_t* s,SizeClass kind) {
     Restore restore;
     Algorithm algo=select(n,kind);
+    ++p->counts.reductions;
     auto dispatch=[&]<int R>() {
         if(p->cfg.wire==WireFormat::FP32_Strict) p->run<float,R>(x,n,s,algo);
         else p->run<B,R>(x,n,s,algo);
@@ -272,6 +275,7 @@ void Transport::transfer(int from,const void* src,int to,void* dst,size_t bytes,
     if (from<0 || to<0 || from>=p->mesh.size || to>=p->mesh.size || from==to ||
         !bytes || bytes>size_t(p->cap)*4) throw std::invalid_argument("transfer geometry");
     Restore restore;
+    ++p->counts.transfers;
     auto& a=p->q[from];
     p->device(from);
     if(!p->link.peer) check(cudaMemcpyAsync(a.bounce,src,bytes,cudaMemcpyDeviceToHost,s[from]),"stage D2H");

@@ -55,17 +55,25 @@ static void test(int ranks,bool off,bool strict,bool no_spin,int loops) {
         auto algo=tr.select(n,kind);
         if(kind==SizeClass::LargePrefill && (algo==Algorithm::Posted || algo==Algorithm::Mapped))
             throw std::runtime_error("prefill policy");
+        bool split=algo==Algorithm::Posted || algo==Algorithm::Mapped;
+        if(ranks==2 && !strict && n==16384 && links.spin && !split)
+            throw std::runtime_error("BF16 verify must use independent graphs");
         check(cudaSetDevice(0),"root");
         auto enqueue=[&] {
             check(cudaSetDevice(0),"root");
-            check(cudaEventRecord(worker[0].ready,s[0]),"fork");
+            if(!split) check(cudaEventRecord(worker[0].ready,s[0]),"fork");
             for(int i=0;i<ranks;++i) {
                 check(cudaSetDevice(i),"rank");
-                if(i) check(cudaStreamWaitEvent(s[i],worker[0].ready,0),"join capture");
+                if(i && !split) check(cudaStreamWaitEvent(s[i],worker[0].ready,0),"join capture");
                 advance<<<1,1,0,s[i]>>>(seq[i]);
                 seed<<<(n+255)/256,256,0,s[i]>>>(x[i],n,i,seq[i]);
             }
+            auto before=tr.counts();
             tr.all_reduce(x,n,s,kind);
+            auto after=tr.counts();
+            if(after.reductions!=before.reductions+1 || after.transfers!=before.transfers)
+                throw std::runtime_error("unexpected transport counts");
+            if(split) return;
             for(int i=1;i<ranks;++i) {
                 check(cudaSetDevice(i),"record device");
                 check(cudaEventRecord(worker[i].done,s[i]),"record done");
@@ -73,23 +81,38 @@ static void test(int ranks,bool off,bool strict,bool no_spin,int loops) {
                 check(cudaStreamWaitEvent(s[0],worker[i].done,0),"join");
             }
         };
-        strata::tp::Graph exec;
+        strata::tp::Graph exec[4];
+        int graphs=split?ranks:1;
         if (!eager) {
-            check(cudaStreamBeginCapture(s[0],cudaStreamCaptureModeThreadLocal),"capture");
+            cudaGraph_t g[4]{};
+            for(int i=0;i<graphs;++i) {
+                check(cudaSetDevice(i),"begin device");
+                check(cudaStreamBeginCapture(s[i],cudaStreamCaptureModeThreadLocal),"capture");
+            }
             enqueue();
-            cudaGraph_t g{};
-            check(cudaStreamEndCapture(s[0],&g),"end");
-            exec.instantiate(g);
-            check(cudaGraphDestroy(g),"destroy graph");
+            for(int i=graphs-1;i>=0;--i) {
+                check(cudaSetDevice(i),"end device");
+                check(cudaStreamEndCapture(s[i],g+i),"end");
+            }
+            for(int i=0;i<graphs;++i) {
+                check(cudaSetDevice(i),"instantiate device");
+                exec[i].instantiate(g[i]);
+                check(cudaGraphDestroy(g[i]),"destroy graph");
+            }
         }
         int reps=(n==2048?loops:7);
         for(int j=1;j<=reps;++j) {
             if (eager) enqueue();
-            else exec.replay(s[0]);
+            else for(int i=0;i<graphs;++i) {
+                check(cudaSetDevice(i),"launch device");
+                exec[i].replay(s[i]);
+            }
             ++total;
             if(j!=reps && j%101) continue;
-            check(cudaSetDevice(0),"root");
-            check(cudaStreamSynchronize(s[0]),"replay");
+            for(int i=0;i<graphs;++i) {
+                check(cudaSetDevice(i),"sync device");
+                check(cudaStreamSynchronize(s[i]),"replay");
+            }
             tr.check_faults();
             std::vector<float> y(n);
             for(int i=0;i<ranks;++i) {
