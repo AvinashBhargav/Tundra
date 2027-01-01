@@ -2888,6 +2888,8 @@ class StrataEngine:
         with self.slot_cv:
             self.waiting += 1
             self.wait_lens.append(entry)
+            if prompt is not None:
+                self.slot_cv.notify_all()
             # Move from the slot wait to the control wait under one lock. A retry isn't another burst arrival.
             if arrival is None or self._slot_waiters.pop(cancel, None) is None:
                 self.arrivals.append(entry[1])
@@ -2963,7 +2965,23 @@ class StrataEngine:
             self.slot_claims.discard(slot)
             self.slot_cv.notify_all()
 
-    def _coalesce(self, cancel, lead_prompt):
+    def _prefix_cohort(self, cancel, prompt):
+        """Register a short burst before choosing the solo or batch route.
+
+        Only the native reader decides a match and a usable page boundary.
+        Keep this condition wait outside the slot ownership transaction.
+        """
+        until = time.monotonic() + 0.015
+        with self.slot_cv:
+            while not any(self.slot_busy) and self.waiting < self.batch - 1 and not cancel.is_set():
+                left = until - time.monotonic()
+                if left <= 0:
+                    break
+                self.slot_cv.wait(timeout=left)
+            return any(ids is not None and len(ids) > 256 and ids[:256] == prompt[:256] and not rq.is_set()
+                       for _, _, _, ids, rq, _ in self.wait_lens)
+
+    def _coalesce(self, cancel, lead_prompt, *, prefix_only=False):
         """STRATA_COALESCE_PREFILL (the caller holds the control lines and sends its BGEN right after): reserve free slots
         for requests still waiting for the control lines and send their prompts as BCO lines; the engine reads them in the
         same layer-major pass as the BGEN's prompt.  Each follower finds its slot in cancel._strata_preslot."""
@@ -2992,10 +3010,10 @@ class StrataEngine:
             with self.slot_cv:
                 return max(sum(1 for t in self.arrivals if now - t <= COALESCE_BURST_MS / 1000.0), 1 + len(self.wait_lens))
         recent = seen()
-        if recent < COALESCE_MIN_REQS and COALESCE_WAIT_MS > 0:
+        if not prefix_only and recent < COALESCE_MIN_REQS and COALESCE_WAIT_MS > 0:
             time.sleep(0.010)                        # (the first request of a burst holds the lines before its neighbours have arrived)
             recent = seen()
-        if recent < COALESCE_MIN_REQS:
+        if not prefix_only and recent < COALESCE_MIN_REQS:
             return                                   # one or two requests on this engine: a plain read, at most 10 ms lost
         if COALESCE_WAIT_MS > 0:
             time.sleep(COALESCE_WAIT_MS / 1000.0)    # the requests of a burst reach the server a few ms apart
@@ -3003,13 +3021,18 @@ class StrataEngine:
             if cold_only and any(isinstance(lv, dict) and lv.get("state") == "decoding" for lv in self.slot_live):
                 return
             for e in list(self.wait_lens):
-                if len(picked) >= COALESCE_PREFILL - 1:
+                if len(picked) >= (self.batch if prefix_only else COALESCE_PREFILL) - 1:
                     break
                 prompt = e[3] if len(e) > 4 else None
                 rq = e[4] if len(e) > 4 else None
                 if prompt is None or rq is None or rq is cancel or getattr(rq, "_strata_preslot", None) is not None:
                     continue
-                if getattr(rq, "_strata_co", False) or len(prompt) < 32 or total + len(prompt) > COALESCE_TOKENS:
+                if getattr(rq, "_strata_co", False) or len(prompt) < 32 or rq.is_set():
+                    continue
+                if prefix_only:
+                    if len(prompt) <= 256 or prompt[:256] != lead_prompt[:256]:
+                        continue
+                elif total + len(prompt) > COALESCE_TOKENS:
                     continue
                 if cold_only:
                     if len(prompt) < 2048:
@@ -3250,7 +3273,10 @@ class StrataEngine:
         arrival = time.monotonic() if ADMIT_SHORT_FIRST > 0 else None
         # BCO carries only a slot and ids, never a private request's flags or continuation token.
         share_prefill = " ckpt=0" not in keys0 and " cache_prompt=0" not in keys0 and hold_use == 0
-        can_coalesce = not getattr(cancel, "meter", None) and COALESCE_PREFILL > 1 and not embeddings and not getattr(self, "muse_engine", False) and share_prefill and lora_key is None
+        eligible = not getattr(cancel, "meter", None) and not embeddings and not getattr(self, "muse_engine", False) and share_prefill and lora_key is None
+        auto_prefix = (eligible and len(prompt) > 256 and self.batch > 1 and
+                       bool((self.info or {}).get("prefix_page")) and not os.environ.get("STRATA_COALESCE_PREFILL"))
+        can_coalesce = eligible and (COALESCE_PREFILL > 1 or auto_prefix)
         try:
             ok = yield from self._take_control(cancel, len(prompt), new=True, arrival=arrival,
                                                prompt=prompt if can_coalesce else None)
@@ -3289,8 +3315,10 @@ class StrataEngine:
                         return
                     holding, born = True, self.gen                  # (the engine it now has the control lines of)
                     lines_q, sq = self.lines, self.slot_q           # (it holds no slot of the engine before: nothing to lose)
+                prefix_leader = (auto_prefix and slot is None and not out and not refused and
+                                 self._prefix_cohort(cancel, prompt))
                 with self.slot_cv:
-                    alone = not any(self.slot_busy) and self.waiting == 0
+                    alone = not prefix_leader and not any(self.slot_busy) and self.waiting == 0
                 if has_muse_images:
                     # Glimmer rejects image-bearing BGEN: block _may_go_solo() while draining active slots
                     # and holding ctl (preventing new BGEN admissions), then run an exclusive solo GEN.
@@ -3542,7 +3570,10 @@ class StrataEngine:
                     self.slot_live[slot] = live
                     self._last_done = None                  # (#879: this admission's DONE decides below)
                     if can_coalesce and not getattr(cancel, "_strata_co", False):
-                        self._coalesce(cancel, prompt)
+                        if prefix_leader:
+                            self._coalesce(cancel, prompt, prefix_only=True)
+                        elif not auto_prefix:
+                            self._coalesce(cancel, prompt)
                     self.progress, self.progress_ms, self.reused = None, 0, 0
                     self.prefill_tok_s_mean = None
                     command = f"{head} {','.join(str(int(t)) for t in prompt)}"

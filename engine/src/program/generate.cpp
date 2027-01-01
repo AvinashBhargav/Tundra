@@ -103,6 +103,7 @@
 #include "strata/core/slot_kv_vmm.hpp"
 #include "strata/core/co_read.hpp"
 #include "strata/core/shared_kv_budget.hpp"
+#include "strata/core/prefix_checkpoint.hpp"
 #include "strata/program/slot_slim.hpp"
 #include "strata/core/layout.hpp"
 #include "strata/core/session.hpp"
@@ -22612,6 +22613,22 @@ int main(int argc, char** argv) {
         // conversation's next turn in the slot that holds it (the request path, below) where they draft - STRATA_PIPED_MTP
         // with the deferred commit, whose windows leave an idle slot's state alone.  INFO says so (slot_read=1) and the
         // server then asks for it.
+        std::unique_ptr<strata::core::FamilyCacheAdapter> hot_prefix;
+        // BCO has no image, adapter, drafter or client metadata. Share only
+        // ordinary public text on the fixed, single-model worker.
+        if (o.batch >= 2 && o.prompt_cache > 0 && stages.empty() && !multi_gpu && o.peer_device < 0 &&
+            ss.shared_kv && strata::core::prefix_cow_enabled() && !slot_gdn_elastic && !slot_kv_elastic &&
+            !use_df2 && !use_mtp && !g_q4_add_cvec_loaded && !strata::kernels::cvec().loaded() &&
+#ifdef TUNDRA_WITH_LORA
+            !tundra::gpu_plugins::global_lora_bank().active() &&
+#endif
+#ifdef STRATA_WITH_LOOP
+            !strata::kernels::loop_adapter().loaded() &&
+#endif
+            !strata::prefill::kva_config().on) {
+            hot_prefix = strata::core::make_qsa_prefix_cache(ss, g, (uint64_t) std::max(0, o.vram_reserve_mib) << 20);
+            if (hot_prefix) std::printf("INFO prefix_page=%lld\n", (long long) hot_prefix->page_size());
+        }
         const bool slot_read_cap = [&] {
             const char* e = ::strata::program::RuntimeConfig::value("STRATA_SLOT_READ");
             if (e == nullptr || e[0] == '\0' || e[0] == '0') return false;
@@ -24685,6 +24702,10 @@ int main(int argc, char** argv) {
             const bool do_sync = allow_sync && !in_conc_prompt_read;
             reap_expired_holds(do_sync, skip_slot, /*skip_live=*/!allow_evict_main);
             if (shared_kv_min_free_pages() >= need_pages) return true;
+            if (hot_prefix && do_sync) {
+                hot_prefix->evict(need_pages);
+                if (shared_kv_min_free_pages() >= need_pages) return true;
+            }
             std::vector<strata::core::SharedKvSlotEvictCandidate> cands;
             cands.reserve(bs.size());
             for (size_t b = 0; b < bs.size(); ++b) {
@@ -27946,6 +27967,7 @@ int main(int argc, char** argv) {
             if (line == "QUIT") {
                 if (piped) (void) pmtp_settle();
                 flush_pending_shared_kv_releases(true);
+                if (hot_prefix) hot_prefix->evict(INT64_MAX);
                 if (ss.shared_kv && ss.shared_kv->arena) {
                     const auto st_info = ss.shared_kv->arena->stats();
                     std::fprintf(stderr, "strata serve: shared KV pool stats: peak_pages=%lld/%lld (%.1f%%), used=%lld, allocs=%llu, frees=%llu, cow_copies=%llu, prefix_shares=%llu (%llu pages shared), evicts=%llu (%llu pages)\n",
@@ -28423,7 +28445,7 @@ int main(int argc, char** argv) {
 #endif
                     live_ok = true;
                     live_hold.clear();
-                    if (nan_flush) {   // #879: the file replaced the poisoned session; the parked ones go (no slots here)
+                    if (nan_flush) {
                         nan_flush = false;
                         const size_t n_parked = conversations.clear() + spill_clear();   // (the SSD tier's and the writer's too)
                         std::fprintf(stderr, "strata serve: after non-finite logits (#879): the restored session "
@@ -29075,6 +29097,7 @@ int main(int argc, char** argv) {
             // state, so nothing that may hold it is continued: the live session, every checkpoint, every parked
             // conversation and every idle batch slot go, and this prompt is read from token 0 (resume == 0 below)
             if (nan_flush) {
+                if (hot_prefix) hot_prefix->evict(INT64_MAX);
                 nan_flush = false;
                 if (nf_prompt_windows) {
                     nf_prompt_windows = false;
@@ -30602,6 +30625,29 @@ int main(int argc, char** argv) {
                     strata::kernels::cvec_set_uniform_scale(srv_cvec_gate.current_scale(true), nullptr);
                 }
             }
+            // A loaded model owns exactly one ring. Image, private and mutable
+            // adapter requests never enter this namespace. The arithmetic profile
+            // names the chunked prefill path, never a sequential decode snapshot.
+            const bool can_share = hot_prefix && req_cache_prompt && req_ckpt && req_imgs.empty() && !geni &&
+                                   req_hold_use == 0 && req_pipe < 0 && n > 256 && !req_pcie_set;
+            const strata::core::PrefixProfile profile{&wt, 0, want_cvec_key, o.prefill_chunk};
+            if (can_share) {
+                std::string why;
+                const auto hit = hot_prefix->attach(active_ss(0), profile, ids, resume, n - 1, why);
+                if (hit < 0) {
+                    std::fprintf(stderr, "strata serve: prefix restore failed: %s\n", why.c_str());
+                    return 1;
+                }
+                if (hit) {
+                    resume = hit;
+                    from_live = true;
+                    lent_slot = -1;
+                    checks.clear();
+                    live.assign(ids.begin(), ids.begin() + hit);
+                    live_imgs.clear();
+                    std::fprintf(stderr, "strata serve: hot prefix reused=%lld\n", (long long) hit);
+                }
+            }
             // this request rewrites every cell from `resume` on, so a checkpoint past it (or not on this prompt's
             // path) no longer has its cells; the ones kept are prefixes of both the old tokens and the new
             auto off_path = [&](const ConvCheckpoint& c) {
@@ -31672,6 +31718,7 @@ int main(int argc, char** argv) {
                 }
             };
             int64_t co_lcp_cut = -1;
+            bool hot_cohort = false;
             bool co_suffix_done = false;
             auto read_part = [&](int64_t a0, int64_t b0, std::string& e) -> bool {
                 // --prefill-pipe on a layer split: the segment's chunk is planned ONCE, on its whole length (or taken
@@ -32035,9 +32082,9 @@ int main(int argc, char** argv) {
                     for (const CoReq* follower : used) {
                         const CoReq& c = *follower;
                         PSeg sg;
-                        sg.tokens = c.ids.data();
-                        sg.n = (int64_t) c.ids.size() - 1;   // (the last token goes through the slot's own first window)
-                        sg.pos0 = 0;
+                        sg.pos0 = hot_cohort ? co_lcp_cut : 0;
+                        sg.tokens = c.ids.data() + sg.pos0;
+                        sg.n = (int64_t) c.ids.size() - 1 - sg.pos0;
                         for (size_t k = 0; k < bslot_ss.size(); ++k) sg.stage_ss.push_back(bslot_ss[k][(size_t) c.slot].get());
                         segs.push_back(sg);
                     }
@@ -32062,6 +32109,16 @@ int main(int argc, char** argv) {
                         return false;
                     };
                     if (segs.size() < 2) return run_lead();
+                    if (hot_cohort) {
+                        // Leave zero-length suffixes to their own final-token admission.
+                        // Under pressure, use individual lookups and backpressure instead.
+                        int64_t needed = 0;
+                        for (const auto& seg : segs) {
+                            if (seg.n <= 0) { co_set.clear(); return run_lead(); }
+                            needed += strata::core::SharedKvAdmission::prefix_pages(seg.n + 1, hot_prefix->page_size());
+                        }
+                        if (needed > shared_kv_min_free_pages()) { co_set.clear(); return run_lead(); }
+                    }
                     // A successful run_multi pins followers against eviction. Budget through the
                     // full prompt and handoff, not just [q,r), before disturbing any idle slot.
                     if (clone_admission) {
@@ -32103,6 +32160,21 @@ int main(int argc, char** argv) {
                             strata::core::shared_kv_release_from(*mbb, 0, nullptr);
                         }
                         if (!fence()) return false;
+                    }
+                    if (hot_cohort) {
+                        size_t attached = 0;
+                        for (const auto* c : used) {
+                            auto& dst = *bslot_ss[0][(size_t) c->slot];
+                            const auto hit = hot_prefix->attach(dst, profile, c->ids, 0, co_lcp_cut, ce);
+                            if (hit != co_lcp_cut) {
+                                for (const auto* f : used) release_slot_shared_kv(f->slot);
+                                if (hit < 0) return false;
+                                co_set.clear();
+                                return run_lead();
+                            }
+                            ++attached;
+                        }
+                        std::fprintf(stderr, "strata batch: attached=%zu prefix=%lld\n", attached, (long long) co_lcp_cut);
                     }
                     if (slot_kv_elastic) {
                         for (const CoReq* c : used) {
@@ -32166,6 +32238,7 @@ int main(int argc, char** argv) {
                             strata::core::shared_kv_is_pool_oom_error(ce)) {   // nothing was read: the usual run
                             for (const CoReq* c : used) release_slot_shared_kv(c->slot);
                             std::fprintf(stderr, "strata batch: co-read of %zu prompt(s) declined (%s)\n", used.size(), ce.c_str());
+                            if (hot_cohort) co_set.clear();
                             ce.clear();
                             return run_lead();
                         }
@@ -32202,6 +32275,8 @@ int main(int argc, char** argv) {
                             return false;
                         }
                     }
+                    if (hot_cohort)
+                        std::fprintf(stderr, "strata batch: cold prefix reused=%lld\n", (long long) co_lcp_cut * (long long) used.size());
                     std::fprintf(stderr, "strata batch: co-read: %zu more prompt(s) read in the same pass as this request's %lld tokens "
                                          "(%.0f ms%s)\n", used.size(), (long long) segs[0].n,
                                  std::chrono::duration<double, std::milli>(Clock::now() - tco).count(),
@@ -32242,7 +32317,7 @@ int main(int argc, char** argv) {
                     if (!co_set.empty() && !co_tried && !co_suffix_done && admit_slot >= 0 && req_imgs.empty() &&
                         !(co_lcp_cut > 0 && r <= co_lcp_cut)) {
                         co_tried = true;
-                        const int sb_rc = suffix_batch_co_run(q, r, e);
+                        const int sb_rc = hot_cohort ? 0 : suffix_batch_co_run(q, r, e);
                         if (sb_rc > 0) run_ok = true;
                         else if (sb_rc < 0) run_ok = false;
                         else {
@@ -33461,7 +33536,22 @@ int main(int argc, char** argv) {
                 cuts.push_back(pin_at);
                 std::sort(cuts.begin(), cuts.end());   // the skipped -1s first, n - 1 still last
             }
-            if (strata::prefill::suffix_batch_enabled() && !co_set.empty() && admit_slot >= 0 && req_imgs.empty() &&
+            if (can_share && !co_set.empty() && admit_slot >= 0) {
+                const auto followers = strata::core::co_read_followers(co_set, bs, admit_slot);
+                int64_t cut = n - 1;
+                for (const auto* f : followers) {
+                    cut = strata::core::prefix_cut(ids, f->ids, hot_prefix->page_size(), cut);
+                    if (!cut) break;
+                }
+                if (!followers.empty() && cut >= 256 && cut >= read_from) {
+                    co_lcp_cut = cut;
+                    hot_cohort = true;
+                    cuts.push_back(cut);
+                    std::sort(cuts.begin(), cuts.end());
+                    cuts.erase(std::unique(cuts.begin(), cuts.end()), cuts.end());
+                }
+            }
+            if (!hot_cohort && strata::prefill::suffix_batch_enabled() && !co_set.empty() && admit_slot >= 0 && req_imgs.empty() &&
                 stages.empty() && !kvg.on && !slot_kv_elastic && !batch_df2) {
                 const auto sb_used = strata::core::co_read_followers(co_set, bs, admit_slot);
                 std::vector<strata::prefill::SuffixTokenView> fviews;
@@ -33512,7 +33602,7 @@ int main(int argc, char** argv) {
             for (const int64_t to : cuts) {
                 if (to <= at) continue;
                 err.clear();
-                const bool sb_needs_part = strata::prefill::suffix_batch_enabled() && !co_set.empty() && !co_suffix_done &&
+                const bool sb_needs_part = (hot_cohort || strata::prefill::suffix_batch_enabled()) && !co_set.empty() && !co_suffix_done &&
                                            admit_slot >= 0 && req_imgs.empty() && !(co_lcp_cut > 0 && to <= co_lcp_cut);
                 const bool win = !sb_needs_part && windows_ok(at, to);
                 if (win && !refill(err)) {
@@ -33597,6 +33687,15 @@ int main(int argc, char** argv) {
                     }
                     cancelled = true;   // stopped while reading the prompt: refill the lent slots below, then DONE cancel
                     break;
+                }
+                if (hot_cohort && to == co_lcp_cut) {
+                    if (!hot_prefix->freeze(active_ss(0), profile, ids, to, err)) {
+                        std::fprintf(stderr, "strata serve: prefix freeze failed: %s\n", err.c_str());
+                        return 1;
+                    }
+                    std::fprintf(stderr, "strata serve: hot prefix frozen=%lld\n", (long long) to);
+                    // With an identical full prompt, each request still computes its last logits.
+                    if (to == n - 1) co_set.clear();
                 }
                 at = to;
                 if ((to == turn_at || to == root_at || to == message_at || to == pin_at) &&
