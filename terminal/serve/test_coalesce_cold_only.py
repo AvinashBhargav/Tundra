@@ -78,6 +78,13 @@ class CoalesceColdOnlyTests(unittest.TestCase):
         self.assertFalse(e._prefix_cohort(req, lead))
         follower = _queue_follower(e, lead[:256] + [99])
         e.wait_lens[-1].append(False)
+        req._strata_greedy = True
+        follower._strata_greedy = False
+        self.assertFalse(e._prefix_cohort(req, lead))
+        follower._strata_greedy = True
+        follower._strata_key = "private"
+        self.assertFalse(e._prefix_cohort(req, lead))
+        follower._strata_key = None
         self.assertTrue(e._prefix_cohort(req, lead))
         e.slot_busy[0] = True
         e._coalesce(req, lead, prefix_only=True)

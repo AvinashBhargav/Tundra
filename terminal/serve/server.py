@@ -2965,21 +2965,30 @@ class StrataEngine:
             self.slot_claims.discard(slot)
             self.slot_cv.notify_all()
 
+    @staticmethod
+    def _prefix_peer(leader, prompt, request, ids):
+        return (ids is not None and len(ids) > 256 and not request.is_set()
+                and getattr(leader, "_strata_key", None) == getattr(request, "_strata_key", None)
+                and getattr(leader, "_strata_greedy", None) == getattr(request, "_strata_greedy", None)
+                and ids[:256] == prompt[:256])
+
     def _prefix_cohort(self, cancel, prompt):
         """Register a short burst before choosing the solo or batch route.
 
         Only the native reader decides a match and a usable page boundary.
         Keep this condition wait outside the slot ownership transaction.
         """
-        until = time.monotonic() + 0.015
+        # The HTTP threads may still be tokenizing a burst. Stop as soon as
+        # the slots fill. Bound the wait even if a peer disappears.
+        until = time.monotonic() + 0.035
         with self.slot_cv:
             while not any(self.slot_busy) and self.waiting < self.batch - 1 and not cancel.is_set():
                 left = until - time.monotonic()
                 if left <= 0:
                     break
                 self.slot_cv.wait(timeout=left)
-            return any(ids is not None and len(ids) > 256 and ids[:256] == prompt[:256] and not rq.is_set()
-                       for _, _, _, ids, rq, _ in self.wait_lens)
+            return any(not parked and self._prefix_peer(cancel, prompt, rq, ids)
+                       for _, _, _, ids, rq, parked in self.wait_lens)
 
     def _coalesce(self, cancel, lead_prompt, *, prefix_only=False):
         """STRATA_COALESCE_PREFILL (the caller holds the control lines and sends its BGEN right after): reserve free slots
@@ -3030,7 +3039,7 @@ class StrataEngine:
                 if getattr(rq, "_strata_co", False) or len(prompt) < 32 or rq.is_set():
                     continue
                 if prefix_only:
-                    if len(prompt) <= 256 or prompt[:256] != lead_prompt[:256]:
+                    if e[5] or not self._prefix_peer(cancel, lead_prompt, rq, prompt):
                         continue
                 elif total + len(prompt) > COALESCE_TOKENS:
                     continue
@@ -3275,7 +3284,11 @@ class StrataEngine:
         share_prefill = " ckpt=0" not in keys0 and " cache_prompt=0" not in keys0 and hold_use == 0
         eligible = not getattr(cancel, "meter", None) and not embeddings and not getattr(self, "muse_engine", False) and share_prefill and lora_key is None
         auto_prefix = (eligible and len(prompt) > 256 and self.batch > 1 and
-                       bool((self.info or {}).get("prefix_page")) and not os.environ.get("STRATA_COALESCE_PREFILL"))
+                       bool((getattr(self, "info", None) or {}).get("prefix_page")) and
+                       not os.environ.get("STRATA_COALESCE_PREFILL"))
+        if auto_prefix:
+            temp = batch_sampling.get("temperature")
+            cancel._strata_greedy = not (isinstance(temp, (float, int)) and temp > 0)
         can_coalesce = eligible and (COALESCE_PREFILL > 1 or auto_prefix)
         try:
             ok = yield from self._take_control(cancel, len(prompt), new=True, arrival=arrival,
@@ -3652,8 +3665,10 @@ class StrataEngine:
                                 slot = None
                                 self.ctl.release()
                                 holding = False
-                                if not cancel.is_set():
-                                    self.slot_cv.wait(timeout=0.05)
+                                peers = sum(self.slot_busy)
+                                if peers:
+                                    self.slot_cv.wait_for(lambda: cancel.is_set() or sum(self.slot_busy) < peers,
+                                                          timeout=0.25)
                             if cancel.is_set():
                                 return
                             yield None
@@ -6661,8 +6676,11 @@ class Service:
         # same ids as a full encode: tools/strata_tokenizer.py PromptEncoder).  Tokenizers without resume points
         # encode in full.
         self.prompts = None
+        self._prefix_encoding = None
         if hasattr(tokenizer, "encode_marked") and hasattr(tokenizer, "max_special_len"):
             from strata_tokenizer import PromptEncoder
+            if getattr(engine, "batch", 0) > 1:
+                self._prefix_encoding = tuple(threading.Lock() for _ in range(16))
             # one kept prompt per conversation the engine's cache can hold (--conversation-cache-slots); the
             # encoder's own default without that setting
             slots = conversation_slots(engine)
@@ -8136,6 +8154,13 @@ class Service:
         if changed:
             prompt, plain = unmark_think_literals(prompt, self.literals)
         if self.prompts is not None:            # #567: only what follows the last special shared with a recent prompt
+            # A cold burst otherwise starts identical BPE scans before any
+            # worker publishes the shared special-token boundary. The hash
+            # selects a lock only. PromptEncoder checks the text and spans.
+            locks = getattr(self, "_prefix_encoding", None)
+            if locks and store and len(prompt) >= 512 and (getattr(self.engine, "info", None) or {}).get("prefix_page"):
+                with locks[hash(prompt[:512]) % len(locks)]:
+                    return self.prompts.encode(prompt, plain, store), closed
             return self.prompts.encode(prompt, plain, store), closed
         ids = self.tok.encode(prompt, parse_special=True, plain=plain) if plain else \
             self.tok.encode(prompt, parse_special=True)
