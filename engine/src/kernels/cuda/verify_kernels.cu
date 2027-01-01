@@ -2631,10 +2631,9 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
             }
             return c - 1;
         }();
-        const bool local_head = n_tok == 1 && h_v == 16 && conv_channels == 4096 && h_k == 8;
         const int pipe_min_t = (w64_pipe_mode >= 9 && w64_pipe_mode <= 12) ? 1 : ((w64_pipe_mode == 8 || w64_pipe_mode == 14) ? 2 : 16);
         const bool pipe_align = (((uintptr_t) h & 15u) == 0) && ((conv_channels & 3) == 0);
-        if (w64_pipe_mode > 0 && pipe_align && (n_tok >= pipe_min_t || local_head) && n_tok <= kVerifyMaxT) {
+        if (w64_pipe_mode > 0 && pipe_align && n_tok >= pipe_min_t && n_tok <= kVerifyMaxT) {
             cudaStream_t st = (cudaStream_t) stream;
             const bool want_out = (t_out_begin < n_tok);
             const bool ro_state = (n_keep == nullptr);
@@ -2654,8 +2653,7 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
                     launch_pdl(gdn_step_w64_pipe_kernel<W, 4, false, false>, gridw, blockw, 0, st,
                                state, h, conv_channels, gate, beta, y, h_k, h_v, n_tok, n_keep, t_out_begin);
             };
-            if (local_head) launch_pipe(std::integral_constant<int, 1>{});
-            else if (w64_pipe_mode == 2 || w64_pipe_mode == 10 || w64_pipe_mode == 14) launch_pipe(std::integral_constant<int, 2>{});
+            if (w64_pipe_mode == 2 || w64_pipe_mode == 10 || w64_pipe_mode == 14) launch_pipe(std::integral_constant<int, 2>{});
             else if (w64_pipe_mode == 4 || w64_pipe_mode == 12) launch_pipe(std::integral_constant<int, 4>{});
             else launch_pipe(std::integral_constant<int, 1>{});
             if (want_out) {

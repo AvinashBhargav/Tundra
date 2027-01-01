@@ -278,7 +278,8 @@ struct Local {
         r.finish();
         r.join(s);
         qsa_decode_attn_batch(q,pools,selected.ptr,steps,cap,shape,attn.ptr,r.shared.ptr,n,s);
-        native_qsa_gate_quantize(r.shared.ptr,qg,r.xq.ptr,n,nh,256,s);
+        qsa_gate_quant<<<n*nh,256,0,s>>>(r.shared.ptr,qg,reinterpret_cast<GateBlock*>(r.xq.ptr));
+        check(cudaGetLastError(),"TP QSA gate quantization");
     }
     void ffn(int l,int n,Rank& r,cudaStream_t s) {
         const auto& w=weights[l];

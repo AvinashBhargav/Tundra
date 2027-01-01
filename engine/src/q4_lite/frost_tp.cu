@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: MIT
 #include "frost_parallel.hpp"
+#define STRATA_Q81_FASTMATH_DIV
+#include "strata/kernels/q8_1_finite.hpp"
+#undef STRATA_Q81_FASTMATH_DIV
 #include "strata/kernels/vhead_bitplane.hpp"
 #include "frost_candidates.cuh"
 #include "frost_recurrent.hpp"
@@ -188,6 +191,27 @@ __global__ void emit_one(const Candidate* root,const Candidate* peer,float* y,in
         auto winner=a.score>=b.score?a:b;
         y[winner.id]=winner.score;
     }
+}
+// Each local head is exactly one CTA. Match the native fast-math
+// gate and Q8_1 warp reduction, including finite scale/sum handling.
+struct GateBlock {
+    half2 ds;
+    int8_t qs[32];
+};
+static_assert(sizeof(GateBlock)==36);
+__global__ void qsa_gate_quant(const float* a,const float* q,GateBlock* dst) {
+    const int i=blockIdx.x*256+threadIdx.x;
+    const float gate=q[blockIdx.x*512+256+threadIdx.x];
+    const float value=a[i]*__fdividef(1.f,1.f+__expf(-gate));
+    float peak=fabsf(value),sum=value;
+#pragma unroll
+    for(int j=16;j;j>>=1) {
+        peak=fmaxf(peak,__shfl_xor_sync(0xffffffffu,peak,j));
+        sum+=__shfl_xor_sync(0xffffffffu,sum,j);
+    }
+    const float d=q8_1_finite(q81_div(peak,127.f));
+    dst[i/32].qs[i%32]=q8_1_quant(value,d,peak);
+    if(i%32==0) dst[i/32].ds=q8_1_ds(d,sum);
 }
 struct Rank {
     int id{};
