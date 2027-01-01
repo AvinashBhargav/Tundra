@@ -118,7 +118,7 @@ def audit_shared_kv_pool_sources(generate_src: str, *, require_all_sites: bool =
         ),
         (
             "pump_nonfinite",
-            r'BDONE %d %lld nonfinite %.1f\\n", b,[^\n]*\n\s*sl\.active = false;\s*\n\s*sl\.cached = false;\s*\n\s*sl\.checks\.clear\(\);',
+            r'BDONE %d %lld nonfinite %.1f\\n", b,[^\n]*\n\s*sl\.active = false;\s*\n\s*sl\.clear_cache\(\);\s*\n\s*sl\.ids\.clear\(\);\s*\n\s*sl\.checks\.clear\(\);',
             0,
             10,
             False,
@@ -126,35 +126,35 @@ def audit_shared_kv_pool_sources(generate_src: str, *, require_all_sites: bool =
         ("pump_bdone", r"prepare_finished_pad\(b\);", 0, 3, False),
         (
             "fixed_graph_pad",
-            r"if \(bs\[b\]\.cached\)\s*\{\s*park_slot\(\(int\) b\);\s*bs\[b\]\.cached = false;",
+            r"if \(bs\[b\]\.cached\)\s*\{\s*park_slot\(\(int\) b\);\s*bs\[b\]\.clear_cache\(\);",
             0,
             3,
             False,
         ),
         (
             "batch_groups_pad",
-            r"if \(!sl\.active\)\s*(?:\{[^}\n]*sl\.cached = false;[^}\n]*\}|sl\.cached = false;)\s*// its pad row writes its state",
+            r"if \(!sl\.active\)\s*(?:\{[^}\n]*sl\.clear_cache\(\);[^}\n]*\}|sl\.clear_cache\(\);)\s*// its pad row writes its state",
             0,
             1,
             False,
         ),
         (
             "nan_flush_idle",
-            r"\} else if \(sl\.cached\) \{\s*\n\s*sl\.cached = false;\s*\n\s*sl\.partial = false;",
+            r"\} else if \(sl\.cached \|\| sl\.hold_lease\.active\(\)\) \{\s*\n\s*sl\.clear_cache\(\);\s*\n\s*sl\.ids\.clear\(\);\s*\n\s*sl\.partial = false;",
             0,
             10,
             False,
         ),
         (
             "give_way_fail",
-            r"if \(can\)\s*(?:\{[^}\n]*bs\[\(size_t\) ys\]\.cached = false;[^}\n]*\}|bs\[\(size_t\) ys\]\.cached = false;)\s*// half written",
+            r"if \(can\)\s*(?:\{[^}\n]*bs\[\(size_t\) ys\]\.clear_cache\(\);[^}\n]*\}|bs\[\(size_t\) ys\]\.clear_cache\(\);)\s*// half written",
             0,
             1,
             False,
         ),
         (
             "admit_copy_fail",
-            r"bs\[\(size_t\) admit_slot\]\.cached = false;\s*// its sessions may be half written",
+            r"bs\[\(size_t\) admit_slot\]\.clear_cache\(\);\s*// its sessions may be half written",
             0,
             3,
             False,
@@ -378,7 +378,7 @@ def audit_shared_kv_pool_sources(generate_src: str, *, require_all_sites: bool =
                 and "shared_kv_pick_window_victim(" in generate_src
                 and "pg[(size_t) pipe_skv_blocked]" in generate_src):
             errors.append("PIPE_VICTIM_SCOPE")
-        if not (generate_src.count("G.compact = true;") == 2
+        if not (generate_src.count("G.compact = true;") == 3
                 and ".batch_launch_selected(G.rows, G.S, G.hbase," in generate_src
                 and "const int b = G.rows[t];" in generate_src.partition("auto finish_group =")[2].partition("if (deferred ?")[0]
                 and "batch_repack_rows(" in generate_src):
@@ -414,11 +414,12 @@ class TestSharedKvPoolContract(unittest.TestCase):
             sl.cached = o.prompt_cache > 0;
             if (!sl.cached) shared_kv_truncate(*bslot_ss[0][b], 0, nullptr);
         }
-        if (bs[b].cached) { park_slot((int) b); bs[b].cached = false; }
-        if (!sl.active) sl.cached = false;   // its pad row writes its state
-        if (can) bs[(size_t) ys].cached = false;   // half written
-        } else if (sl.cached) {
-            sl.cached = false;
+        if (bs[b].cached) { park_slot((int) b); bs[b].clear_cache(); }
+        if (!sl.active) sl.clear_cache();   // its pad row writes its state
+        if (can) bs[(size_t) ys].clear_cache();   // half written
+        } else if (sl.cached || sl.hold_lease.active()) {
+            sl.clear_cache();
+            sl.ids.clear();
             sl.partial = false;
             sl.checks.clear();
         }
@@ -475,26 +476,26 @@ class TestSharedKvPoolContract(unittest.TestCase):
              "in_prompt_read = false;\n                        sp.stop_at_chunk = nullptr;", "PIPE_READER_LIFETIME"),
             (
                 "remove_batch_groups_pad_release",
-                "if (!sl.active) { sl.cached = false; release_slot_shared_kv(pick * GS + t); }   // its pad row writes its state",
-                "if (!sl.active) { sl.cached = false; }   // its pad row writes its state",
+                "if (!sl.active) { sl.clear_cache(); release_slot_shared_kv(pick * GS + t); }   // its pad row writes its state",
+                "if (!sl.active) { sl.clear_cache(); }   // its pad row writes its state",
                 "MISSING_SLOT_TRUNCATE:batch_groups_pad",
             ),
             (
                 "remove_give_way_fail_release",
-                "if (can) { bs[(size_t) ys].cached = false; release_slot_shared_kv(ys); }   // half written",
-                "if (can) { bs[(size_t) ys].cached = false; }   // half written",
+                "if (can) { bs[(size_t) ys].clear_cache(); release_slot_shared_kv(ys); }   // half written",
+                "if (can) { bs[(size_t) ys].clear_cache(); }   // half written",
                 "MISSING_SLOT_TRUNCATE:give_way_fail",
             ),
             (
                 "remove_fixed_graph_pad_release",
-                "if (bs[b].cached) { park_slot((int) b); bs[b].cached = false; release_slot_shared_kv((int) b); }",
-                "if (bs[b].cached) { park_slot((int) b); bs[b].cached = false; }",
+                "if (bs[b].cached) { park_slot((int) b); bs[b].clear_cache(); release_slot_shared_kv((int) b); }",
+                "if (bs[b].cached) { park_slot((int) b); bs[b].clear_cache(); }",
                 "MISSING_SLOT_TRUNCATE:fixed_graph_pad",
             ),
             (
                 "remove_admit_copy_fail_release",
-                "bs[(size_t) admit_slot].cached = false;   // its sessions may be half written\n                    release_slot_shared_kv(admit_slot);",
-                "bs[(size_t) admit_slot].cached = false;   // its sessions may be half written",
+                "bs[(size_t) admit_slot].clear_cache();   // its sessions may be half written\n                    release_slot_shared_kv(admit_slot);",
+                "bs[(size_t) admit_slot].clear_cache();   // its sessions may be half written",
                 "MISSING_SLOT_TRUNCATE:admit_copy_fail",
             ),
             (
@@ -505,7 +506,7 @@ class TestSharedKvPoolContract(unittest.TestCase):
             ),
             (
                 "remove_pmtp_settle_deferred_drain",
-                "if (bs[(size_t) b].shared_kv_release_pending) {\n                    bs[(size_t) b].shared_kv_release_pending = false;\n                    release_slot_shared_kv(b);\n                }",
+                "if (bs[(size_t) b].shared_kv_release_pending && !bs[(size_t) b].active &&\n                    !bs[(size_t) b].cached && !bs[(size_t) b].hold_lease.handoff_pinned) {\n                    bs[(size_t) b].shared_kv_release_pending = false;\n                    release_slot_shared_kv(b);\n                }",
                 "// removed pmtp settle drain",
                 "MISSING_DEFERRED_RELEASE:pmtp_settle",
             ),
