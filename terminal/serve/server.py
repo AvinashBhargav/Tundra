@@ -2947,6 +2947,7 @@ class StrataEngine:
         `after_epoch`: a request whose read gave way lets the requests waiting then go first.
         `new`: the request's first admission, including retries with the original `arrival` until it gets a slot."""
         # A read returning after a give-way keeps its slot. A retry after finding no slot does not.
+        ordered = ADMIT_SHORT_FIRST > 0 or getattr(self, "pcb_sock", None) is not None
         parked = after_epoch is not None
         entry = [plen, time.monotonic() if arrival is None else arrival, new, prompt, cancel, parked]
         with self.slot_cv:
@@ -2970,11 +2971,11 @@ class StrataEngine:
                     raise EngineDied("the engine stopped while this request waited; it was not sent")
                 with self.slot_cv:
                     turn = after_epoch is None or self.ctl_epoch > after_epoch or self.waiting <= 1
-                    if turn and new and ADMIT_SHORT_FIRST > 0:
+                    if turn and new and ordered:
                         turn = self._admit_next() is entry
                 left = deadline - time.monotonic() if deadline is not None else 0.5
                 if turn and left > 0 and self.ctl.acquire(timeout=min(0.5, left)):
-                    if new and ADMIT_SHORT_FIRST > 0:
+                    if new and ordered:
                         with self.slot_cv:              # a shorter one came while this one waited in acquire()
                             first = self._admit_next() is entry
                         if not first:
@@ -2995,7 +2996,7 @@ class StrataEngine:
                         # notification sent in between is gone.  Read it again under the lock and only wait when this
                         # request still has to.
                         eligible = after_epoch is None or self.ctl_epoch > after_epoch or self.waiting <= 1
-                        if eligible and new and ADMIT_SHORT_FIRST > 0:
+                        if eligible and new and ordered:
                             eligible = self._admit_next() is entry
                         if not eligible or not self.alive():
                             self.slot_cv.wait(timeout=min(0.5, max(0, left)))
@@ -3010,7 +3011,7 @@ class StrataEngine:
                 self.waiting = max(0, self.waiting - 1)
                 if entry in self.wait_lens:
                     self.wait_lens.remove(entry)
-                if (previous_waiting > 1 and self.waiting <= 1) or (new and ADMIT_SHORT_FIRST > 0):
+                if (previous_waiting > 1 and self.waiting <= 1) or (new and ordered):
                     # a waiter that leaves (cancelled, closed) can make another one the next in turn: tell it
                     self.slot_cv.notify_all()
         with self.slot_cv:

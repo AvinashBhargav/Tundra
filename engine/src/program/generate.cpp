@@ -197,6 +197,9 @@
 #include "strata/program/split_ring.hpp"
 #include "strata/program/batch_window_planner.hpp"
 #include "strata/program/pcb.hpp"
+#ifdef STRATA_RTX30_CUDA
+#include "pcb_swap.hpp"
+#endif
 #include "strata/program/prefill_plan.hpp"
 #include "strata/program/draft_kv_plan.hpp"
 #include "strata/program/message_boundary.hpp"
@@ -1515,7 +1518,6 @@ struct Options {
     int64_t prefill_yield_tokens = -1;
     int pcb_fd = -1;
     int max_batched_tokens = 256;
-    bool admit_strict = false;
     bool prefill_head_alias = false;   // lend the native output head's VRAM to prompt buffers between request phases
     /// --pipeline-windows N (--serve, a layer split on exactly two GPUs; opt-in): 1 = a prompt's short reads through
     /// the verify windows run with the stages overlapped (stage 0 reads window K+1 while stage 1 reads window K);
@@ -10919,7 +10921,15 @@ int main(int argc, char** argv) {
 #endif
         return (int) strata::kernels::kVerifyMaxT;
     }();
+    // Slot storage is independent of the verifier row limit. The epoch
+    // planner dispatches successive ordered windows when the cohort is wider.
+    bool rotate_slots = false;
+#ifdef STRATA_RTX30_CUDA
+    rotate_slots = stages.empty() && o.serve && o.batch > 1 && !batch_mtp && !batch_df2_wanted &&
+                   ss.shared_kv && ss.shared_kv->arena && strata::core::rtx30_q4_active(primary_device);
+#endif
     auto slots_in_windows = [&](int n) {
+        if (rotate_slots) return std::min(n, strata::program::pcb::max_slots);
         const int cap = batch_win_cap;
         if (batch_mtp || n <= cap) return n;
         if (strata::program::batch_window_planner::planner_enabled() && stages.empty())
@@ -25049,6 +25059,72 @@ int main(int argc, char** argv) {
         std::vector<linear::Window> slot_windows(linear_on ? bs.size() : 0);
         std::vector<DraftControl> slot_control(batch_sfx_on ? bs.size() : 0);
         std::vector<DraftControl::Ticket> pending_lookup(slot_control.size());
+        std::vector<bool> suspended(bs.size());
+        int suspended_count = 0;
+#ifdef STRATA_RTX30_CUDA
+        std::vector<std::unique_ptr<pcb::SwapImage>> swap_images(bs.size());
+        const size_t swap_limit = (size_t)std::clamp(strata::core::rtx30_q4_env_int("STRATA_PCB_SWAP_MIB", 2048), 0, 16384) << 20;
+        size_t swap_bytes = 0;
+        auto suspend_slot = [&](int b) {
+            auto& sl = bs[b];
+            auto image = std::make_unique<pcb::SwapImage>();
+            std::string why;
+            if (!image->save(*bslot_ss[0][b], g, ver.stream(), sl.p, sl.req_gen, swap_limit - swap_bytes, why)) {
+                if (!why.empty()) { err = why; return false; }
+                image.reset();
+            }
+            if (image) swap_bytes += image->bytes();
+            std::fprintf(stderr, "paged scheduler: park slot=%d pos=%lld mode=%s pinned=%zu\n",
+                         b, (long long)sl.p, image ? "swap" : "replay", swap_bytes);
+            swap_images[b] = std::move(image);
+            sl.active = false;
+            sl.clear_cache();
+            if (ckpt_pool.on()) for (auto& c : sl.checks) ckpt_pool.give(std::move(c));
+            sl.checks.clear();
+            release_slot_shared_kv(b);
+            suspended[b] = true;
+            ++suspended_count;
+            return true;
+        };
+        auto resume_slots = [&]() -> bool {
+            int oldest = -1;
+            for (int b = 0; b < (int)bs.size(); ++b) if (suspended[b]) {
+                auto& sl = bs[b];
+                if (sl.stop || (channels && channels->slots[b].cancelled())) {
+                    if (swap_images[b]) swap_bytes -= swap_images[b]->bytes();
+                    swap_images[b].reset();
+                    suspended[b] = false;
+                    --suspended_count;
+                    sl.ids.clear();
+                    std::printf("BDONE %d %lld cancel %.1f\n", b, (long long)sl.produced,
+                                std::chrono::duration<double,std::milli>(Clock::now()-sl.t0).count());
+                    std::fflush(stdout);
+                } else if (oldest < 0 || sl.req_gen < bs[oldest].req_gen) oldest = b;
+            }
+            if (oldest < 0 || batch_on() || in_prompt_read) return true;
+            const int b = oldest;
+            auto& sl = bs[b];
+            auto& image = swap_images[b];
+            const auto pages = strata::core::SharedKvAdmission::prefix_pages(sl.p+1, shared_kv_page_size());
+            if (image && evict_idle_shared_kv(pages, b, -1, false, true)) {
+                if (!image->restore(*bslot_ss[0][b], ver.stream(), sl.req_gen, err)) return false;
+                sl.active = true;
+                std::fprintf(stderr, "paged scheduler: restored slot=%d pos=%lld\n", b, (long long)sl.p);
+            } else {
+                // The client replays prompt + every committed output, keeping
+                // the pending anchor and original sampling position.
+                std::printf("BDONE %d %lld preempted %.1f\n", b, (long long)sl.produced,
+                            std::chrono::duration<double,std::milli>(Clock::now()-sl.t0).count());
+                std::fflush(stdout);
+                sl.ids.clear();
+            }
+            if (image) swap_bytes -= image->bytes();
+            image.reset();
+            suspended[b] = false;
+            --suspended_count;
+            return true;
+        };
+#endif
         auto batch_step = [&]() -> bool {
             reap_expired_holds(!in_conc_prompt_read);
             int skv_retries = 0;
@@ -25094,7 +25170,8 @@ int main(int argc, char** argv) {
             // Ordinary MTP usually uses two rows per slot; a pressure retry packs just the token.
             int A = 0;
             // Wide DFlash2+Suffix batch uses the full kVerifyMaxT window (up to 16, 32, 64, or 128 rows across active slots!)
-            const bool planner_active = strata::program::batch_window_planner::planner_enabled() && stages.empty();
+            const bool planner_active = (strata::program::batch_window_planner::planner_enabled() ||
+                                         (rotate_slots && bs.size() > (size_t)batch_win_cap)) && stages.empty();
             const int planner_win_cap = planner_active
                 ? strata::program::batch_window_planner::effective_window_cap(
                       (int) strata::kernels::kVerifyMaxT,
@@ -25403,7 +25480,7 @@ int main(int argc, char** argv) {
             static const bool rtx30_fair_on =
                 strata::core::rtx30_q4_active(primary_device) &&
                 strata::core::rtx30_q4_feature_exact("STRATA_RTX30_Q4_SERVE_FAIR", true);
-            if (rtx30_fair_on) {
+            if (rtx30_fair_on && !(rotate_slots && bs.size() > (size_t)win_cap)) {
                 static const double rtx30_gap_ms =
                     (double) std::max(5, strata::core::rtx30_q4_env_int("STRATA_RTX30_Q4_GAP_BUDGET_MS", 35));
                 const auto now_tp = Clock::now();
@@ -25551,7 +25628,7 @@ int main(int argc, char** argv) {
             }
             const int fixed_slot_lim = strata::program::batch_window_planner::fixed_graph_max_slots(
                 planner_active, (int) strata::kernels::kVerifyMaxT, win_cap, batch_max_t());
-            allow_fixed = allow_fixed && !channels;
+            allow_fixed = allow_fixed && !channels && !suspended_count;
             bool fixed = allow_fixed && fixed_graph && !slot_kv_elastic && !slot_gdn_elastic && !batch_mtp && !batch_df2 && A >= fixed_graph_min &&
                          bs.size() <= (size_t) fixed_slot_lim;
             if (fixed) {
@@ -25812,6 +25889,7 @@ int main(int argc, char** argv) {
                 }
                 return false;
             };
+            bool batch_fatal_swap = false;
             auto batch_evict_or_drop_victim = [&](bool force_victim) -> bool {
                 if (force_victim && !settle_shared_kv_uploads()) return false;
                 // Non-destructive fallbacks first: drop dummy fixed_graph padding rows or speculative drafts
@@ -25896,6 +25974,21 @@ int main(int argc, char** argv) {
                     if (excl == INT64_MAX) excl = 0;
                     acands.push_back({b, true, false, false, bs[(size_t) b].cached_tick, hp, slot_need[(size_t) a], excl});
                 }
+#ifdef STRATA_RTX30_CUDA
+                if (rotate_slots && !in_conc_prompt_read && !slot_kv_elastic && !slot_gdn_elastic &&
+                    (nact_all > 1 || in_prompt_read)) {
+                    // Include credit-blocked slots and writers in later windows.
+                    int youngest = -1;
+                    for (int b = 0; b < (int)bs.size(); ++b) {
+                        if (!bs[b].active || strata::core::shared_kv_exclusive_pages(*bslot_ss[0][b]) <= 0) continue;
+                        if (youngest < 0 || bs[b].req_gen > bs[youngest].req_gen) youngest = b;
+                    }
+                    if (youngest >= 0) {
+                        if (!suspend_slot(youngest)) { batch_fatal_swap = true; return false; }
+                        return true;
+                    }
+                }
+#endif
                 const int victim = strata::core::shared_kv_pick_active_victim(acands, std::max<int64_t>(deficit, 1));
                 if (victim < 0) return false;
                 BSlot& vsl = bs[(size_t) victim];
@@ -25927,6 +26020,7 @@ int main(int argc, char** argv) {
                     goto retry_batch_df2;
                 }
             }
+            if (batch_fatal_swap) return false;
             const uint64_t batch_caps_before = strata::core::Verifier::graphs_made();
             const Clock::time_point w0 = Clock::now();
             if (linear_on && S > batch_plan.rows) {
@@ -26709,7 +26803,7 @@ int main(int argc, char** argv) {
                                            (slot_read_ahead ? ", a window ahead through a group that stands idle "
                                                               "(STRATA_SLOT_READ_AHEAD)" : "")).c_str() : "",
                          (long long) slot_read_max);
-        if (GS > strata::kernels::kVerifyMaxT && !batch_mtp &&
+        if (GS > strata::kernels::kVerifyMaxT && !batch_mtp && !rotate_slots &&
             !((strata::core::halo_q4_active() || strata::core::kqp_parallel_active() || strata::core::kqp_amd_batch()) && !piped &&
               o.batch <= (int) strata::kernels::kBatchMaxSlots) &&
             !(strata::program::batch_window_planner::planner_enabled() && !piped && stages.empty() &&
@@ -28080,6 +28174,12 @@ int main(int argc, char** argv) {
             return pmtp_settle();
         };
         for (;;) {
+#ifdef STRATA_RTX30_CUDA
+            if (suspended_count) {
+                if (!resume_slots()) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                if (suspended_count && !batch_on()) continue;
+            }
+#endif
             line_drain_ms = 0.0;
             strata::core::manifest::instance().flush_if_dirty("request");   // STRATA_MANIFEST: what the last request added (a no-op when off)
             // Between requests (nothing in flight): the park pools' upkeep, which the park and the prompt read leave alone
@@ -28203,7 +28303,7 @@ int main(int argc, char** argv) {
                 char* e2 = nullptr;
                 const long long mn = std::strtoll(e1, &e2, 10);
                 const bool bad_slot_or_mn = bs.empty() || b < 0 || b >= (long) bs.size() || mn < 1 || e2 == e1;
-                if (bad_slot_or_mn || bs[(size_t) b].active) {
+                if (bad_slot_or_mn || bs[(size_t) b].active || suspended[b]) {
                     // Unrecoverable BGEN refusal (invalid slot index or max_new): immediately revoke any hold_use so no
                     // private lease lingers. A transiently busy slot leaves the lease intact for the server's #1994 retry
                     // on another free slot (or explicit UNHOLD if retries abort).
@@ -29042,6 +29142,12 @@ int main(int argc, char** argv) {
                 const int64_t resident = cached && binding
                     ? std::min(binding->active_pages, (int64_t) dst.ids.size() / arena.page_size) : 0;
                 const strata::core::SharedKvAdmission incoming(admit_max_new, strata::core::prefix_cow_enabled());
+                if (pressure.pages(n) + pressure.growth(n, admit_max_new - 1) > arena.total_pages) {
+                    co_set.clear();
+                    std::printf("ERR pool_exhausted\n");
+                    std::fflush(stdout);
+                    continue;
+                }
                 need += pressure.incoming(n, admit_max_new, resident, incoming.clone);
                 if (trace)
                     std::fprintf(stderr, "strata trace: KV admission slot=%d active=%lld used=%lld/%lld need=%lld resident=%lld pending=%d\n",
@@ -29065,7 +29171,7 @@ int main(int argc, char** argv) {
                     }
                     return arena.free_pages() >= target;
                 };
-                if (pressure.defer_kv_admission(arena.total_pages, arena.free_pages(), active, need, reclaim)) {
+                if (suspended_count || pressure.defer_kv_admission(arena.total_pages, arena.free_pages(), active, need, reclaim)) {
                     if (fence_failed) return 1;
                     co_set.clear();
                     std::printf("ERR pool_busy\n");

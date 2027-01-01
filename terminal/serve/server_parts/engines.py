@@ -961,6 +961,8 @@ def parallel_plan(cfg: dict, args: list[str], n: int, *, components=None, ram_gb
     wide_max = (max(PARALLEL_MAX, min(wide, 16))
                 if isinstance(wide, int) and not isinstance(wide, bool) and wide >= PARALLEL_MAX
                 else PARALLEL_MAX)
+    if cfg.get("pcb") or "--pcb" in args:
+        return min(n, 32), min(n, 32), "" if n <= 32 else "[strata] binary serving supports 32 slots"
     eff_max = 64 if kqp_par else wide_max
     if (n > eff_max and "--batch-mtp" not in args and os.environ.get("STRATA_BATCH_MTP", "0") in ("", "0")
             and not layer_split_of(cfg)):

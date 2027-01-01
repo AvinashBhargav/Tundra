@@ -38,7 +38,7 @@ int main() {
     std::string err;
     for (int i = 0; i < 100; ++i) {
         require(arena.prepare_write(pages, 100, active, i*4, 4, err).ok);
-        if (i == 95) require(strata::core::defer_kv_admission(100, 96, 1, 96, 1));
+        if (i == 95) require(strata::core::SharedKvPressure::defer_kv_admission(100, 4, 1, 1, [](int64_t) { return false; }));
     }
     require(arena.free_pages() == 0);
 #ifndef _WIN32
