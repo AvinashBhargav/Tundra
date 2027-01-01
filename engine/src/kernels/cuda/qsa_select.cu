@@ -1608,8 +1608,8 @@ __global__ void __launch_bounds__(256, 1) block_scores_simt2_kernel(const float*
     }
 }
 
-// ---- the same top-k with each query's keys read once: 1,024 threads hold up to TK_PER consecutive blocks' keys in
-// registers (contexts up to 4 * 1024 * TK_PER cells), per-warp histograms, block-wide scans. The selection rule is
+// ---- the same top-k with 1,024 threads assigned consecutive blocks, per-warp histograms and block-wide scans.
+// Each thread caches its keys when they fit in registers. The selection rule is
 // block_topk_kernel's (radix threshold, ties to the lowest index, cells ascending): identical ids.
 constexpr int TK_T = 1024;
 constexpr int TK_PER = 33;
@@ -1670,9 +1670,24 @@ __global__ void __launch_bounds__(TK_T) block_topk_reg_kernel(const float* __res
     const int64_t nb = n_bid + 1;
     const int64_t per = (nb + TK_T - 1) / TK_T;       // <= PER (the caller checks)
     const int64_t b0 = (int64_t) t * per, b1 = (b0 + per < nb) ? b0 + per : nb;
-    uint32_t key[PER];
+    // At 1024 threads, retaining 33 keys per lane across all passes
+    // spills to local memory on Ampere. Stream that specialization and
+    // keep the short-query register path and selection order intact.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 860
+    constexpr bool keep = PER != TK_PER;
+#else
+    constexpr bool keep = true;
+#endif
+    constexpr int unroll_keys = keep ? PER : 1;
+    uint32_t keys[unroll_keys];
+    if constexpr (keep) {
 #pragma unroll
-    for (int j = 0; j < PER; ++j) key[j] = (b0 + j < b1) ? order_key(sc[b0 + j]) : 0u;
+        for (int j = 0; j < PER; ++j) keys[j] = b0 + j < b1 ? order_key(sc[b0 + j]) : 0u;
+    }
+    auto read_key = [&](int j) {
+        if constexpr (keep) return keys[j];
+        else return order_key(sc[b0 + j]);
+    };
     auto weight = [&](int64_t b) -> int { return b < n_bid ? R : (int) (n_kv - n_bid * R); };
     uint32_t prefix = 0;
     int above = 0;
@@ -1680,13 +1695,13 @@ __global__ void __launch_bounds__(TK_T) block_topk_reg_kernel(const float* __res
         for (int i = lane; i < 256; i += 32) hist[warp][i] = 0;
         __syncwarp();
         const uint32_t hi_mask = shift == 24 ? 0u : (0xffffffffu << (shift + 8));
-#pragma unroll
+#pragma unroll unroll_keys
         for (int j = 0; j < PER; ++j) {
             const int64_t b = b0 + j;
             if (b >= b1) break;
             const int w = weight(b);
             if (w == 0) continue;
-            if ((key[j] & hi_mask) == (prefix & hi_mask)) atomicAdd(&hist[warp][(key[j] >> shift) & 255], w);
+            if ((read_key(j) & hi_mask) == (prefix & hi_mask)) atomicAdd(&hist[warp][(read_key(j) >> shift) & 255], w);
         }
         __syncthreads();
         if (t < 256) {                                // fold the warps' histograms into warp 0's
@@ -1727,14 +1742,14 @@ __global__ void __launch_bounds__(TK_T) block_topk_reg_kernel(const float* __res
     const uint32_t thr = prefix;
     const int64_t eq_budget = width - above;
     int gt = 0, eq = 0;
-#pragma unroll
+#pragma unroll unroll_keys
     for (int j = 0; j < PER; ++j) {
         const int64_t b = b0 + j;
         if (b >= b1) break;
         const int w = weight(b);
         if (w == 0) continue;
-        if (key[j] > thr) gt += w;
-        else if (key[j] == thr) eq += w;
+        if (read_key(j) > thr) gt += w;
+        else if (read_key(j) == thr) eq += w;
     }
     int tot;
     const int eq_before = block_excl_scan(eq, s_warp, tot);
@@ -1744,15 +1759,15 @@ __global__ void __launch_bounds__(TK_T) block_topk_reg_kernel(const float* __res
     const int sel = gt + (int) my_eq;
     int64_t wpos = block_excl_scan(sel, s_warp, tot);
     int64_t eq_left = my_eq;
-#pragma unroll
+#pragma unroll unroll_keys
     for (int j = 0; j < PER; ++j) {
         const int64_t b = b0 + j;
         if (b >= b1) break;
         const int w = weight(b);
         if (w == 0) continue;
-        if (key[j] > thr) {
+        if (read_key(j) > thr) {
             for (int c = 0; c < w; ++c) out[wpos++] = (int32_t) (b * R + c);
-        } else if (key[j] == thr) {
+        } else if (read_key(j) == thr) {
             for (int c = 0; c < w && eq_left > 0; ++c, --eq_left) out[wpos++] = (int32_t) (b * R + c);
         }
     }
@@ -3661,15 +3676,25 @@ __global__ void __launch_bounds__(DX_T) block_scores_dx_kernel(const float* __re
                                     : make_float4(0.f, 0.f, 0.f, 0.f);
         }
     };
-    fetch((int64_t) blockIdx.x * DX_NB);
+    // A second live tile across the two-query reduction exceeds the
+    // register budget. Load each tile immediately before staging it.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 860
+    constexpr bool prefetch = NQ != 2;
+#else
+    constexpr bool prefetch = true;
+#endif
+    if constexpr (prefetch) fetch((int64_t) blockIdx.x * DX_NB);
     for (int64_t b0 = (int64_t) blockIdx.x * DX_NB; b0 < top; b0 += stride) {
+        if constexpr (!prefetch) fetch(b0);
 #pragma unroll
         for (int i = 0; i < PF; ++i) {
             const int idx = t + i * DX_T, row = idx / (IDX_DIM / 4), c4 = idx % (IDX_DIM / 4);
             *reinterpret_cast<float4*>(Ks + row * DX_KS + c4 * 4) = pre[i];
         }
         __syncthreads();
-        if (b0 + stride < top) fetch(b0 + stride);
+        if constexpr (prefetch) {
+            if (b0 + stride < top) fetch(b0 + stride);
+        }
         float half0[NQ], half1[NQ];
 #pragma unroll 1
         for (int c = 0; c < 4; ++c) {
