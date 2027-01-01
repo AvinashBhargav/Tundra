@@ -229,7 +229,7 @@ struct Local {
         gdn_conv_ab_multi(state+c*64,input,r.layer[l].conv.ptr,activated,c,hv,epsilon,n,0,false,
                           mix.ptr,w.alpha,w.beta,w.dt,w.a,gate,beta,H,hv,s);
         gdn_step_norm_multi(state,activated,c,gate,beta,scratch.ptr,r.layer[l].norm.ptr,
-                            epsilon,r.shared.ptr,hv/2,hv,n,nullptr,s,0);
+                            epsilon,r.shared.ptr,hv/2,hv,n,nullptr,s,0,r.xq.ptr);
     }
     void commit(const int* keep,cudaStream_t s) {
         int c=channels,hv=c/256;
@@ -274,10 +274,14 @@ struct Local {
         auto* ids=selected.ptr;
         auto* scores=scratch.ptr;
         auto* prob=scores+n*E;
-        bf16_gemv_fp32_mmvf_multi(mix.ptr,H,w.router,scores,E,H,E,n,s);
-        router_top10(scores,n,E,K,ids,prob,s);
+        r.start_shared(l,n,s);
         auto* scalar=prob+n*K;
-        shared_gate<<<n,256,0,s>>>(scalar,mix.ptr,reinterpret_cast<const __nv_bfloat16*>(w.scalar));
-        r.run(l,n,ids,prob,scalar,s);
+        if(!bf16_gemv_fp32_mmvf_multi_aux(mix.ptr,H,w.router,scores,E,H,E,n,w.scalar,scalar,1,s)) {
+            bf16_gemv_fp32_mmvf_multi(mix.ptr,H,w.router,scores,E,H,E,n,s);
+            shared_gate<<<n,256,0,s>>>(scalar,mix.ptr,reinterpret_cast<const __nv_bfloat16*>(w.scalar));
+        }
+        if(!router_top10_variant(scores,n,E,K,ids,prob,s,1))
+            throw std::runtime_error("TP top-8 routing failed");
+        r.routed(l,n,ids,prob,scalar,s);
     }
 };

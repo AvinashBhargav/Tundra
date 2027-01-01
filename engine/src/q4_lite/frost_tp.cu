@@ -175,8 +175,10 @@ struct Rank {
     Buffer<int> slot,src;
     Buffer<uint8_t> group,xa,ha,xq,hq;
     Buffer<Routes> routes;
+    strata::tp::Worker aux;
     void prepare(int device) {
         id=device;
+        aux.open(device);
         inbox.alloc(8*limit*2);
         result.alloc(Chunk*H);
         parts.alloc(Chunk*K*H);
@@ -191,19 +193,29 @@ struct Rank {
         hq.alloc(Chunk*F/32*36);
         routes.alloc(1);
     }
-    void run(int l,int n,const int* ids,const float* prob,const float* scalar,cudaStream_t s) {
+    void start_shared(int l,int n,cudaStream_t main) {
+        // This branch only reads xq. Its activations occupy the start of gu,
+        // disjoint from the concurrent routed experts' scratch.
+        check(cudaEventRecord(aux.ready,main),"shared input");
+        auto s=aux.stream;
+        check(cudaStreamWaitEvent(s,aux.ready,0),"shared start");
         const auto& w=layer[l];
         native_mmvq(8,w.gate.ptr,xq.ptr,gu.ptr,H,F,n,s);
         native_mmvq(8,w.up.ptr,xq.ptr,gu.ptr+n*F,H,F,n,s);
         native_swiglu_quantize_q8_1(gu.ptr,gu.ptr+n*F,hq.ptr,F*n,1,s);
         native_mmvq(8,w.down.ptr,hq.ptr,shared.ptr,F,H,n,s);
 
+        check(cudaEventRecord(aux.done,s),"shared finish");
+    }
+    void routed(int l,int n,const int* ids,const float* prob,const float* scalar,cudaStream_t s) {
+        const auto& w=layer[l];
         const auto& a=w.geom;
         Routes* m=routes.ptr;
         route<<<1,n*K,0,s>>>(ids,w.ptr.ptr,m,n*K);
         check(cudaGetLastError(),"TP route");
         native_expert_grouped(a,m->ptr,m->start,&m->count,m->dst,m->tok,n*K,n*K,
-                              xq.ptr,gu.ptr,parts.ptr,s);
+                              xq.ptr,gu.ptr+2*n*F,parts.ptr,s);
+        check(cudaStreamWaitEvent(s,aux.done,0),"shared join");
         native_moe_combine_multi_hits_gated(parts.ptr,prob,shared.ptr,scalar,result.ptr,H,K,n,s);
     }
 };
