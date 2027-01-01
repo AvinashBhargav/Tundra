@@ -10455,7 +10455,7 @@ int main(int argc, char** argv) {
             if (strata::kernels::qsa_page_layout.cells() == 16 &&
                 (!shared_kv_want || !strata::core::shared_kv_paged_index(g))) {
                 std::fprintf(stderr, "strata generate: page size 16 requires the native CUDA shared KV and index pools\n");
-                return 2;
+                return false;
             }
             if (shared_kv_want) {
                 const int64_t env_cells = strata::core::shared_kv_pool_cells_env();
@@ -10498,7 +10498,7 @@ int main(int argc, char** argv) {
                                                                strata::core::qsa_kv_rot_configured(), primary_device, skv_err);
                 if (!a0 && strata::kernels::qsa_page_layout.cells() == 16) {
                     std::fprintf(stderr, "strata generate: cannot allocate v2 pool (%s)\n", skv_err.c_str());
-                    return 2;
+                    return false;
                 }
                 if (!a0) {
                     std::fprintf(stderr, "strata generate: WARNING: STRATA_SHARED_KV_POOL=1 disabled (%s)\n", skv_err.c_str());
