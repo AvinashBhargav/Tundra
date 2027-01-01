@@ -2602,7 +2602,7 @@ class StrataEngine:
         except (EngineDied, OSError, ValueError):
             pass
 
-    _BDONE_FINISHES = frozenset(("stop", "length", "hold", "cancel", "nonfinite"))
+    _BDONE_FINISHES = frozenset(("stop", "length", "hold", "cancel", "nonfinite", "pool_exhausted", "preempted"))
 
     def _parse_bdone(self, line: str, expected_slot: int, expected_gen: int | None = None) -> dict | None:
         """Strictly validate a BDONE line before publishing slot state or request figures:
@@ -2805,7 +2805,7 @@ class StrataEngine:
                     parsed = self._parse_bdone(line, slot)
                     if bad_bt or parsed is None:
                         tail = []
-                    elif parsed["finish"] in ("nonfinite", "cancel", "hold"):
+                    elif parsed["finish"] in ("nonfinite", "cancel", "hold", "pool_exhausted", "preempted"):
                         # #879: nonfinite dropped the slot's state; cancel/hold after consumer left must not
                         # publish a stale hold/cancel hint.
                         if parsed["finish"] == "hold":
@@ -3607,6 +3607,32 @@ class StrataEngine:
                         # Early BGEN refusal happened before admission consumed hold_use: allow retry or UNHOLD in finally.
                         if bgen_had_hold_use:
                             hold_use_sent = False
+                        if self._ctl_erred and str(e) == "pool_busy":
+                            # Nothing was admitted. A peer can need the control lines to
+                            # resume after a yield, so release both claims before waiting.
+                            phase, admission_pending, self._ctl_erred = "none", False, False
+                            if deadline is not None:
+                                cancel._strata_queue_deadline = deadline
+                            with self.slot_cv:
+                                self.slot_live[slot] = None
+                                self.slot_busy[slot] = False
+                                self.slot_claims.discard(slot)
+                                self.slot_cv.notify_all()
+                                slot = None
+                                self.ctl.release()
+                                holding = False
+                                if not cancel.is_set():
+                                    self.slot_cv.wait(timeout=0.05)
+                            if cancel.is_set():
+                                return
+                            yield None
+                            ok = yield from self._take_control(cancel, len(prompt), new=True, arrival=arrival)
+                            if not ok:
+                                return
+                            holding = True
+                            if self.gen != born:
+                                raise EngineDied("the engine restarted while waiting for KV pages")
+                            continue
                         # #1994: the engine says this slot is not free (its view and ours differ for a moment, or a
                         # slot it still holds).  That is not the request's fault and nothing was read: park the slot
                         # for a moment (busy here too), and wait for another one - never a 400 for the conversation.
@@ -3709,7 +3735,7 @@ class StrataEngine:
                         bd_fin = self._apply_bdone(parsed)
                         # what the slot's sessions hold now: the prompt and every token fed (all but the last one)
                         slot_lkeys = getattr(self, "slot_lora_key", None)
-                        if bd_fin != "nonfinite" and not (bd_fin == "cancel" and not going_solo):
+                        if bd_fin not in ("nonfinite", "pool_exhausted", "preempted") and not (bd_fin == "cancel" and not going_solo):
                             self.slot_held[slot] = list(prompt) + out[gen0:-1] if len(out) > gen0 else []
                             if slot_lkeys is not None and slot < len(slot_lkeys):
                                 slot_lkeys[slot] = lora_key if self.slot_held[slot] else None
@@ -3721,10 +3747,13 @@ class StrataEngine:
                                 slot_lkeys[slot] = None
                             if hold_tokens is not None and slot < len(hold_tokens):
                                 hold_tokens[slot] = 0
+                        if bd_fin == "pool_exhausted":
+                            raise GpuBusy("pool_exhausted: the KV pool cannot complete this stream", retry_after=5)
                         if bd_fin == "nonfinite":                # #879: the engine dropped the slot's state
                             raise EngineNonFinite("the engine's logits became non-finite (#879)")
                         self._raise_if_closed_under(bd_fin, cancel)   # #6055
-                        if (going_solo and bd_fin == "cancel" and not cancel.is_set() and len(out) < int(max_new)
+                        if (((going_solo and bd_fin == "cancel") or bd_fin == "preempted")
+                                and not cancel.is_set() and len(out) < int(max_new)
                                 and not (out and out[-1] in self.batch_eos_ids)):
                             # the solo path continues it: the engine copies the slot's sessions back (all but the
                             # last token are in them) and decodes with MTP drafts again

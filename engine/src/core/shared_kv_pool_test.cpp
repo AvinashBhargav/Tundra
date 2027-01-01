@@ -43,6 +43,22 @@ int main() {
     check(budget.cells(8192, 8, 100 + 47360 * 4100, 0) == 16400, "physical pool honors free bytes");
     check(budget.cells(8192, 8, 10, 0) == 8192, "low VRAM does not wrap");
     check(budget.cells(8192, 8, 10, 16384) == 16384, "manual cell count wins");
+    check(defer_kv_admission(100, 92, 1, 96, 1), "stop new requests at 92 percent");
+    check(defer_kv_admission(100, 12, 1, 96, 5), "protect already admitted growth");
+    check(!defer_kv_admission(100, 96, 0, 0, 100), "idle cache cannot block the only writer");
+    {
+        SharedKvPageCore arena;
+        arena.init(100);
+        std::vector<int32_t> pt(100, -1);
+        int64_t count = 0;
+        std::string why;
+        bool ok = !defer_kv_admission(100, 0, 0, 0, 100);
+        for (int t = 0; t < 400 && ok; ++t)
+            ok = arena.prepare_write(pt.data(), 100, count, t, 1, why).ok;
+        check(ok && count == 100, "writer at 96/100 reaches 100/100 without readmission");
+        arena.release_from(pt.data(), count, 0);
+        check(arena.free_pages() == 100, "retirement restores all free pages");
+    }
     SharedKvPageCore pool;
     pool.init(32, 4);  // 32 pages = 128 cells
     check(pool.total_pages == 32 && pool.used_pages == 0 && pool.free_list.size() == 32,

@@ -20,4 +20,11 @@ struct SharedKvBudget {
     }
 };
 
+// Consult only at ingress. An admitted writer can consume the last block.
+// At least one writer must make progress even with a full idle cache.
+inline bool defer_kv_admission(int64_t total, int64_t used, int64_t active,
+                               int64_t committed, int64_t incoming) {
+    return active > 0 && (100 * used >= 92 * total || incoming > total - committed);
+}
+
 }  // namespace strata::core

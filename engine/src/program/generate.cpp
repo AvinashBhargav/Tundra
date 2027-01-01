@@ -25266,7 +25266,7 @@ int main(int argc, char** argv) {
                         const double vms = std::chrono::duration<double, std::milli>(Clock::now() - vsl.t0).count();
                         std::fprintf(stderr, "strata batch: %s; ending slot %d (%lld tokens generated) cleanly so the engine keeps serving\n",
                                      skv_err.c_str(), b, (long long) vsl.produced);
-                        std::printf("BDONE %d %lld length %.1f%s\n", b, (long long) vsl.produced, vms,
+                        std::printf("BDONE %d %lld pool_exhausted %.1f%s\n", b, (long long) vsl.produced, vms,
                                     strata::program::bdone_drafts_text(vsl.drafts_off, vsl.drafts_acc).c_str());
                         std::fflush(stdout);
                         if (batch_sfx_on && pending_lookup[(size_t) b].id) {
@@ -25645,10 +25645,11 @@ int main(int argc, char** argv) {
                 BSlot& vsl = bs[(size_t) victim];
                 const double vms = std::chrono::duration<double, std::milli>(Clock::now() - vsl.t0).count();
                 std::fprintf(stderr, "strata batch: %s exhausted with %d active slot(s): ending slot %d "
-                                     "(%lld tokens generated) cleanly to free pages for surviving slots\n",
+                                     "(%lld tokens generated) under page pressure\n",
                              (mtp_def && !ss_def) ? "mtp_shared_kv_pool" : "shared_kv_pool",
                              A, victim, (long long) vsl.produced);
-                std::printf("BDONE %d %lld length %.1f%s\n", victim, (long long) vsl.produced, vms,
+                std::printf("BDONE %d %lld %s %.1f%s\n", victim, (long long) vsl.produced,
+                            A > 1 ? "preempted" : "pool_exhausted", vms,
                             strata::program::bdone_drafts_text(vsl.drafts_off, vsl.drafts_acc).c_str());
                 std::fflush(stdout);
                 vsl.active = false;
@@ -27091,7 +27092,7 @@ int main(int argc, char** argv) {
             }
             // Pipelined SharedKvArena helpers: compute exact per-stage page demand, drain outstanding
             // pipeline stages before any synchronous eviction (avoiding host-GPU doorbell deadlocks),
-            // and handle active-slot exhaustion cleanly via BDONE length without terminating the engine.
+            // and handle active-slot exhaustion with an explicit pressure status without terminating the engine.
             // The same explicit row map drives reservations, launches and verdicts. Count a
             // contiguous run once: two proposals can share a single physical page.
             auto pipe_group_need_on_stage = [&](const PGroup& G, int s) -> int64_t {
@@ -27111,10 +27112,11 @@ int main(int argc, char** argv) {
                 int n_act = 0;
                 for (const BSlot& s0 : bs) if (s0.active) ++n_act;
                 std::fprintf(stderr, "strata batch (pipelined): %s exhausted with %d active slot(s): "
-                                     "ending slot %d (%lld tokens generated) cleanly to free pages for surviving slots\n",
+                                     "ending slot %d (%lld tokens generated) under page pressure\n",
                              is_mtp ? "mtp_shared_kv_pool" : "shared_kv_pool",
                              n_act, victim, (long long) vsl.produced);
-                std::printf("BDONE %d %lld length %.1f%s\n", victim, (long long) vsl.produced, vms,
+                std::printf("BDONE %d %lld %s %.1f%s\n", victim, (long long) vsl.produced,
+                            n_act > 1 ? "preempted" : "pool_exhausted", vms,
                             strata::program::bdone_drafts_text(vsl.drafts_off, vsl.drafts_acc).c_str());
                 std::fflush(stdout);
                 if (vsl.rd_ck_due && rd_ck_pending > 0) --rd_ck_pending;
@@ -28713,6 +28715,29 @@ int main(int argc, char** argv) {
                 continue;
             }
             const int64_t n = (int64_t) ids.size();
+            // Price only the admitted horizon, capped by the context. Re-evaluate
+            // on a retry after the engine has decoded independently of the client.
+            if (admit_slot >= 0 && ss.shared_kv && ss.shared_kv->arena && n <= o.max_context &&
+                !bs[(size_t) admit_slot].partial && req_hold_use == 0) {
+                const auto stats = ss.shared_kv->arena->stats();
+                const auto pages = [&](int64_t pos, int64_t remaining) {
+                    const int64_t end = pos + std::min<int64_t>(o.max_context - pos, std::max<int64_t>(0, remaining));
+                    return strata::core::SharedKvAdmission::prefix_pages(end, stats.page_size);
+                };
+                int64_t committed = 0, active = 0;
+                for (const auto& slot : bs) if (slot.active) {
+                    ++active;
+                    committed += pages(slot.p, slot.max_new - slot.produced);
+                }
+                const strata::core::SharedKvAdmission incoming(admit_max_new, strata::core::prefix_cow_enabled());
+                const auto reserve = std::max(pages(n, admit_max_new - 1), incoming.pages(n, stats.page_size));
+                if (strata::core::defer_kv_admission(stats.total_pages, stats.used_pages, active, committed, reserve)) {
+                    co_set.clear();
+                    std::printf("ERR pool_busy\n");
+                    std::fflush(stdout);
+                    continue;
+                }
+            }
             // --draft auto: this request's drafter.  Without the DFlash2 drafter loaded every request uses the MTP, as before.
             uint64_t bandit_key = 0;
             if (use_df2 && o.draft_auto) {

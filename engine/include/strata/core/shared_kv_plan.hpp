@@ -374,7 +374,7 @@ inline bool shared_kv_retry_without_drafts(int rows, int active, int64_t deficit
 }
 
 /// When all idle slots are already evicted and unpadded active slots still exhaust the pool, pick one
-/// active victim slot to terminate cleanly via BDONE length so surviving slots keep decoding.
+/// slot to preempt with an explicit reason so surviving slots keep decoding.
 /// Priority order:
 ///   1. Slots with actual allocation demand for this step (`need_pages > 0`) before zero-demand healthy slots.
 ///   2. Within that tier, slots whose single termination resolves `deficit` (`need_pages + exclusive_pages >= deficit`).
