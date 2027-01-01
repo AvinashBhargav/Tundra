@@ -169,10 +169,16 @@ struct LocalPrompt {
         gemm.bf16(p.bf,w.iq,iq,n,512,H);
         native_qsa_indexer_append_batch(ik,n,p.position,0,w.ikn,epsilon,x.index[qi],shape,cells,rope_scaling(),s);
         native_qsa_rms_norm_rope(iq,128,w.iqn,iq,n*4,128,shape.n_rot,epsilon,rope_scaling(),pos+n*(nh+nh/8),s);
+        // Use the same tensor-core indexer as the single-rank prompt path.
+        // The index vectors are replicated, independent of local KV width.
+        static const bool old_sel=std::getenv("STRATA_SELECT_OLD")!=nullptr;
         for(int t=0;t<n;t+=64) {
             int b=std::min(64,n-t),active=(p.position+t+b)/4+1;
-            qsa_block_scores(x.index[qi].pooled,x.index[qi].dead,iq+t*512,p.steps+t*kStepCount,b,x.blocks,
-                             shape,x.score.ptr,s,active);
+            auto& idx=x.index[qi];
+            if(old_sel || !qsa_block_scores_tc(idx.pooled,idx.dead,iq+t*512,p.steps+t*kStepCount,
+                                               b,x.blocks,shape,x.score.ptr,s,active))
+                qsa_block_scores(idx.pooled,idx.dead,iq+t*512,p.steps+t*kStepCount,b,x.blocks,
+                                 shape,x.score.ptr,s,active);
             qsa_block_topk(x.score.ptr,p.steps+t*kStepCount,b,x.blocks,x.cap,shape,ids+t*x.cap,s,active);
         }
         if(!qsa_prompt_attn_batch(q,pools,ids,p.steps,x.cap,shape,y,n,s)) {
