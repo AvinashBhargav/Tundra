@@ -310,6 +310,9 @@
         Prompt views[]={root,prompt_peer.view(root)};
         const int offset=164+8*l;
         float* values[]={root.block,prompt_peer.out.ptr};
+        constexpr int stripe_rows=512;
+        const int stripes=bus && n>stripe_rows && option("TUNDRA_TP_STRIPE")
+                              ? (n+stripe_rows-1)/stripe_rows : 1;
         for(int half=0;half<2;++half) {
             const int t=offset+4*half;
             stamp(t,cs);
@@ -327,7 +330,7 @@
                 }
             }
             stamp(t+2,cs);
-            if(bus && (mixer || half) && n>512 && option("TUNDRA_TP_STRIPE")) {
+            if(stripes>1 && (mixer || half)) {
                 // Pack and exchange the next rows on the local side streams
                 // while the main streams consume the preceding reduction.
                 cudaStream_t copy[2];
@@ -335,8 +338,8 @@
                     check(cudaSetDevice(devices[i]),"start prompt copies");
                     copy[i]=ranks[i]->branch(s[i]);
                 }
-                for(int first=0;first<n;first+=512) {
-                    const int count=std::min(512,n-first);
+                for(int first=0;first<n;first+=stripe_rows) {
+                    const int count=std::min(stripe_rows,n-first);
                     float* slice[]={values[0]+first*H,values[1]+first*H};
                     bus->all_reduce(slice,count*H,copy,mgpu::SizeClass::LargePrefill);
                     for(int i=1;i>=0;--i) {
@@ -385,15 +388,17 @@
             next=root.position+n;
             if(bus) {
                 auto counts=bus->counts();
-                prompt_reductions=int(counts.reductions-prompt_start.reductions);
+                if(counts.reductions-prompt_start.reductions!=uint64_t(prompt_reductions)*stripes)
+                    throw std::runtime_error("TP prompt stripe count");
                 // PLE input is released asynchronously at layer one.
                 if(counts.transfers-prompt_start.transfers!=1)
                     throw std::runtime_error("unexpected TP prompt transfer");
             }
             if(prompt_reductions!=Layers*(1+int(mixer))) throw std::runtime_error("TP prompt collective count");
             if(!root.position)
-                std::fprintf(stderr,"FROST SPMD prefill rows=%d AR=%d backend=%s\n",
-                             n,prompt_reductions,oracle?"local":peer_enabled()?"uva":"dma");
+                std::fprintf(stderr,"FROST SPMD prefill rows=%d AR=%d backend=%s exchanges=%d\n",
+                             n,prompt_reductions,oracle?"local":peer_enabled()?"uva":"dma",
+                             bus?prompt_reductions*stripes:0);
         }
     }
     // A saved prefix is an interchange format with the global, unsharded
