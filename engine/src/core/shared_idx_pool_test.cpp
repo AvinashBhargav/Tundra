@@ -1,7 +1,7 @@
 // src/core/shared_idx_pool_test.cpp - CPU unit & bit-exact parity tests for B2 (STRATA_SHARED_IDX_POOL=1).
 //
 // Pure C++17 host test (zero CUDA/GPU dependency). Verifies:
-//   1. Env flag parsing, eligibility contract (idx_block==4, page_size==4, idx_dim==128), and exact VRAM savings
+//   1. Env flag parsing, eligibility contract (idx_block==4, page_size in {4,16}, idx_dim==128), and exact VRAM savings
 //      across Milestone A/B/C shapes (B=8 64K/128K/256K, B=16 128K/256K).
 //   2. Bit-exact (0-ULP, memcmp==0) parity of SharedIdxPoolModel (append_cell, gather_linear, score_blocks_paged)
 //      vs an independent private-linear-idx_pooled oracle across pos=0 and all n_kv % 4 in {0, 1, 2, 3},
@@ -150,7 +150,7 @@ void test_env_eligibility_and_vram_table() {
     check(!parse_bool_env(" 1"), "parse_bool_env(' 1') == false");
     check(parse_bool_env("1"), "parse_bool_env('1') == true");
 
-    // Default-OFF contract (and unconditionally OFF on non-CUDA backends).
+    // Eligible CUDA pools default on. Other backends remain disabled.
 #if defined(__HIPCC__) || defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL) || defined(STRATA_USE_SYCL) || defined(SYCL_LANGUAGE_VERSION)
     check(!shared_idx_pool_enabled(), "non-CUDA guard forces shared_idx_pool_enabled() == false");
 #else
@@ -159,10 +159,10 @@ void test_env_eligibility_and_vram_table() {
     }
 #endif
 
-    // Eligibility contract: strict 1:1 bijection idx_block == page_size == 4, idx_dim == 128, total_pages > 0.
+    // Eligibility contract: idx_block == 4, page_size in {4,16}, idx_dim == 128, total_pages > 0.
     check(shared_idx_pool_eligible(4, 4, 128, 1), "eligible(4, 4, 128, 1)");
     check(shared_idx_pool_eligible(4, 4, 128, 81920), "eligible(4, 4, 128, 81920)");
-    check(!shared_idx_pool_eligible(4, 8, 128, 1024), "reject page_size != 4");
+    check(!shared_idx_pool_eligible(4, 8, 128, 1024), "reject unsupported page size");
     check(!shared_idx_pool_eligible(8, 4, 128, 1024), "reject idx_block != 4");
     check(!shared_idx_pool_eligible(4, 4, 64, 1024), "reject idx_dim != 128");
     check(!shared_idx_pool_eligible(4, 4, 128, 0), "reject total_pages == 0");
@@ -399,6 +399,51 @@ void test_b16_cow_swarm_all_alignments() {
     }
 }
 
+void test_page_versions() {
+    check(shared_idx_pool_eligible(4, 16, 128, 1024), "v2 eligible");
+    check(!shared_idx_pool_eligible(4, 16, 128, INT32_MAX), "physical quartet index fits int32");
+    for (int residue = 0; residue < 16; ++residue) {
+        const int n = 2048 + residue;
+        SharedIdxPoolModel p4, p16;
+        p4.init(1, 1200, 3, 520);
+        p16.init(1, 350, 3, 130, 16);
+        uint32_t rng = 0x234c1;
+        auto query = make_vec(rng, 4 * 128);
+        std::string error;
+        for (auto* m : {&p4, &p16}) {
+            // Offset the first mapping to rule out identity-addressed reads.
+            check(m->prepare_write(2, 0, 16, error) && m->prepare_write(0, 0, n, error), "reserve shifted pages");
+        }
+        for (int t = 0; t < n; ++t) {
+            const auto raw = make_vec(rng, 128);
+            check(p4.append_cell(0, 0, t, raw.data()) && p16.append_cell(0, 0, t, raw.data()), "paired append");
+        }
+        std::vector<float> image, got, scores, other;
+        check(p4.save_snapshot_idx(0, 0, n, image) && p16.save_snapshot_idx(0, 0, n, got) &&
+              image == got && image.size() == size_t(n / 4 + 1) * 128, "quartet image and private dead row");
+        check(p4.score_blocks_paged(0, 0, n, query.data(), scores) &&
+              p16.score_blocks_paged(0, 0, n, query.data(), other) && scores == other, "paired scores");
+        check(p16.share_prefix(0, 1, n, error) && p16.prepare_write(1, n, 4, error), "fork and prepare partial page");
+        check(p16.core.cow_page_copies == (residue ? 1u : 0u), "split only an incomplete final page");
+        for (int t = n; t < n + 4; ++t) {
+            const auto raw = make_vec(rng, 128);
+            check(p4.prepare_write(0, t, 1, error) && p4.append_cell(0, 0, t, raw.data()), "linear suffix");
+            check(p16.append_cell(1, 0, t, raw.data()), "child suffix");
+        }
+        check(p16.save_snapshot_idx(1, 0, n + 4, got) && p4.save_snapshot_idx(0, 0, n + 4, other) &&
+              got == other, "child append preserved every sibling quartet");
+        check(p16.save_snapshot_idx(0, 0, n, got) && got == image, "parent immutable after child append");
+        p16.release_from(1, 0);
+        check(p16.prepare_write(1, 0, n, error) && p16.restore_snapshot_idx(1, 0, n, image, error) &&
+              p16.save_snapshot_idx(1, 0, n, got) && got == image, "partial final index page restored");
+        p16.release_from(1, 0);
+        check(p16.clone_prefix(0, 1, n, error) && p16.save_snapshot_idx(1, 0, n, got) && got == image,
+              "deep clone includes all four quartet rows");
+        for (int sid = 0; sid < 3; ++sid) p16.release_from(sid, 0);
+        check(p16.core.used_pages == 0, "all fork refs released");
+    }
+}
+
 void test_negative_controls() {
     std::printf("4. negative controls (prove harness catches skipped CoW, bad page-table, missing tail bonus)\n");
     uint32_t rng = 0xDEAD00B2u;
@@ -491,6 +536,7 @@ int main() {
     test_env_eligibility_and_vram_table();
     test_single_slot_boundaries_0ulp();
     test_b16_cow_swarm_all_alignments();
+    test_page_versions();
     test_negative_controls();
     if (g_fails != 0) {
         std::fprintf(stderr, "shared_idx_pool_test: FAILED (%d/%d checks failed)\n", g_fails, g_checks);

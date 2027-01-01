@@ -90,7 +90,7 @@ struct SharedKvArena {
     size_t array_page_bytes[4] = {};
 
     // B2 (STRATA_SHARED_IDX_POOL=1): pooled CoW FP32 idx_pooled plane carved inside device_buf
-    // (1:1 bijection with KV pages: logical block b == logical KV page b -> phys page via page_table).
+    // Each KV page contains page_size / 4 complete index rows.
     bool idx_pooled_enabled = false;
     size_t idx_page_bytes = 0;
     std::vector<float*> idx_pooled;

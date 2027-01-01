@@ -1,26 +1,10 @@
-// include/strata/core/shared_idx_pool_contract.hpp - B2 Pooled CoW idx_pooled inside SharedKvArena.
-//
-// Default for compatible native shared arenas. Set STRATA_SHARED_IDX_POOL=0 to opt out.
-//   STRATA_SHARED_IDX_POOL=1   Store FP32 QSA indexer pooled keys (`idx_pooled`, 512 B/block) inside
-//                              SharedKvArena as a 1:1 CoW-refcounted plane alongside K/V pages
-//                              (exact bijection: idx_block == page_size == 4). Requires
-//                              STRATA_SHARED_KV_POOL=1 and native QSA indexer; CUDA only.
-//
-// The index shares the KV page mapping without rounding or additional PCIe transfers.
-//   - Logical indexer block `b` covers cells `[4b, 4b + 3]`, which is identically logical KV page `b`.
-//   - Every session reuses its EXISTING fixed-address `st.page_table` (`logical block b -> phys page`)
-//     with ZERO extra page table, ZERO extra CoW refcount table, and ZERO quantization.
-//   - `shared_kv_prepare_write` CoW-copies both K/V and the 512 B `idx_pooled` row on shared partial
-//     pages; `shared_kv_share_prefix` shares both K/V and `idx_pooled` in O(1) (0 bytes copied).
-//   - Paged writers (`native_qsa_indexer_append*`) write completed block `b` to `pooled[pt[b]]` and
-//     never touch `pooled[b + 1]` (every scorer reads tail block `n_bid` from per-session `dead`).
-//   - Paged decode scorers read `pooled[pt[b]]` for `b < n_bid` and `dead` for `b == n_bid` with exact
-//     stock FP32 4-term FMA + warp-XOR butterfly arithmetic (bit-identical scores -> 0-ULP IDs).
-//   - Prefill gathers `[0, n_bid)` + `dead` into a 1-layer temporary VRAM linear buffer (~8-32 MiB,
-//     0 B permanent, ~9-36 us D2D on GDDR7) so every TC/two-pass/F16-exact scorer runs unchanged.
+// Shared FP32 QSA index. Each physical KV page holds one (v1) or four
+// (v2) complete quartet rows. The private dead row never follows the last
+// completed row into a sibling page. Forks copy whole physical pages.
 #pragma once
 
 #include "strata/core/shared_kv_plan.hpp"
+#include "strata/memory/paged_kv.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -55,9 +39,9 @@ inline bool shared_idx_pool_enabled() {
 inline constexpr bool shared_idx_pool_eligible(int64_t idx_block, int64_t page_size, int64_t idx_dim,
                                                int64_t total_pages) {
     return idx_block == kExpectedIdxBlock &&
-           page_size == kExpectedIdxBlock &&
+           (page_size == 4 || page_size == 16) &&
            idx_dim == kExpectedIdxDim &&
-           total_pages > 0;
+           total_pages > 0 && total_pages <= INT32_MAX / (page_size / kExpectedIdxBlock);
 }
 
 struct SharedIdxVramBudget {
@@ -122,17 +106,19 @@ struct SharedIdxPoolModel {
     int64_t n_layers = 0;
     int64_t total_pages = 0;
     int64_t page_size = kExpectedIdxBlock;
+    memory::PagedKvLayout layout{};
     SharedKvPageCore core;
-    std::vector<std::vector<float>> arena_pooled;  // [n_layers][total_pages * 128]
+    std::vector<std::vector<float>> arena_pooled;  // [n_layers][total_pages * quartets * 128]
     std::vector<PagedIdxSession> sessions;
 
-    void init(int64_t layers, int64_t t_pages, int64_t n_sessions, int64_t max_pages) {
+    void init(int64_t layers, int64_t t_pages, int64_t n_sessions, int64_t max_pages, int64_t cells = 4) {
         n_layers = layers;
         total_pages = t_pages;
-        page_size = kExpectedIdxBlock;
+        layout = memory::PagedKvLayout::for_cells(cells);
+        page_size = layout.cells();
         core.init(t_pages, page_size);
         arena_pooled.assign(static_cast<size_t>(layers),
-                            std::vector<float>(static_cast<size_t>(t_pages * kExpectedIdxDim), 0.0f));
+                            std::vector<float>(static_cast<size_t>(t_pages * layout.quartets() * kExpectedIdxDim), 0.0f));
         sessions.resize(static_cast<size_t>(n_sessions));
         for (int64_t s = 0; s < n_sessions; ++s) {
             PagedIdxSession& ss = sessions[static_cast<size_t>(s)];
@@ -152,9 +138,9 @@ struct SharedIdxPoolModel {
         if (!res.ok) return false;
         for (const SharedKvCowCopy& cc : res.cow_copies) {
             for (int64_t l = 0; l < n_layers; ++l) {
-                std::memcpy(arena_pooled[static_cast<size_t>(l)].data() + static_cast<size_t>(cc.dst * kExpectedIdxDim),
-                            arena_pooled[static_cast<size_t>(l)].data() + static_cast<size_t>(cc.src * kExpectedIdxDim),
-                            kIdxRowBytes);
+                std::memcpy(arena_pooled[static_cast<size_t>(l)].data() + static_cast<size_t>(cc.dst * layout.quartets() * kExpectedIdxDim),
+                            arena_pooled[static_cast<size_t>(l)].data() + static_cast<size_t>(cc.src * layout.quartets() * kExpectedIdxDim),
+                            kIdxRowBytes * layout.quartets());
             }
         }
         return true;
@@ -184,9 +170,9 @@ struct SharedIdxPoolModel {
         }
         for (size_t i = 0; i < src_p.size(); ++i) {
             for (int64_t l = 0; l < n_layers; ++l) {
-                std::memcpy(arena_pooled[static_cast<size_t>(l)].data() + static_cast<size_t>(dst_p[i] * kExpectedIdxDim),
-                            arena_pooled[static_cast<size_t>(l)].data() + static_cast<size_t>(src_p[i] * kExpectedIdxDim),
-                            kIdxRowBytes);
+                std::memcpy(arena_pooled[static_cast<size_t>(l)].data() + static_cast<size_t>(dst_p[i] * layout.quartets() * kExpectedIdxDim),
+                            arena_pooled[static_cast<size_t>(l)].data() + static_cast<size_t>(src_p[i] * layout.quartets() * kExpectedIdxDim),
+                            kIdxRowBytes * layout.quartets());
             }
         }
         t.n_cells = upto_cells;
@@ -202,11 +188,11 @@ struct SharedIdxPoolModel {
         if (ss.n_cells > keep_cells) ss.n_cells = keep_cells;
     }
 
-    // Simulates native_qsa_indexer_append (paged): writes pooled[pt[b]] only (never b + 1).
+    // Simulates native_qsa_indexer_append (paged): writes the mapped quartet row only (never b + 1).
     bool append_cell(int64_t sid, int64_t layer, int64_t pos, const float* raw128, bool skip_cow_check = false) {
         PagedIdxSession& ss = sessions[static_cast<size_t>(sid)];
         const int64_t b = pos / page_size;
-        const int64_t slot = pos % page_size;
+        const int64_t slot = pos % kExpectedIdxBlock;
         if (b < 0 || b >= ss.max_pages) return false;
         const int32_t pb = ss.page_table[static_cast<size_t>(b)];
         if (pb < 0 || pb >= total_pages) return false;
@@ -227,7 +213,8 @@ struct SharedIdxPoolModel {
                 }
                 mean[d] = 0.25f * sum;
             }
-            std::memcpy(pl.data() + static_cast<size_t>(pb * kExpectedIdxDim), mean, kIdxRowBytes);
+            const auto row = memory::quartet_row(ss.page_table.data(), pos / kExpectedIdxBlock, layout.shift());
+            std::memcpy(pl.data() + static_cast<size_t>(row * kExpectedIdxDim), mean, kIdxRowBytes);
             if (pos == 0) std::memcpy(dl.data(), mean, kIdxRowBytes);
         }
         if (pos + 1 > ss.n_cells) ss.n_cells = pos + 1;
@@ -237,12 +224,12 @@ struct SharedIdxPoolModel {
     // Simulates qsa_idx_gather_paged for prefill: materializes [0..n_bid-1] + dead at [n_bid].
     bool gather_linear(int64_t sid, int64_t layer, int64_t n_bid, std::vector<float>& dst) const {
         const PagedIdxSession& ss = sessions[static_cast<size_t>(sid)];
-        if (n_bid < 0 || n_bid > ss.max_pages) return false;
+        if (n_bid < 0 || n_bid > ss.max_pages * layout.quartets()) return false;
         dst.assign(static_cast<size_t>((n_bid + 1) * kExpectedIdxDim), 0.0f);
         const auto& pl = arena_pooled[static_cast<size_t>(layer)];
         for (int64_t b = 0; b < n_bid; ++b) {
-            const int32_t pb = ss.page_table[static_cast<size_t>(b)];
-            if (pb < 0 || pb >= total_pages) return false;
+            const int32_t pb = memory::quartet_row(ss.page_table.data(), b, layout.shift());
+            if (pb < 0 || pb >= total_pages * layout.quartets()) return false;
             std::memcpy(dst.data() + static_cast<size_t>(b * kExpectedIdxDim),
                         pl.data() + static_cast<size_t>(pb * kExpectedIdxDim), kIdxRowBytes);
         }
@@ -251,43 +238,44 @@ struct SharedIdxPoolModel {
         return true;
     }
 
-    // Simulates qsa_block_scores_paged: reads pooled[pt[b]] for b < n_bid, dead for b == n_bid.
+    // Simulates qsa_block_scores_paged: reads the mapped quartet row for b < n_bid, dead for b == n_bid.
     bool score_blocks_paged(int64_t sid, int64_t layer, int64_t n_kv, const float* q_idx,
                             std::vector<float>& scores_out) const {
         const PagedIdxSession& ss = sessions[static_cast<size_t>(sid)];
-        const int64_t n_bid = n_kv / page_size;
-        if (n_bid < 0 || n_bid > ss.max_pages) return false;
+        const int64_t n_bid = n_kv / kExpectedIdxBlock;
+        if (n_bid < 0 || n_bid > ss.max_pages * layout.quartets()) return false;
         scores_out.assign(static_cast<size_t>(n_bid + 1), 0.0f);
         const auto& pl = arena_pooled[static_cast<size_t>(layer)];
         for (int64_t b = 0; b < n_bid; ++b) {
-            const int32_t pb = ss.page_table[static_cast<size_t>(b)];
-            if (pb < 0 || pb >= total_pages) return false;
+            const int32_t pb = memory::quartet_row(ss.page_table.data(), b, layout.shift());
+            if (pb < 0 || pb >= total_pages * layout.quartets()) return false;
             scores_out[static_cast<size_t>(b)] = score_key_fp32(pl.data() + static_cast<size_t>(pb * kExpectedIdxDim), q_idx);
         }
         float tail_sc = score_key_fp32(ss.dead[static_cast<size_t>(layer)].data(), q_idx);
-        if (n_kv % page_size != 0) tail_sc += 1e9f;
+        if (n_kv % kExpectedIdxBlock != 0) tail_sc += 1e9f;
         scores_out[static_cast<size_t>(n_bid)] = tail_sc;
         return true;
     }
 
     // Simulates conversation_kv_save / restore for idx_pooled (byte-identical to linear image!).
     bool save_snapshot_idx(int64_t sid, int64_t layer, int64_t upto, std::vector<float>& img) const {
-        const int64_t n_completed = upto / page_size;
+        const int64_t n_completed = upto / kExpectedIdxBlock;
         return gather_linear(sid, layer, n_completed, img);
     }
 
     bool restore_snapshot_idx(int64_t sid, int64_t layer, int64_t upto, const std::vector<float>& img,
                               std::string& err) {
         const PagedIdxSession& ss = sessions[static_cast<size_t>(sid)];
-        const int64_t n_completed = upto / page_size;
-        if (img.size() < static_cast<size_t>((n_completed + 1) * kExpectedIdxDim)) {
+        const int64_t n_completed = upto / kExpectedIdxBlock;
+        if (upto < 0 || n_completed > ss.max_pages * layout.quartets() ||
+            img.size() < static_cast<size_t>((n_completed + 1) * kExpectedIdxDim)) {
             err = "snapshot idx image too small";
             return false;
         }
         auto& pl = arena_pooled[static_cast<size_t>(layer)];
         for (int64_t b = 0; b < n_completed; ++b) {
-            const int32_t pb = ss.page_table[static_cast<size_t>(b)];
-            if (pb < 0 || pb >= total_pages) { err = "unmapped page on restore"; return false; }
+            const int32_t pb = memory::quartet_row(ss.page_table.data(), b, layout.shift());
+            if (pb < 0 || pb >= total_pages * layout.quartets()) { err = "unmapped page on restore"; return false; }
             std::memcpy(pl.data() + static_cast<size_t>(pb * kExpectedIdxDim),
                         img.data() + static_cast<size_t>(b * kExpectedIdxDim), kIdxRowBytes);
         }

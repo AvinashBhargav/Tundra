@@ -7300,7 +7300,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         const int64_t stage_rows = stage_nbid + 1;
                         if (stage_rows > 0 && stage_rows <= paged_idx_stage.rows && stage_rows <= st.idx_pooled_rows) {
                             strata::kernels::qsa_idx_gather_paged(paged_idx_stage.ptr, st.idx_pooled, st.page_table,
-                                                                  stage_nbid, st.idx_dead, m.cs);
+                                                                  stage_nbid, st.idx_dead, m.cs, s.page_size);
                             sel_pooled = paged_idx_stage.ptr;
                             sel_paged_direct = false;
                         }

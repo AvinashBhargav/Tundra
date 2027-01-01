@@ -180,7 +180,11 @@ std::shared_ptr<SharedKvArena> shared_kv_create_arena(const ModelGeometry& g, in
         return nullptr;
     }
     const strata::kernels::QsaShapes s = qsa_shapes(g);
-    const int64_t total_pages = (total_cells + s.page_size - 1) / s.page_size;
+    const int64_t total_pages = 1 + (total_cells - 1) / s.page_size;
+    if (total_pages > INT32_MAX / (s.page_size / s.idx_block)) {
+        err = "shared_kv_pool: physical row exceeds 32-bit addressing";
+        return nullptr;
+    }
     auto arena = std::make_shared<SharedKvArena>();
     arena->device = device;
     arena->kv_format = kv_format;
@@ -226,7 +230,7 @@ std::shared_ptr<SharedKvArena> shared_kv_create_arena(const ModelGeometry& g, in
     const bool want_idx = enable_idx_pool && shared_kv_paged_index(g);
     if (want_idx) {
         arena->idx_pooled_enabled = true;
-        arena->idx_page_bytes = (size_t) s.idx_dim * sizeof(float);
+        arena->idx_page_bytes = (size_t) s.idx_dim * sizeof(float) * (s.page_size / s.idx_block);
         per_layer_bytes += align256((uint64_t) total_pages * (uint64_t) arena->idx_page_bytes);
     }
     const uint64_t total_bytes = per_layer_bytes * (uint64_t) n_qsa_layers;
@@ -281,7 +285,7 @@ std::shared_ptr<SharedKvArena> shared_kv_create_arena(const ModelGeometry& g, in
         const double idx_mib = (double) ((uint64_t) n_qsa_layers * (uint64_t) total_pages *
                                          (uint64_t) arena->idx_page_bytes) / 1048576.0;
         std::fprintf(stderr, "strata: STRATA_SHARED_IDX_POOL=1: pooled CoW idx_pooled active on CUDA%d "
-                             "(%lld pages x %lld layers = %.1f MiB, 1:1 with KV pages)\n",
+                             "(%lld pages x %lld layers = %.1f MiB)\n",
                      device, (long long) total_pages, (long long) n_qsa_layers, idx_mib);
     }
 
@@ -310,7 +314,7 @@ std::shared_ptr<SharedKvBinding> shared_kv_create_binding(const std::shared_ptr<
         b->host_page_table = new int32_t[(size_t) max_pages];
         b->host_pinned = false;
     }
-    for (int64_t i = 0; i < max_pages; ++i) b->host_page_table[i] = -1;
+    for (int64_t i = 0; i < max_pages; ++i) b->host_page_table[i] = memory::kUnmappedId;
     const cudaError_t ce = cudaMemcpy(b->dev_page_table, b->host_page_table, bytes, cudaMemcpyHostToDevice);
     if (ce != cudaSuccess) {
         err = std::string("shared_kv_pool: init page_table upload failed: ") + cudaGetErrorString(ce);
@@ -561,9 +565,14 @@ bool shared_kv_save_idx_pooled(const SharedKvBinding& b, int64_t local_layer, in
     const uint8_t* base = reinterpret_cast<const uint8_t*>(a.layer_idx_pooled_ptr(local_layer));
     if (ib == 0 || base == nullptr) return true;
     std::vector<SharedKvPageRun> runs;
-    if (!shared_kv_coalesce_runs(b.host_page_table, n_completed_blocks, runs, err)) return false;
+    const int64_t rows = a.page_size / shared_idx_pool::kExpectedIdxBlock;
+    const int64_t pages = 1 + (n_completed_blocks - 1) / rows;
+    if (pages > b.max_pages) { err = "index snapshot exceeds page table"; return false; }
+    if (!shared_kv_coalesce_runs(b.host_page_table, pages, runs, err)) return false;
+    const size_t bytes = (size_t) n_completed_blocks * (ib / rows);
     for (const SharedKvPageRun& r : runs) {
-        if (!emit((size_t) r.logical_start * ib, base + (size_t) r.phys_start * ib, (size_t) r.count * ib))
+        if (!emit((size_t) r.logical_start * ib, base + (size_t) r.phys_start * ib,
+                  std::min((size_t) r.count * ib, bytes - (size_t) r.logical_start * ib)))
             return false;
     }
     return true;
@@ -578,9 +587,14 @@ bool shared_kv_restore_idx_pooled(const SharedKvBinding& b, int64_t local_layer,
     uint8_t* base = reinterpret_cast<uint8_t*>(a.layer_idx_pooled_ptr(local_layer));
     if (ib == 0 || base == nullptr) return true;
     std::vector<SharedKvPageRun> runs;
-    if (!shared_kv_coalesce_runs(b.host_page_table, n_completed_blocks, runs, err)) return false;
+    const int64_t rows = a.page_size / shared_idx_pool::kExpectedIdxBlock;
+    const int64_t pages = 1 + (n_completed_blocks - 1) / rows;
+    if (pages > b.max_pages) { err = "index snapshot exceeds page table"; return false; }
+    if (!shared_kv_coalesce_runs(b.host_page_table, pages, runs, err)) return false;
+    const size_t bytes = (size_t) n_completed_blocks * (ib / rows);
     for (const SharedKvPageRun& r : runs) {
-        if (!fill((size_t) r.logical_start * ib, base + (size_t) r.phys_start * ib, (size_t) r.count * ib))
+        if (!fill((size_t) r.logical_start * ib, base + (size_t) r.phys_start * ib,
+                  std::min((size_t) r.count * ib, bytes - (size_t) r.logical_start * ib)))
             return false;
     }
     return true;

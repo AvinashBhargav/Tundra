@@ -240,14 +240,14 @@ void qsa_e12_decode_release_scratch(int device, void* stream);
 void* qsa_e12_decode_set_capture_key(void* key);
 
 /// B2 (STRATA_SHARED_IDX_POOL=1): Pooled CoW paged idx_pooled readers & prefill linear gather (0-ULP).
-/// Logical block `b < n_bid` indexes `pooled[page_table[b]]`; tail block `b == n_bid` reads `dead` directly.
+/// Logical block `b < n_bid` indexes its physical quartet row; tail block `b == n_bid` reads `dead` directly.
 struct QsaScorePageTables {
     const int32_t* pt[kScoreMaxGroups] = {};
 };
 static_assert(sizeof(QsaScorePageTables) <= 512, "sm_86 4KB kernel param limit");
 
 void qsa_idx_gather_paged(float* dst_linear, const float* pooled_arena, const int32_t* page_table,
-                          int64_t n_completed, const float* dead, void* stream);
+                          int64_t n_completed, const float* dead, void* stream, int64_t page_size = 4);
 void qsa_block_scores_paged(const float* pooled, const float* dead, const int32_t* page_table,
                             const float* q_idx, const int32_t* steps, int64_t nq, int64_t max_blocks,
                             const QsaShapes& s, float* scores, void* stream, int64_t active_blocks = -1);

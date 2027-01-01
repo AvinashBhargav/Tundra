@@ -11677,7 +11677,7 @@ struct ScoreSlotKeysPaged {
     const int32_t* pt[MQ] = {};
 };
 
-__global__ void __launch_bounds__(256) idx_gather_paged_kernel(float* __restrict__ dst_linear,
+__global__ void __launch_bounds__(256) idx_gather_paged_kernel(int page_shift, float* __restrict__ dst_linear,
                                                                const float* __restrict__ pooled_arena,
                                                                const int32_t* __restrict__ page_table,
                                                                int64_t n_completed, const float* __restrict__ dead) {
@@ -11690,16 +11690,16 @@ __global__ void __launch_bounds__(256) idx_gather_paged_kernel(float* __restrict
         if (b == n_completed) {
             v = *reinterpret_cast<const float4*>(dead + lane * 4);
         } else {
-            const int32_t pb = page_table[b];
+            const int32_t pb = memory::quartet_row(page_table, b, page_shift);
             if (pb >= 0) v = *reinterpret_cast<const float4*>(pooled_arena + (size_t) pb * IDX_DIM + lane * 4);
         }
         *reinterpret_cast<float4*>(dst_linear + (size_t) b * IDX_DIM + lane * 4) = v;
     }
 }
 
-// Exact bit-for-bit replica of block_scores_multi_body reading pooled[page_table[b]] for b < n_bid
+// Exact bit-for-bit replica of block_scores_multi_body reading mapped quartet rows for b < n_bid
 // and dead for b == n_bid (never dereferencing page_table[n_bid]).
-__device__ __forceinline__ void block_scores_multi_paged_body(const float* __restrict__ pooled,
+__device__ __forceinline__ void block_scores_multi_paged_body(int page_shift, const float* __restrict__ pooled,
                                                               const float* __restrict__ dead,
                                                               const int32_t* __restrict__ page_table,
                                                               const float* __restrict__ q_idx,
@@ -11729,7 +11729,7 @@ __device__ __forceinline__ void block_scores_multi_paged_body(const float* __res
         const bool own = srow.n > 0;
         float4 kp = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         if (!own && b < top) {
-            const int32_t pb = page_table != nullptr ? page_table[b] : (int32_t) b;
+            const int32_t pb = memory::quartet_row(page_table, b, page_shift);
             if (pb >= 0) kp = *reinterpret_cast<const float4*>(pooled + (size_t) pb * IDX_DIM + lane * 4);
         }
         const float4 kd = own ? make_float4(0.0f, 0.0f, 0.0f, 0.0f)
@@ -11743,7 +11743,7 @@ __device__ __forceinline__ void block_scores_multi_paged_body(const float* __res
             } else if (b == n_bid) {
                 k4 = *reinterpret_cast<const float4*>(srow.dead[qi] + lane * 4);
             } else {
-                const int32_t pb = row_pts.pt[qi] != nullptr ? row_pts.pt[qi][b] : (int32_t) b;
+                const int32_t pb = memory::quartet_row(row_pts.pt[qi], b, page_shift);
                 k4 = pb >= 0 ? *reinterpret_cast<const float4*>(srow.pooled[qi] + (size_t) pb * IDX_DIM + lane * 4)
                              : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             }
@@ -11767,7 +11767,7 @@ __device__ __forceinline__ void block_scores_multi_paged_body(const float* __res
 
 // Exact bit-for-bit replica of block_scores_rows_body<NQ> (QSAROWS 6-shuffle reduce-scatter) for paged idx_pooled.
 template <int NQ>
-__device__ __forceinline__ void block_scores_rows_paged_body(const float* __restrict__ pooled,
+__device__ __forceinline__ void block_scores_rows_paged_body(int page_shift, const float* __restrict__ pooled,
                                                              const float* __restrict__ dead,
                                                              const int32_t* __restrict__ page_table,
                                                              const float* __restrict__ q_idx,
@@ -11796,7 +11796,7 @@ __device__ __forceinline__ void block_scores_rows_paged_body(const float* __rest
     for (int64_t b = (int64_t) blockIdx.x * SCORE_WARPS + (threadIdx.x >> 5); b <= top && b < max_blocks; b += wstride) {
         float4 kp = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         if (b < top) {
-            const int32_t pb = page_table != nullptr ? page_table[b] : (int32_t) b;
+            const int32_t pb = memory::quartet_row(page_table, b, page_shift);
             if (pb >= 0) kp = *reinterpret_cast<const float4*>(pooled + (size_t) pb * IDX_DIM + lane * 4);
         }
 #pragma unroll
@@ -11835,45 +11835,45 @@ __device__ __forceinline__ void block_scores_rows_paged_body(const float* __rest
     }
 }
 
-__global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_multi_paged_kernel(
+__global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_multi_paged_kernel(int page_shift,
     const float* __restrict__ pooled, const float* __restrict__ dead, const int32_t* __restrict__ page_table,
     const float* __restrict__ q_idx, const int32_t* __restrict__ steps, int nq, int64_t max_blocks,
     float* __restrict__ out, bool early_exit, QsaScoreRows srow = {}, ScoreRowPts row_pts = {}) {
-    block_scores_multi_paged_body(pooled, dead, page_table, q_idx, steps, nq, max_blocks, out, early_exit, srow, row_pts);
+    block_scores_multi_paged_body(page_shift, pooled, dead, page_table, q_idx, steps, nq, max_blocks, out, early_exit, srow, row_pts);
 }
 
 template <int NQ>
-__global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_rows_paged_kernel(
+__global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_rows_paged_kernel(int page_shift,
     const float* __restrict__ pooled, const float* __restrict__ dead, const int32_t* __restrict__ page_table,
     const float* __restrict__ q_idx, const int32_t* __restrict__ steps, int nq, int64_t max_blocks,
     float* __restrict__ out) {
-    block_scores_rows_paged_body<NQ>(pooled, dead, page_table, q_idx, steps, nq, max_blocks, out);
+    block_scores_rows_paged_body<NQ>(page_shift, pooled, dead, page_table, q_idx, steps, nq, max_blocks, out);
 }
 
 template <int MAX_NQ>
-__global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_slot_groups_rows_paged_kernel(
+__global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_slot_groups_rows_paged_kernel(int page_shift,
     QsaScoreGroups groups, QsaScorePageTables pts, const float* __restrict__ q_idx,
     const int32_t* __restrict__ steps, int64_t max_blocks, float* __restrict__ out) {
     const unsigned g = blockIdx.y;
     const int first = groups.first[g];
-    block_scores_rows_paged_body<MAX_NQ>(groups.pooled[g], groups.dead[g], pts.pt[g],
+    block_scores_rows_paged_body<MAX_NQ>(page_shift, groups.pooled[g], groups.dead[g], pts.pt[g],
                                          q_idx + (size_t) first * IDX_HEADS * IDX_DIM,
                                          steps + (size_t) first * kStepCount, groups.ntok[g], max_blocks,
                                          out + (size_t) first * max_blocks);
 }
 
-__global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_slot_groups_multi_paged_kernel(
+__global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_slot_groups_multi_paged_kernel(int page_shift,
     QsaScoreGroups groups, QsaScorePageTables pts, const float* __restrict__ q_idx,
     const int32_t* __restrict__ steps, int64_t max_blocks, float* __restrict__ out, bool early_exit) {
     const unsigned g = blockIdx.y;
     const int first = groups.first[g];
-    block_scores_multi_paged_body(groups.pooled[g], groups.dead[g], pts.pt[g],
+    block_scores_multi_paged_body(page_shift, groups.pooled[g], groups.dead[g], pts.pt[g],
                                   q_idx + (size_t) first * IDX_HEADS * IDX_DIM,
                                   steps + (size_t) first * kStepCount, groups.ntok[g], max_blocks,
                                   out + (size_t) first * max_blocks, early_exit, QsaScoreRows{}, ScoreRowPts{});
 }
 
-__global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_slots_paged_kernel(
+__global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_slots_paged_kernel(int page_shift,
     ScoreSlotKeysPaged keys, const float* __restrict__ q_idx, const int32_t* __restrict__ steps,
     int64_t max_blocks, float* __restrict__ out, bool early_exit) {
     const unsigned z = blockIdx.y;
@@ -11883,7 +11883,7 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_slots_paged_ker
 #pragma unroll
     for (unsigned i = 1; i < MQ; ++i)
         if (z == i) { pooled = keys.pooled[i]; dead = keys.dead[i]; pt = keys.pt[i]; }
-    block_scores_multi_paged_body(pooled, dead, pt,
+    block_scores_multi_paged_body(page_shift, pooled, dead, pt,
                                   q_idx + (size_t) z * IDX_HEADS * IDX_DIM,
                                   steps + (size_t) z * kStepCount, 1, max_blocks,
                                   out + (size_t) z * max_blocks, early_exit, QsaScoreRows{}, ScoreRowPts{});
@@ -11892,13 +11892,13 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_slots_paged_ker
 }  // namespace
 
 void qsa_idx_gather_paged(float* dst_linear, const float* pooled_arena, const int32_t* page_table,
-                          int64_t n_completed, const float* dead, void* stream) {
+                          int64_t n_completed, const float* dead, void* stream, int64_t page_size) {
     if (dst_linear == nullptr || pooled_arena == nullptr || page_table == nullptr || n_completed < 0) return;
     const int64_t total_rows = dead != nullptr ? (n_completed + 1) : n_completed;
     if (total_rows <= 0) return;
     strata::dispatch::note("qsa_idx_gather_paged");
     const unsigned gx = (unsigned) std::min<int64_t>(256, std::max<int64_t>(1, (total_rows + 7) / 8));
-    idx_gather_paged_kernel<<<gx, 256, 0, (cudaStream_t) stream>>>(dst_linear, pooled_arena, page_table,
+    idx_gather_paged_kernel<<<gx, 256, 0, (cudaStream_t) stream>>>(memory::PagedKvLayout::for_cells(page_size).shift(), dst_linear, pooled_arena, page_table,
                                                                    n_completed, dead);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { std::fprintf(stderr, "qsa_idx_gather_paged: %s\n", cudaGetErrorString(e)); std::exit(1); }
@@ -11907,6 +11907,7 @@ void qsa_idx_gather_paged(float* dst_linear, const float* pooled_arena, const in
 void qsa_block_scores_paged(const ::strata::operations::SelectorOp& dispatch_policy, const float* pooled, const float* dead, const int32_t* page_table,
                             const float* q_idx, const int32_t* steps, int64_t nq, int64_t max_blocks,
                             const QsaShapes& s, float* scores, void* stream, int64_t active_blocks) {
+    const int page_shift = memory::PagedKvLayout::for_cells(s.page_size).shift();
     if (nq <= 0) return;
     if (page_table == nullptr) {
         qsa_block_scores(dispatch_policy, pooled, dead, q_idx, steps, nq, max_blocks, s, scores, stream, active_blocks);
@@ -11923,15 +11924,15 @@ void qsa_block_scores_paged(const ::strata::operations::SelectorOp& dispatch_pol
     const unsigned bx = (unsigned) std::min<int64_t>(256, std::max<int64_t>(1, (reach + SCORE_WARPS - 1) / SCORE_WARPS));
     if (rows_env && nq <= 4 && active_blocks <= 0) {
         const int n = (int) nq;
-        if (n == 1) block_scores_rows_paged_kernel<1><<<bx, SCORE_WARPS * 32, 0, st>>>(pooled, dead, page_table, q_idx, steps, n, max_blocks, scores);
-        else if (n == 2) block_scores_rows_paged_kernel<2><<<bx, SCORE_WARPS * 32, 0, st>>>(pooled, dead, page_table, q_idx, steps, n, max_blocks, scores);
-        else if (n == 3) block_scores_rows_paged_kernel<3><<<bx, SCORE_WARPS * 32, 0, st>>>(pooled, dead, page_table, q_idx, steps, n, max_blocks, scores);
-        else block_scores_rows_paged_kernel<4><<<bx, SCORE_WARPS * 32, 0, st>>>(pooled, dead, page_table, q_idx, steps, n, max_blocks, scores);
+        if (n == 1) block_scores_rows_paged_kernel<1><<<bx, SCORE_WARPS * 32, 0, st>>>(page_shift, pooled, dead, page_table, q_idx, steps, n, max_blocks, scores);
+        else if (n == 2) block_scores_rows_paged_kernel<2><<<bx, SCORE_WARPS * 32, 0, st>>>(page_shift, pooled, dead, page_table, q_idx, steps, n, max_blocks, scores);
+        else if (n == 3) block_scores_rows_paged_kernel<3><<<bx, SCORE_WARPS * 32, 0, st>>>(page_shift, pooled, dead, page_table, q_idx, steps, n, max_blocks, scores);
+        else block_scores_rows_paged_kernel<4><<<bx, SCORE_WARPS * 32, 0, st>>>(page_shift, pooled, dead, page_table, q_idx, steps, n, max_blocks, scores);
     } else {
         const bool ee = dispatch_policy.early_exit;
         for (int64_t q0 = 0; q0 < nq; q0 += MQ) {
             const int chunk = (int) std::min<int64_t>(MQ, nq - q0);
-            block_scores_multi_paged_kernel<<<bx, SCORE_WARPS * 32, 0, st>>>(
+            block_scores_multi_paged_kernel<<<bx, SCORE_WARPS * 32, 0, st>>>(page_shift,
                 pooled, dead, page_table, q_idx + (size_t) q0 * IDX_HEADS * IDX_DIM,
                 steps + (size_t) q0 * kStepCount, chunk, max_blocks, scores + (size_t) q0 * max_blocks, ee);
         }
@@ -11943,6 +11944,7 @@ void qsa_block_scores_paged(const ::strata::operations::SelectorOp& dispatch_pol
 bool qsa_block_scores_slot_groups_paged(const ::strata::operations::SelectorOp& dispatch_policy, const QsaScoreGroups& groups, const QsaScorePageTables& pts,
                                         const float* q_idx, const int32_t* steps, int64_t max_blocks,
                                         const QsaShapes& s, float* scores, void* stream) {
+    const int page_shift = memory::PagedKvLayout::for_cells(s.page_size).shift();
     if (groups.ng <= 0) return true;
     if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R) {
         std::fprintf(stderr, "qsa_block_scores_slot_groups_paged: unsupported indexer geometry\n");
@@ -11961,15 +11963,15 @@ bool qsa_block_scores_slot_groups_paged(const ::strata::operations::SelectorOp& 
     const cudaStream_t st = (cudaStream_t) stream;
     if (rows_env && max_ntok <= 4) {
         if (max_ntok == 1)
-            block_scores_slot_groups_rows_paged_kernel<1><<<grid, SCORE_WARPS * 32, 0, st>>>(groups, pts, q_idx, steps, max_blocks, scores);
+            block_scores_slot_groups_rows_paged_kernel<1><<<grid, SCORE_WARPS * 32, 0, st>>>(page_shift, groups, pts, q_idx, steps, max_blocks, scores);
         else if (max_ntok == 2)
-            block_scores_slot_groups_rows_paged_kernel<2><<<grid, SCORE_WARPS * 32, 0, st>>>(groups, pts, q_idx, steps, max_blocks, scores);
+            block_scores_slot_groups_rows_paged_kernel<2><<<grid, SCORE_WARPS * 32, 0, st>>>(page_shift, groups, pts, q_idx, steps, max_blocks, scores);
         else if (max_ntok == 3)
-            block_scores_slot_groups_rows_paged_kernel<3><<<grid, SCORE_WARPS * 32, 0, st>>>(groups, pts, q_idx, steps, max_blocks, scores);
+            block_scores_slot_groups_rows_paged_kernel<3><<<grid, SCORE_WARPS * 32, 0, st>>>(page_shift, groups, pts, q_idx, steps, max_blocks, scores);
         else
-            block_scores_slot_groups_rows_paged_kernel<4><<<grid, SCORE_WARPS * 32, 0, st>>>(groups, pts, q_idx, steps, max_blocks, scores);
+            block_scores_slot_groups_rows_paged_kernel<4><<<grid, SCORE_WARPS * 32, 0, st>>>(page_shift, groups, pts, q_idx, steps, max_blocks, scores);
     } else {
-        block_scores_slot_groups_multi_paged_kernel<<<grid, SCORE_WARPS * 32, 0, st>>>(
+        block_scores_slot_groups_multi_paged_kernel<<<grid, SCORE_WARPS * 32, 0, st>>>(page_shift,
             groups, pts, q_idx, steps, max_blocks, scores, dispatch_policy.early_exit);
     }
     const cudaError_t e = cudaGetLastError();
@@ -11980,6 +11982,7 @@ bool qsa_block_scores_slot_groups_paged(const ::strata::operations::SelectorOp& 
 bool qsa_block_scores_slots_paged(const float* const* pooled, const float* const* dead,
                                   const int32_t* const* page_tables, const float* q_idx, const int32_t* steps,
                                   int64_t nq, int64_t max_blocks, const QsaShapes& s, float* scores, void* stream) {
+    const int page_shift = memory::PagedKvLayout::for_cells(s.page_size).shift();
     if (nq <= 0) return true;
     if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R) {
         std::fprintf(stderr, "qsa_block_scores_slots_paged: unsupported indexer geometry\n");
@@ -11993,7 +11996,7 @@ bool qsa_block_scores_slots_paged(const float* const* pooled, const float* const
         keys.dead[z] = dead[z];
         keys.pt[z] = page_tables != nullptr ? page_tables[z] : nullptr;
     }
-    block_scores_slots_paged_kernel<<<dim3(256, (unsigned) nq), SCORE_WARPS * 32, 0, (cudaStream_t) stream>>>(
+    block_scores_slots_paged_kernel<<<dim3(256, (unsigned) nq), SCORE_WARPS * 32, 0, (cudaStream_t) stream>>>(page_shift,
         keys, q_idx, steps, max_blocks, scores, scores_early_exit());
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores_slots_paged: %s\n", cudaGetErrorString(e)); std::exit(1); }
@@ -12003,6 +12006,7 @@ bool qsa_block_scores_slots_paged(const float* const* pooled, const float* const
 void qsa_block_scores_rows_paged(const QsaScoreRows& rows, const int32_t* const* page_tables,
                                  const float* q_idx, const int32_t* steps, int64_t nq, int64_t max_blocks,
                                  const QsaShapes& s, float* scores, void* stream) {
+    const int page_shift = memory::PagedKvLayout::for_cells(s.page_size).shift();
     if (nq <= 0) return;
     if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R || nq > MQ || rows.n != nq) {
         std::fprintf(stderr, "qsa_block_scores_rows_paged: unsupported geometry\n");
@@ -12012,13 +12016,13 @@ void qsa_block_scores_rows_paged(const QsaScoreRows& rows, const int32_t* const*
     ScoreRowPts rpts{};
     for (int i = 0; i < (int) nq; ++i) rpts.pt[i] = page_tables != nullptr ? page_tables[i] : nullptr;
     static const bool early = [] { const char* v = std::getenv("STRATA_QSA_EARLY_EXIT"); return v == nullptr || std::atoi(v) != 0; }();
-    block_scores_multi_paged_kernel<<<256, SCORE_WARPS * 32, 0, (cudaStream_t) stream>>>(
+    block_scores_multi_paged_kernel<<<256, SCORE_WARPS * 32, 0, (cudaStream_t) stream>>>(page_shift,
         nullptr, nullptr, nullptr, q_idx, steps, (int) nq, max_blocks, scores, early, rows, rpts);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores_rows_paged: %s\n", cudaGetErrorString(e)); std::exit(1); }
 }
 #else
-void qsa_idx_gather_paged(float*, const float*, const int32_t*, int64_t, const float*, void*) {}
+void qsa_idx_gather_paged(float*, const float*, const int32_t*, int64_t, const float*, void*, int64_t) {}
 void qsa_block_scores_paged(const ::strata::operations::SelectorOp& dispatch_policy, const float* pooled, const float* dead, const int32_t*, const float* q_idx,
                             const int32_t* steps, int64_t nq, int64_t max_blocks, const QsaShapes& s,
                             float* scores, void* stream, int64_t active_blocks) {
