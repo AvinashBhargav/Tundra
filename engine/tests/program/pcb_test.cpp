@@ -1,4 +1,5 @@
 #include "strata/program/pcb.hpp"
+#include "strata/program/batch_window_planner.hpp"
 #include "strata/core/shared_kv_plan.hpp"
 #include "strata/core/shared_kv_budget.hpp"
 #include <thread>
@@ -49,6 +50,39 @@ int main() {
     }
     ch.control("PCA 1 1 0");
     require(!slow.cancelled() && slow.available() == queue_size);
+    // A stalled high-index client must not strand writers in later windows.
+    for (int slots : {16, 32}) {
+        Channels group;
+        const int full = slots - 3;
+        bool ready[max_slots]{};
+        int widths[max_slots]{}, served[max_slots]{};
+        for (int b = 0; b < slots; ++b) {
+            group.slots[b].open(7);
+            widths[b] = b == full ? 5 : 1;
+        }
+        require(group.slots[full].update(7, -63));
+        for (int epoch = 0; epoch < 2; ++epoch) {
+            if (epoch) require(group.slots[full].update(7, 4));
+            for (int b = 0; b < slots; ++b)
+                ready[b] = group.slots[b].available() >= widths[b];
+            size_t cursor = 0;
+            do {
+                const auto w = strata::program::batch_window_planner::plan_epoch_window(
+                    ready, widths, slots, 8, cursor);
+                require(w.count && w.total_rows <= 8 && (w.epoch_done || w.next_cursor > cursor));
+                for (int i = 0; i < w.count; ++i) {
+                    const int b = w.slots[i];
+                    Reservation launch;
+                    require(launch.take(group.slots[b], w.rows[i]));
+                    launch.commit(b == full ? 2 : 1);
+                    ++served[b];
+                }
+                cursor = w.next_cursor;
+            } while (cursor);
+            for (int b = 0; b < slots; ++b) require(served[b] == epoch + (b != full));
+            require(group.slots[full].available() == (epoch ? 3 : 1));
+        }
+    }
     strata::core::SharedKvPageCore arena;
     arena.init(100, 4);
     int32_t pages[100];

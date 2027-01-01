@@ -43,6 +43,34 @@ class Transport(unittest.TestCase):
         self.assertTrue(q.get_nowait().startswith("BDONE "))
         self.assertIsNone(q.get_nowait())
 
+    def test_pump_demultiplexes_a_full_queue_before_completion_and_eof(self):
+        engine = object.__new__(server.StrataEngine)
+        engine.lines = queue.Queue()
+        engine.slot_busy = [True] * 16
+        sent = []
+        engine.slot_q = [pcb.SlotQueue(i, sent.append) for i in range(16)]
+        for slot in engine.slot_q:
+            slot.begin()
+        engine.slot_q[15].begin()
+        for i in range(63):
+            engine.slot_q[0].put_nowait(i)
+        left, right = pcb.socket_pair()
+        with left, right:
+            engine.pcb_sock = left
+            payload = b"".join(struct.pack("<IIi", *event) for event in
+                               [(0, 1, 63), (15, 1, 500), (15, 2, 501), (15, 2, 502)])
+            right.sendall(struct.pack("<I", len(payload)) + payload)
+            lines = "PBT\nBDONE 15 2 stop 0.1\nBDONE 0 64 length 0.2\n"
+            engine.proc = type("Process", (), {"stdout": io.StringIO(lines)})()
+            engine._pump()
+        for index, data in [(15, [501, 502]), (0, list(range(64)))]:
+            slot = engine.slot_q[index]
+            self.assertEqual([slot.get_nowait() for _ in data], data)
+            self.assertTrue(slot.get_nowait().startswith(f"BDONE {index} "))
+            self.assertIsNone(slot.get_nowait())
+        self.assertIsNone(engine.lines.get_nowait())
+        self.assertEqual(sent, ["PCA 0 1 8"] * 8)
+
     def test_slot_planning_and_aging(self):
         from serve.server_parts.engines import parallel_plan
         from unittest.mock import patch
