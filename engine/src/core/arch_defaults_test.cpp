@@ -49,9 +49,9 @@ int main() {
     CHECK(parallel_default_env("gfx1151", true, 4).empty());
     unset("STRATA_GFX1151_DEFAULTS");
     for (const auto& kv : parallel_default_env("gfx1151", true, 4)) CHECK(kv.first != "STRATA_BATCH_CONCURRENT_READ");
-    // the same nine on Linux CUDA with 2 or more slots (was serve/server.py PARALLEL_STACK_ENV)
-    CHECK(parallel_default_env_cuda(true, 2).size() == 9);
-    CHECK(parallel_default_env_cuda(true, 8).size() == 9);
+    // Linux CUDA adds one full-logits default for parallel serving
+    CHECK(parallel_default_env_cuda(true, 2).size() == 10);
+    CHECK(parallel_default_env_cuda(true, 8).size() == 10);
     CHECK(parallel_default_env_cuda(true, 1).empty());
     CHECK(parallel_default_env_cuda(true, 0).empty());
     CHECK(parallel_default_env_cuda(false, 4).empty());            // HIP, Windows, Metal, SYCL builds
@@ -74,11 +74,14 @@ int main() {
     }
     {
         const auto cuda = parallel_default_env_cuda(true, 4), gfx = parallel_default_env("gfx1151", true, 4);
-        CHECK(cuda == gfx);                                         // one table for both
+        CHECK(std::equal(gfx.begin(), gfx.end(), cuda.begin()));
+        CHECK(cuda.back().first == "STRATA_VHEAD_BITPLANE" && cuda.back().second == "0");
+        unset("STRATA_VHEAD_BITPLANE");
         unset("STRATA_QSA_SLOTS");
         put("STRATA_CKPT_POOL", "0");                               // the user's =0 stays
         const auto set = apply_parallel_defaults_cuda(true, 4);
-        CHECK(set.size() == 8);
+        CHECK(set.size() == 9);
+        CHECK(std::string(std::getenv("STRATA_VHEAD_BITPLANE")) == "0");
         CHECK(std::getenv("STRATA_CKPT_POOL") != nullptr && std::string(std::getenv("STRATA_CKPT_POOL")) == "0");
         CHECK(std::getenv("STRATA_QSA_SLOTS") != nullptr && std::string(std::getenv("STRATA_QSA_SLOTS")) == "1");
         for (const auto& kv : cuda) unset(kv.first.c_str());

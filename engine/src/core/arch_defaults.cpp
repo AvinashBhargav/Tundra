@@ -318,6 +318,9 @@ std::vector<std::pair<std::string, std::string>> parallel_default_env(const char
 std::vector<std::pair<std::string, std::string>> parallel_default_env_cuda(bool linux_cuda, int batch_slots, bool piped_mtp) {
     if (!linux_cuda || batch_slots < 2) return {};
     auto t = parallel_stack_table();
+    // Parallel serving materializes the full logits. Set this before the
+    // architecture defaults can opt the worker into an extra argmax head.
+    t.emplace_back("STRATA_VHEAD_BITPLANE", "0");
     if (piped_mtp)   // #6160: STRATA_BATCH_SELF_COMMIT turns STRATA_PIPED_MTP off
         t.erase(std::remove_if(t.begin(), t.end(), [](const auto& kv) { return kv.first == "STRATA_BATCH_SELF_COMMIT"; }), t.end());
     return t;
