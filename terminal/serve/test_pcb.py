@@ -1,5 +1,6 @@
 import io
 import os
+import queue
 import struct
 import threading
 import unittest
@@ -27,6 +28,35 @@ class Transport(unittest.TestCase):
             with self.assertRaises(EOFError):
                 pcb.dispatch(right, [q])
 
+    def test_output_capacity_and_control_records(self):
+        sent = []
+        q = pcb.SlotQueue(0, sent.append)
+        q.begin()
+        for i in range(64):
+            q.put_nowait(i)
+        q.put_nowait("BDONE 0 64 length 100.0")
+        q.put_nowait(None)
+        with self.assertRaises(queue.Full):
+            q.put_nowait(65)
+        self.assertEqual([q.get_nowait() for _ in range(64)], list(range(64)))
+        self.assertEqual(sent, ["PCA 0 1 8"] * 8)
+        self.assertTrue(q.get_nowait().startswith("BDONE "))
+        self.assertIsNone(q.get_nowait())
+
+    def test_slot_planning_and_aging(self):
+        from serve.server_parts.engines import parallel_plan
+        from unittest.mock import patch
+        with patch("serve.kqp_default.capped_batch", return_value=(False, 0, "")):
+            self.assertEqual(parallel_plan({"pcb": True}, [], 16, platform_name="linux")[:2], (16, 16))
+            self.assertEqual(parallel_plan({"pcb": True}, [], 32, platform_name="linux")[:2], (32, 32))
+        engine = object.__new__(server.StrataEngine)
+        older = [32768, 0.0, True]
+        newer = [64, 99.0, True]
+        engine.wait_lens = [newer, older]
+        with patch.object(server, "ADMIT_SHORT_FIRST", 512), patch.object(server, "ADMIT_MAX_WAIT_S", 10), \
+                patch("time.monotonic", return_value=100):
+            self.assertIs(engine._admit_next(), older)
+
     def test_prompt(self):
         tokens = list(range(32768))
         raw = pcb.prompt_frame(3, tokens)
@@ -45,5 +75,7 @@ class Transport(unittest.TestCase):
             engine.slot_q = [pcb.SlotQueue(0, engine._send)]
             engine._prompt("BGEN 0 2", [1, 2], 0)
             self.assertEqual(pcb._read(right, 16), pcb.prompt_frame(1, [1, 2]))
+            engine._send("BSTOP 0", preserve_slot=True)
+            self.assertTrue(engine.proc.stdin.getvalue().endswith("BSTOP 0\n"))
             engine._send("BSTOP 0")
-            self.assertTrue(engine.proc.stdin.getvalue().endswith("BGEN 0 2 @pcb\nPCA 0 1 0\n"))
+            self.assertTrue(engine.proc.stdin.getvalue().endswith("BGEN 0 2 @pcb\nBSTOP 0\nPCA 0 1 0\n"))

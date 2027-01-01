@@ -1661,7 +1661,11 @@ class StrataEngine:
         self.slot_gs = gs if groups > 1 and groups_run > 1 and not self.info.get("slot_read") else 0
         def ack(text, born=self.gen):
             if self.gen == born and not self.ended:
-                self._send(text, born=born)
+                try:
+                    self._send(text, born=born)
+                except (EngineDied, EngineClosing):
+                    # The pump publishes EOF after any already queued tokens.
+                    pass
 
         self.slot_q = [pcb.SlotQueue(slot, ack) if self.pcb_sock is not None else queue.Queue()
                        for slot in range(self.batch)]
@@ -2408,14 +2412,14 @@ class StrataEngine:
         gen = self.slot_q[slot].begin() if slot is not None else 1
         self._send(head + " @pcb", born=born, payload=pcb.prompt_frame(gen, prompt))
 
-    def _send(self, text: str, *, born: int | None = None, payload=None):
+    def _send(self, text: str, *, born: int | None = None, payload=None, preserve_slot=False):
         btrace("send>", text[:60])
         try:
             with self.wlock:
                 proc = self.proc
                 if born is not None and (self.gen != born or getattr(self, "ended", False)):
                     raise EngineDied("the engine restarted before the continuation was sent")
-                if getattr(self, "pcb_sock", None) is not None and text.startswith("BSTOP "):
+                if not preserve_slot and getattr(self, "pcb_sock", None) is not None and text.startswith("BSTOP "):
                     b = int(text[6:])
                     text = f"PCA {b} {self.slot_q[b].generation} 0"
                 proc.stdin.write(text + "\n")
@@ -3828,7 +3832,11 @@ class StrataEngine:
                         yield t
                         if not going_solo and not stop_sent and self._may_go_solo(int(max_new) - len(out), solo_again,
                                                                                   embeddings):
-                            self._send_for(born, f"BSTOP {slot}")   # alone now: on with the drafts (below)
+                            # A handoff needs the cache. A hard cancellation releases it.
+                            if getattr(self, "pcb_sock", None) is not None:
+                                self._send(f"BSTOP {slot}", born=born, preserve_slot=True)
+                            else:
+                                self._send_for(born, f"BSTOP {slot}")
                             going_solo = True
                     elif line.startswith("BDONE "):
                         phase = "none"
