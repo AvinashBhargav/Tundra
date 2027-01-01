@@ -19,6 +19,7 @@
 #define NOMINMAX
 #include <windows.h>
 #else
+#include "direct_file_exact.hpp"
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -310,20 +311,9 @@ struct DirectFile::Impl {
 
     ssize_t exact(uint64_t offset, void* dst, size_t len) {
         if (offset>size || len>size-offset) return -1;
-        size_t done=0;
-        while (done<len) {
-            const bool use_direct=direct.load(std::memory_order_relaxed);
-            size_t n=std::min(chunk,len-done);
-            ssize_t got=pread(use_direct ? fd : buffered, static_cast<char*>(dst)+done, n, offset+done);
-            if (got<0 && errno==EINTR) continue;
-            if (use_direct && got!=ssize_t(n)) {
-                direct.store(false,std::memory_order_relaxed);
-                continue; // retry the same range on the already verified file
-            }
-            if (got<=0) return -1;
-            done+=size_t(got);
-        }
-        return ssize_t(done);
+        return detail::read_exact(len, chunk, direct, [&](bool use_direct, size_t done, size_t n) {
+            return pread(use_direct ? fd : buffered, static_cast<char*>(dst) + done, n, offset + done);
+        });
     }
     uint64_t size = 0;
     uint32_t sector_align = 4096;
