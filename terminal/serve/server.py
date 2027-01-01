@@ -73,6 +73,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a module
 from strata_control import brand_names as brand
+from serve import pcb
 brand.init_env()
 from serve import auth_config
 from serve.auth_config import ROUTE_POLICY
@@ -1448,6 +1449,11 @@ class StrataEngine:
         end_leftover_engines(exe)                        # one an earlier run lost still holds the GPU and the memory
         oomd_pacer.make_room(args)                       # Linux desktop: the file cache an earlier start left is dropped first, so the engine's RAM is free (serve/oomd_pacer.py)
         spawned_at = time.monotonic()
+        self.pcb_sock = child = None
+        if "--pcb" in args:
+            self.pcb_sock, child = pcb.socket_pair()
+            pin["pass_fds"] = (child.fileno(),)
+            env = dict(os.environ if env is None else env, STRATA_PCB_FD=str(child.fileno()))
         try:
             self.proc = popen("the Strata engine", [exe, "--serve", *args], cwd=cwd, stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE, stderr=self.log if log else subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
@@ -1457,6 +1463,11 @@ class StrataEngine:
             if log:
                 self.log.close()
             raise
+        finally:
+            if child is not None:
+                child.close()
+                if sys.exc_info()[0] is not None:
+                    self.pcb_sock.close()
         proc = self.proc                                 # THIS start's process: a close() from another thread may set self.proc to None meanwhile (#4792)
         oomd_pacer.start(proc, loading, args=args)                # Linux desktop: keeps systemd-oomd from ending the load (serve/oomd_pacer.py); not on other systems
         # Without a log, drain stderr separately so it cannot block READY or enter the stdout protocol.
@@ -1648,7 +1659,12 @@ class StrataEngine:
         # slot_read=1): its windows leave an idle slot alone, so every slot keeps its conversation as elsewhere.
         groups_run = int(self.info.get("batch_groups") or groups)
         self.slot_gs = gs if groups > 1 and groups_run > 1 and not self.info.get("slot_read") else 0
-        self.slot_q = [queue.Queue() for _ in range(self.batch)]
+        def ack(text, born=self.gen):
+            if self.gen == born and not self.ended:
+                self._send(text, born=born)
+
+        self.slot_q = [pcb.SlotQueue(slot, ack) if self.pcb_sock is not None else queue.Queue()
+                       for slot in range(self.batch)]
         self.slot_busy = [False] * self.batch
         # #1603: who owns a busy flag.  slot_claims: slots a request of this server picked or reserved and has not
         # given back; slot_releasing: slots handed to the background BDONE wait.  A busy slot in neither has no owner
@@ -1742,7 +1758,18 @@ class StrataEngine:
         dsv41_rids = getattr(self, "_dsv41_rids", {})
         log = getattr(self, "log", None)                # retain this process's log across a restart
         line = None
+        sock = getattr(self, "pcb_sock", None)
         for line in proc.stdout:
+            if sock is not None and line == "PBT\n":
+                try:
+                    pcb.dispatch(sock, slot_q)
+                except (EOFError, ValueError, OSError, queue.Full):
+                    if self.proc is proc:
+                        self.silent_note = "invalid binary token stream"
+                    sock.close()
+                    proc.terminate()
+                    break
+                continue
             # stderr already reaches the log; native ERR diagnostics use the protocol pipe.
             if line.startswith("ERR ") and log not in (None, subprocess.DEVNULL):
                 try:
@@ -1792,6 +1819,8 @@ class StrataEngine:
                 except (IndexError, ValueError):
                     pass
             lines.put(line)
+        if sock is not None:
+            sock.close()
         if self.proc is proc:                           # a killed engine's pump must not mark its successor dead
             self.ended = True                           # its output closed: it is gone, even before the OS says so
             rc = proc.poll() if hasattr(proc, "poll") else getattr(proc, "returncode", None)
@@ -2368,15 +2397,31 @@ class StrataEngine:
             on = sampling.get("cvec")
         return f" cvec={int(on)}" if isinstance(on, bool) else ""
 
-    def _send(self, text: str, *, born: int | None = None):
+    def _prompt(self, head, prompt, slot=None, born=None):
+        if getattr(self, "pcb_sock", None) is None:
+            text = f"{head} {','.join(str(int(t)) for t in prompt)}"
+            if born is None:
+                self._send(text)
+            else:
+                self._send(text, born=born)
+            return
+        gen = self.slot_q[slot].begin() if slot is not None else 1
+        self._send(head + " @pcb", born=born, payload=pcb.prompt_frame(gen, prompt))
+
+    def _send(self, text: str, *, born: int | None = None, payload=None):
         btrace("send>", text[:60])
         try:
             with self.wlock:
                 proc = self.proc
                 if born is not None and (self.gen != born or getattr(self, "ended", False)):
                     raise EngineDied("the engine restarted before the continuation was sent")
+                if getattr(self, "pcb_sock", None) is not None and text.startswith("BSTOP "):
+                    b = int(text[6:])
+                    text = f"PCA {b} {self.slot_q[b].generation} 0"
                 proc.stdin.write(text + "\n")
                 proc.stdin.flush()
+                if payload is not None:
+                    self.pcb_sock.sendall(payload)
         except (OSError, AttributeError, ValueError):    # the pipe is gone (or a restart's close() took the process;
             # #6055: close() closed stdin - a write then raises ValueError, which reached the client as a 400 "malformed")
             if getattr(self, "closing", False):
@@ -2735,6 +2780,9 @@ class StrataEngine:
                 return None
             if line is None:
                 return None
+            if isinstance(line, int):
+                extra_bt.append(line)
+                continue
             if line.startswith("BT "):
                 parts = line.split()
                 if len(parts) >= 3 and parts[1].isdigit() and int(parts[1]) == slot:
@@ -2801,6 +2849,9 @@ class StrataEngine:
                     tail = []
                     break
                 end = time.monotonic() + self.QUARANTINE_S
+                if isinstance(line, int):
+                    tail.append(line)
+                    continue
                 if line.startswith("BT "):
                     parts = line.split()
                     if len(parts) >= 3 and parts[1].isdigit() and int(parts[1]) == slot:
@@ -3073,7 +3124,7 @@ class StrataEngine:
                 total += len(prompt)
                 picked.append((slot, prompt))
         for slot, prompt in picked:
-            self._send(f"BCO {slot} {','.join(str(int(t)) for t in prompt)}")
+            self._prompt(f"BCO {slot}", prompt)
         if picked:
             print(f"[strata] coalesce: {len(picked)} waiting prompt(s) ({total - len(lead_prompt)} tokens) read with this "
                   f"request's {len(lead_prompt)}", flush=True)
@@ -3406,11 +3457,8 @@ class StrataEngine:
                         raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
                     self.progress, self.progress_ms, self.reused = None, 0, 0
                     self.prefill_tok_s_mean = None
-                    command = f"{head} {','.join(str(int(t)) for t in prompt)}"
-                    if solo_had_hold_use or hold_token:
-                        self._send(command, born=born)
-                    else:
-                        self._send(command)
+                    self._prompt(head, prompt, None,
+                                 born if solo_had_hold_use or hold_token or getattr(self, "pcb_sock", None) else None)
                     cancel.dispatched_to_engine = True
                     if solo_had_hold_use:
                         hold_use_sent = True
@@ -3602,11 +3650,8 @@ class StrataEngine:
                             self._coalesce(cancel, prompt)
                     self.progress, self.progress_ms, self.reused = None, 0, 0
                     self.prefill_tok_s_mean = None
-                    command = f"{head} {','.join(str(int(t)) for t in prompt)}"
-                    if bgen_had_hold_use or hold_token:
-                        self._send(command, born=born)
-                    else:
-                        self._send(command)
+                    self._prompt(head, prompt, slot,
+                                 born if bgen_had_hold_use or hold_token or getattr(self, "pcb_sock", None) else None)
                     was_dispatched = getattr(cancel, "dispatched_to_engine", False)
                     cancel.dispatched_to_engine = True
                     if bgen_had_hold_use:
@@ -3768,8 +3813,8 @@ class StrataEngine:
                     if line is None:
                         phase = "none"
                         raise self._engine_died()
-                    if line.startswith("BT "):
-                        t = int(line.split()[2])
+                    if isinstance(line, int) or line.startswith("BT "):
+                        t = line if isinstance(line, int) else int(line.split()[2])
                         out.append(t)
                         live["generated"] = len(out)
                         if live["first_token"] is None:
@@ -5828,6 +5873,13 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
         if isinstance(seg, int) and not isinstance(seg, bool) and seg > 0 and "--vram-segment-mib" not in args:
             args += ["--vram-segment-mib", str(seg)]
     args += parallel_args(cfg, args)
+    if "--batch" in args or "--slots" in args:
+        if cfg.get("pcb") and "--pcb" not in args:
+            args.append("--pcb")
+        if cfg.get("admit_strict") and "--admit-strict" not in args:
+            args.append("--admit-strict")
+        if cfg.get("max_num_batched_tokens") is not None and "--max-num-batched-tokens" not in args:
+            args.extend(["--max-num-batched-tokens", str(cfg["max_num_batched_tokens"])])
     args += pool_cores_args(cfg, args)
     # Older engines and the SYCL engine can use the prompt cache but do not understand this checkpoint policy.
     if "--prompt-cache-spread" in args and binary and engine_has_text(binary, b"--prompt-cache-spread") is False:
@@ -13325,6 +13377,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     ap.add_argument("--owner-fd", type=int, help=argparse.SUPPRESS)
     ap.add_argument("--shutdown-timeout", type=float, default=None,
                     help="opt-in graceful drain deadline in seconds (0..300) before owned requests are cancelled")
+    ap.add_argument("--pcb", action="store_true", help="binary local Qwen4 batch transport (Unix)")
+    ap.add_argument("--max-num-batched-tokens", type=int, help="mixed decode and prefill row budget (96..2048)")
+    ap.add_argument("--admit-strict", action="store_true", help="reserve the full generation at admission")
     ap.add_argument("--parallel", type=int, default=None,
                     help="request this many simultaneous engine slots without changing the saved config")
     ap.add_argument("--batch-groups", default=None,
@@ -13532,6 +13587,18 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         if muse_kind.is_muse(cfg):
             muse_kind.strip_parallel_flags(cfg)
         cfg["parallel"] = a.parallel
+    if a.pcb or a.admit_strict or a.max_num_batched_tokens is not None:
+        if a.max_num_batched_tokens is not None and not 96 <= a.max_num_batched_tokens <= 2048:
+            ap.error("--max-num-batched-tokens must be in 96..2048")
+        if (cfg.get("parallel") or 1) > 1:
+            if a.pcb and (sys.platform == "win32" or cfg["parallel"] > 32 or layer_split_of(cfg)):
+                ap.error("--pcb supports up to 32 slots on one Unix device")
+            if a.pcb:
+                cfg["pcb"] = True
+            if a.admit_strict:
+                cfg["admit_strict"] = True
+            if a.max_num_batched_tokens is not None:
+                cfg["max_num_batched_tokens"] = a.max_num_batched_tokens
     if a.batch_groups is not None:
         if a.batch_groups != "auto" and (not a.batch_groups.isdecimal() or int(a.batch_groups) < 1):
             ap.error("--batch-groups must be auto or a positive integer")

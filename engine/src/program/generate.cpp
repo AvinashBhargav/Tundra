@@ -196,6 +196,7 @@
 #include "strata/platform/host_limits.hpp"
 #include "strata/program/split_ring.hpp"
 #include "strata/program/batch_window_planner.hpp"
+#include "strata/program/pcb.hpp"
 #include "strata/program/prefill_plan.hpp"
 #include "strata/program/draft_kv_plan.hpp"
 #include "strata/program/message_boundary.hpp"
@@ -1512,6 +1513,9 @@ struct Options {
     /// with one decode step for every slot between two (prefill_yield.hpp).  -1 = not given (STRATA_PREFILL_YIELD_TOKENS
     /// decides; unset = off), 0 = off.
     int64_t prefill_yield_tokens = -1;
+    int pcb_fd = -1;
+    int max_batched_tokens = 256;
+    bool admit_strict = false;
     bool prefill_head_alias = false;   // lend the native output head's VRAM to prompt buffers between request phases
     /// --pipeline-windows N (--serve, a layer split on exactly two GPUs; opt-in): 1 = a prompt's short reads through
     /// the verify windows run with the stages overlapped (stage 0 reads window K+1 while stage 1 reads window K);
@@ -4942,6 +4946,17 @@ int main(int argc, char** argv) {
         else if (a == "--prefill-until") o.prefill_until = std::atoll(next("--prefill-until"));
         else if (a == "--dump-final-r") o.dump_final_r = next("--dump-final-r");
         else if (a == "--spec") o.spec = std::atoi(next("--spec"));
+        else if (a == "--pcb") {
+            const char* fd = std::getenv("STRATA_PCB_FD");
+            if (!fd || (o.pcb_fd = std::atoi(fd)) < 3) {
+                std::fprintf(stderr, "--pcb needs an inherited Unix socket from the server\n");
+                return 2;
+            }
+        }
+        else if (a == "--max-num-batched-tokens") {
+            o.max_batched_tokens = std::atoi(next("--max-num-batched-tokens"));
+            if (o.max_batched_tokens < 96 || o.max_batched_tokens > 2048) return 2;
+        }
         else if (a == "--admit-strict") o.admit_strict = true;
         else if (a == "--batch") o.batch = std::atoi(next("--batch"));
         else if (a == "--slots") o.batch = std::atoi(next("--slots"));   // the same as --batch
@@ -22444,7 +22459,13 @@ int main(int argc, char** argv) {
         // 0.1.44: the reader is detached and may sit in read(2) past QUIT (the server writes more, or closes stdin, while
         // main returns and the process exits), so what it touches is shared with it, never main's locals: a line or
         // EOF after QUIT used to lock a destroyed mutex (undefined behaviour; an abort on macOS).
+        namespace pcb = strata::program::pcb;
+        if (o.pcb_fd >= 0 && (!stages.empty() || o.batch < 2 || o.batch > pcb::max_slots || o.batch_groups > 1)) {
+            std::fprintf(stderr, "--pcb requires 2..32 slots on one device\n");
+            return 2;
+        }
         struct StdinShared {
+            std::unique_ptr<pcb::Channels> channels;
             std::atomic<bool> stop_req{false};
             std::mutex mu;
             std::condition_variable cv;
@@ -22452,6 +22473,8 @@ int main(int argc, char** argv) {
             bool eof = false;
         };
         const auto in_shared = std::make_shared<StdinShared>();
+        if (o.pcb_fd >= 0) in_shared->channels = std::make_unique<pcb::Channels>();
+        auto* channels = in_shared->channels.get();
         std::atomic<bool>& stop_req = in_shared->stop_req;
         std::mutex& in_mu = in_shared->mu;
         std::condition_variable& in_cv = in_shared->cv;
@@ -22494,6 +22517,10 @@ int main(int argc, char** argv) {
             };
             while (getline_fd(l)) {
                 if (!l.empty() && l.back() == '\r') l.pop_back();
+                if (st->channels && st->channels->control(l)) {
+                    st->cv.notify_one();
+                    continue;
+                }
                 if (l == "STOP") { st->stop_req.store(true); g_prompt_stop_req.store(true); continue; }
                 std::lock_guard<std::mutex> lk(st->mu);
                 // a STOP read before this request's line is stale; one read after it is for it.  Cleared here, in
@@ -25028,6 +25055,36 @@ int main(int argc, char** argv) {
             bool allow_fixed = true;
             bool skv_no_drafts = false;
         retry_batch_df2:
+            if (channels) {
+                bool ready = false;
+                for (int b = 0; b < int(bs.size()); ++b) {
+                    auto& sl = bs[b];
+                    if (!sl.active) continue;
+                    const auto& q = channels->slots[b];
+                    if (!q.cancelled()) {
+                        ready |= q.available() != 0;
+                        continue;
+                    }
+                    sl.active = false;
+                    sl.clear_cache();
+                    sl.partial = sl.draft_ready = false;
+                    if (ckpt_pool.on()) for (auto& c : sl.checks) ckpt_pool.give(std::move(c));
+                    sl.checks.clear();
+                    release_slot_shared_kv(b);
+#if defined(STRATA_HAVE_DFLASH2)
+                    if (batch_df2) df2_release_lease(b);
+#endif
+                    const auto ms = std::chrono::duration<double,std::milli>(Clock::now()-sl.t0).count();
+                    std::printf("BDONE %d %lld cancel %.1f\n", b, (long long)sl.produced, ms);
+                    std::fflush(stdout);
+                }
+                if (!ready) {
+                    std::unique_lock<std::mutex> lock(in_mu);
+                    if (!in_prompt_read && in_lines.empty() && batch_on()) in_cv.wait_for(lock, std::chrono::milliseconds(2));
+                    return true;
+                }
+            }
+            std::array<pcb::Reservation, strata::kernels::kVerifyMaxT> credits;
             int S = 0;
             int rows[strata::kernels::kVerifyMaxT] = {};
             int32_t tok[strata::kernels::kVerifyMaxT] = {}, outb[strata::kernels::kVerifyMaxT] = {};
@@ -25266,6 +25323,7 @@ int main(int argc, char** argv) {
             };
             const int kqp_spec_budget = kqp_snap_extra(nact_all);
             auto stage_slot = [&](int b, int extra) {
+                if (channels && !credits[A].take(channels->slots[b], 1 + extra)) return true;
                 const auto& q = bs[(size_t) b];
                 if (extra && batch_mtp && !kqp_ring_batch_mtp && !batch_df2 && !q.draft_ready) {
                     err = "batch MTP: a live slot has no draft";
@@ -25354,7 +25412,7 @@ int main(int argc, char** argv) {
                 demands.reserve(bs.size());
                 for (size_t b = 0; b < bs.size(); ++b) {
                     const BSlot& q = bs[b];
-                    if (!q.active) continue;
+                    if (!q.active || (channels && !channels->slots[b].available())) continue;
                     const auto last_tp = (q.rtx30_last_pick > q.t0) ? q.rtx30_last_pick : q.t0;
                     const double last_ms = std::chrono::duration<double, std::milli>(last_tp.time_since_epoch()).count();
                     const int want = skv_no_drafts ? 0
@@ -25493,6 +25551,7 @@ int main(int argc, char** argv) {
             }
             const int fixed_slot_lim = strata::program::batch_window_planner::fixed_graph_max_slots(
                 planner_active, (int) strata::kernels::kVerifyMaxT, win_cap, batch_max_t());
+            allow_fixed = allow_fixed && !channels;
             bool fixed = allow_fixed && fixed_graph && !slot_kv_elastic && !slot_gdn_elastic && !batch_mtp && !batch_df2 && A >= fixed_graph_min &&
                          bs.size() <= (size_t) fixed_slot_lim;
             if (fixed) {
@@ -26039,6 +26098,24 @@ int main(int argc, char** argv) {
             std::vector<PendingSlotMtp> pending_mtp;
             if (try_fused_mtp) pending_mtp.reserve((size_t) A);
             std::vector<int> shared_kv_pending_release;
+            if (channels) {
+                pcb::Events<strata::kernels::kVerifyMaxT> events;
+                for (int t = 0; t < A; ++t) {
+                    const int b = active[t];
+                    bool nf = false;
+                    for (int j = 0; j < nrow[t]; ++j) nf |= ver.nonfinite_in(first[t] + j);
+                    credits[t].commit(nf ? 0 : keep[b]);
+                    if (!nf) for (int j = 0; j < keep[b]; ++j)
+                        events.push(b, credits[t].gen, outb[first[t] + j]);
+                }
+                if (events.bytes) {
+                    // One marker orders this frame before any BDONE, including
+                    // a stop racing the last committed token in this window.
+                    std::puts("PBT");
+                    std::fflush(stdout);
+                    if (!events.send_to(o.pcb_fd)) return false;
+                }
+            }
             for (int t = 0; t < A; ++t) {
                 const int b = active[t];
                 BSlot& sl = bs[(size_t) b];
@@ -26081,7 +26158,7 @@ int main(int argc, char** argv) {
                     const int32_t y = outb[first[t] + j];
                     sl.ids.push_back(tok[first[t] + j]);
                     if (batch_capture) capture_emitted(ver, first[t] + j, b, sl.produced, pos[first[t] + j], y);
-                    std::printf("BT %d %d\n", b, (int) y);
+                    if (!channels) std::printf("BT %d %d\n", b, (int) y);
                     ++sl.produced;
                     if (linear_on) ++linear_slots[(size_t)b].totals.emitted;
                     strata::core::slot_hold_emitted(sl.hold, (int64_t) y);
@@ -28048,6 +28125,16 @@ int main(int argc, char** argv) {
             } else if (!next_line(line)) {
                 break;
             }
+            std::vector<int64_t> pcb_ids;
+            uint32_t pcb_gen = 0;
+            if (channels && line.size() >= 5 && line.compare(line.size()-5, 5, " @pcb") == 0) {
+                // Drain even refused requests to keep the socket and control pipe aligned.
+                if (!pcb::prompt(o.pcb_fd, o.max_context, pcb_gen, pcb_ids)) {
+                    std::printf("ERR invalid binary prompt\n");
+                    return 1;
+                }
+                line.replace(line.size()-4, 4, "1");
+            }
             // --batch: BSTOP <slot> ends that slot at its next batch window; BGEN <slot> <max_new> ... reads the
             // request's prompt and first token as a GEN 1, then continues it in that slot
             if (line.rfind("BSTOP ", 0) == 0) {
@@ -28073,7 +28160,8 @@ int main(int argc, char** argv) {
                     cr.req_ckpt = std::strtol(q + 5, &ce, 10) != 0;
                     q = ce;
                 }
-                for (; q != nullptr && *q != '\0';) {
+                if (pcb_gen) cr.ids = std::move(pcb_ids);
+                else for (; q != nullptr && *q != '\0';) {
                     while (*q == ' ' || *q == ',') ++q;
                     if (*q == '\0') break;
                     char* e2 = nullptr;
@@ -28127,6 +28215,10 @@ int main(int argc, char** argv) {
                     std::printf("ERR BGEN: no such free slot (--batch %d) or a bad max_new\n", o.batch);
                     std::fflush(stdout);
                     continue;
+                }
+                if (channels) {
+                    if (!pcb_gen) { std::printf("ERR BGEN needs binary prompt\n"); continue; }
+                    channels->slots[b].open(pcb_gen);
                 }
                 admit_slot = (int) b;
                 admit_max_new = mn;
@@ -28926,6 +29018,7 @@ int main(int argc, char** argv) {
                 std::printf("ERR bad request: %s\n", pe.empty() ? "max_new" : pe.c_str());
                 continue;
             }
+            if (pcb_gen) ids = std::move(pcb_ids);
             const int64_t n = (int64_t) ids.size();
             // The control thread has drained the pipeline. Until this request
             // takes ownership of main, idle cache entries are reclaimable.
