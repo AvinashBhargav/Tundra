@@ -49,6 +49,12 @@ int main() {
         }
         check(prefix_cut(ids, ids, 4, 272) == 268, "no final logits stored: leave one token to evaluate");
         check(prefix_cut(ids, ids, 4, 255) == 0, "do not coalesce short prefixes");
+        auto chat = std::vector<int64_t>(2284, 42);
+        chat[2232] = 99;
+        check(greedy_junctions(chat, 4, 99) == std::vector<int64_t>({256, 512, 1024, 2048, 2236}),
+              "greedy boundaries are stable before the first user turn diverges");
+        check(greedy_junctions(ids, 4, -1) == std::vector<int64_t>({256}),
+              "unstructured greedy prompts have a stable first junction");
         PrefixNode node;
         node.tokens.assign(256, 42);
         node.profile = {&ids, 0, 0, 128};
@@ -67,7 +73,7 @@ int main() {
               "exact tokens reject an interior collision in the eviction fingerprint");
         check(!node.matches({&ids, 1, 0, 128}, frozen, 256) && !node.matches({&ids, 0, 1, 128}, frozen, 256) &&
               !node.matches({&ids, 0, 0, 256}, frozen, 256) && !node.matches({&frozen, 0, 0, 128}, frozen, 256) &&
-              !node.matches(node.profile, frozen, 255), "adapter, steering, chunk, model and page limits are binding");
+              !node.matches({&ids, 0, 0, 128, 1, true}, frozen, 256) && !node.matches(node.profile, frozen, 255), "adapter, steering, chunk, model and page limits are binding");
     }
     {
         SharedKvPageCore core;

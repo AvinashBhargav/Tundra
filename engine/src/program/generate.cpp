@@ -8144,8 +8144,6 @@ int main(int argc, char** argv) {
         if (o.kv_resident <= 0 && strata::core::rtx30_q4_feature_exact("STRATA_RTX30_Q4_SHARED_KV", true)) {
             set_rtx30_dflt("STRATA_SHARED_KV_POOL", "1");
             set_rtx30_dflt("STRATA_PREFIX_COW", "1");
-            // Serving graphs materialize the logits. Keep explicit argmax experiments available.
-            set_rtx30_dflt("STRATA_VHEAD_BITPLANE", "0");
         }
         if (o.no_prefill_borrow && strata::core::rtx30_q4_feature_exact("STRATA_RTX30_Q4_GREEN_SERVE", true)) {
             const auto card = strata::core::rtx30_q4_card_info(primary_device);
@@ -30655,7 +30653,9 @@ int main(int argc, char** argv) {
             // names the chunked prefill path, never a sequential decode snapshot.
             const bool can_share = hot_prefix && req_cache_prompt && req_ckpt && req_imgs.empty() && !geni &&
                                    req_hold_use == 0 && req_pipe < 0 && n > 256 && !req_pcie_set && mrope_identity;
-            const strata::core::PrefixProfile profile{&wt, 0, want_cvec_key, o.prefill_chunk};
+            const bool fixed_cuts = hot_prefix && req_temperature <= 0.0f && req_imgs.empty() && !geni &&
+                                    req_pipe < 0 && !req_pcie_set && mrope_identity;
+            const strata::core::PrefixProfile profile{&wt, 0, want_cvec_key, o.prefill_chunk, 1, fixed_cuts};
             if (can_share) {
                 std::string why;
                 const auto hit = hot_prefix->attach(active_ss(0), profile, ids, resume, n - 1, why);
@@ -33563,12 +33563,31 @@ int main(int argc, char** argv) {
                 cuts.push_back(pin_at);
                 std::sort(cuts.begin(), cuts.end());   // the skipped -1s first, n - 1 still last
             }
+            std::vector<int64_t> junctions;
+            if (fixed_cuts && n > 256) {
+                junctions = strata::core::greedy_junctions(ids, hot_prefix->page_size(), o.turn_token);
+                cuts.insert(cuts.end(), junctions.begin(), junctions.end());
+                // ckpt=0 skips the copy but must not change the arithmetic.
+                if (last_turn > 0) cuts.push_back(last_turn);
+                std::sort(cuts.begin(), cuts.end());
+                cuts.erase(std::unique(cuts.begin(), cuts.end()), cuts.end());
+            }
             if (can_share && !co_set.empty() && admit_slot >= 0) {
                 const auto followers = strata::core::co_read_followers(co_set, bs, admit_slot);
                 int64_t cut = n - 1;
                 for (const auto* f : followers) {
                     cut = strata::core::prefix_cut(ids, f->ids, hot_prefix->page_size(), cut);
                     if (!cut) break;
+                }
+                if (fixed_cuts) {
+                    const auto common = cut;
+                    cut = 0;
+                    for (auto end : junctions)
+                        if (end <= common) cut = std::max(cut, end);
+                    // Layer-major packing changes the order of reductions.
+                    // Each reserved BGEN instead restores the ready junction
+                    // and uses the normal single-prompt suffix path.
+                    co_set.clear();
                 }
                 if (!followers.empty() && cut >= 256 && cut >= read_from) {
                     co_lcp_cut = cut;
@@ -33631,7 +33650,7 @@ int main(int argc, char** argv) {
                 err.clear();
                 const bool sb_needs_part = (hot_cohort || strata::prefill::suffix_batch_enabled()) && !co_set.empty() && !co_suffix_done &&
                                            admit_slot >= 0 && req_imgs.empty() && !(co_lcp_cut > 0 && to <= co_lcp_cut);
-                const bool win = !hot_cohort && !sb_needs_part && windows_ok(at, to);
+                const bool win = !sb_needs_part && (!hot_cohort || fixed_cuts) && windows_ok(at, to);
                 if (win && !refill(err)) {
                     exit_if_gpu_fatal(err);
                     std::printf("ERR refilling a lent slot failed: %s\n", err.c_str());

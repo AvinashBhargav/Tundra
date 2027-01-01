@@ -15,6 +15,7 @@ struct PrefixProfile {
     uint64_t adapter = 0, steering = 0;
     int64_t chunk = 0;
     int layout = 1;
+    bool deterministic = false;
     bool operator==(const PrefixProfile&) const = default;
 };
 
@@ -24,6 +25,29 @@ inline int64_t prefix_cut(const std::vector<int64_t>& lead, const std::vector<in
     int64_t i = 0;
     while (i < cap && lead[i] == other[i]) ++i;
     return i >= 256 && page > 0 ? i / page * page : 0;
+}
+
+// Greedy continuations must see the same reduction boundaries even when
+// no peer arrives. Use a logarithmic set of page-aligned junctions for
+// unstructured text, plus the first long chat turn's opening page. A
+// junction depends only on the prefix, never on a follower's suffix.
+inline std::vector<int64_t> greedy_junctions(const std::vector<int64_t>& ids, int64_t page,
+                                             int64_t turn_token) {
+    std::vector<int64_t> cuts;
+    const int64_t limit = (int64_t) ids.size() - 1;
+    if (page <= 0 || limit < 256) return cuts;
+    for (int64_t pos = 256; pos <= limit; pos *= 2) {
+        if (pos % page == 0) cuts.push_back(pos);
+        if (pos > limit / 2) break;
+    }
+    if (turn_token >= 0) {
+        const auto next = std::find(ids.begin() + 256, ids.end() - 1, turn_token);
+        if (next != ids.end() - 1) {
+            const int64_t end = ((next - ids.begin()) / page + 1) * page;
+            if (end <= limit) cuts.push_back(end);
+        }
+    }
+    return cuts;
 }
 
 struct PrefixEpoch {
