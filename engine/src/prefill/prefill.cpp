@@ -12233,6 +12233,16 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err, c
             return false;
         }
 
+#ifdef STRATA_RTX30_CUDA
+        // The ID upload has already been consumed. Use its first word as
+        // the common one-row commit count on this same stream.
+        const int32_t single = 1;
+        if (mixed && (!m.tok_dev || cudaMemcpyAsync(m.tok_dev, &single, sizeof(single),
+                                                     cudaMemcpyHostToDevice, cs) != cudaSuccess)) {
+            err = "mixed batch: cannot set decode commit count";
+            return false;
+        }
+#endif
         // 3. Keep the PLE histories separate, even for a single packed projection.
         int64_t gdn_index = 0, qsa_index = 0;
         int ring_cursor = 0;
@@ -12313,16 +12323,35 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err, c
                     if (!bf16_proj(m.gemm, wa, m.mixed_bf, m.ab, group.n, v.name("ssm_alpha.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
                     if (!bf16_proj(m.gemm, wb, m.mixed_bf, m.ab + HV, group.n, v.name("ssm_beta.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
                     gdn_gates(m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta, group.n, cs);
-                    const int64_t ld_y = pf_pad() && group.n >= std::max<int64_t>(pf_switch_min_t(), 64) ? ZV + ZV_PAD : 0;
+                    const int64_t ld_y = !mixed && pf_pad() && group.n >= std::max<int64_t>(pf_switch_min_t(), 64) ? ZV + ZV_PAD : 0;
                     // The projected QKV storage may alias Y. Complete all
                     // convolutions before writing any recurrence output.
                     bool fused_gdn = false;
+#ifdef STRATA_RTX30_CUDA
+                    strata::kernels::GdnConvGroups conv_groups{};
+                    strata::kernels::GdnGroups decode_groups{};
+#endif
+                    auto prompt_begin = begin;
                     for (auto it = begin; it != end; ++it) {
                         auto& session = *ss_of(it->seg_idx);
                         session.flush_gdn_deferred_layer(gdn_index, cs);
                         float* state = session.gdn_state + (gdn_index - session.gdn_ord0) * gdn_floats;
                         float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
                         const auto off = it->off - group.off;
+#ifdef STRATA_RTX30_CUDA
+                        if (mixed && it == prompt_begin && it->n == 1 && it + 1 < end &&
+                            decode_groups.n < strata::kernels::kGdnGroupsMax) {
+                            const int k = decode_groups.n++;
+                            conv_groups.n = decode_groups.n;
+                            conv_groups.conv[k] = conv;
+                            decode_groups.state[k] = state;
+                            decode_groups.keep[k] = m.tok_dev;
+                            conv_groups.first[k] = decode_groups.first[k] = (int)off;
+                            conv_groups.ntok[k] = decode_groups.ntok[k] = 1;
+                            ++prompt_begin;
+                            continue;
+                        }
+#endif
 #if defined(STRATA_USE_HIP)
                         if (!mixed)
                             fused_gdn = gdn_conv_recurrence_fused(conv, m.qkv, (const float*) wc->data, m.hbuf, state, m.gate,
@@ -12331,7 +12360,17 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err, c
                         if (!fused_gdn)
                             gdn_conv(conv, m.qkv + off * C, (const float*) wc->data, m.hbuf + off * C, it->n, EPS, cs);
                     }
-                    if (!fused_gdn) for (auto it = begin; it != end; ++it) {
+#ifdef STRATA_RTX30_CUDA
+                    if (decode_groups.n) {
+                        strata::kernels::gdn_conv_l2_groups(conv_groups, m.qkv, (const float*)wc->data, m.hbuf,
+                                                            (int)C, (int)(2 * g.ssm_k_heads), EPS, true, cs);
+                        strata::kernels::gdn_step_norm_groups(decode_groups, m.hbuf, (int)C, m.gate, m.beta, m.z,
+                                                              (const float*)wnm->data, EPS, m.y, (int)g.ssm_k_heads,
+                                                              (int)HV, true, cs);
+                        to_f16(m.y, m.y_h, decode_groups.n * ZV, cs);
+                    }
+#endif
+                    if (!fused_gdn) for (auto it = prompt_begin; it != end; ++it) {
                         auto& session = *ss_of(it->seg_idx);
                         float* state = session.gdn_state + (gdn_index - session.gdn_ord0) * gdn_floats;
                         const auto off = it->off - group.off;
