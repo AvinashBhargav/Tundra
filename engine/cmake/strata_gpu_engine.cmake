@@ -153,7 +153,8 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   if(STRATA_ENABLE_CUDA AND (STRATA_GEOMETRY STREQUAL "q4_lite" OR STRATA_GEOMETRY STREQUAL "flash_next") AND NOT STRATA_GEOMETRY_FILE)
     set(STRATA_HAVE_HC_BIGBLK ON)
     target_sources(strata_kernels PRIVATE ../downstream/pr_harvest/hc_q8_bigblk.cu)
-    set_property(SOURCE ../downstream/pr_harvest/hc_q8_bigblk.cu src/core/verify.cpp src/core/mtp.cpp src/core/native_dense.cpp
+    set_property(SOURCE ../downstream/pr_harvest/hc_q8_bigblk.cu src/q4_lite/frost_tp.cu
+                 src/core/verify.cpp src/core/mtp.cpp src/core/native_dense.cpp
                  APPEND PROPERTY COMPILE_DEFINITIONS STRATA_BUILD_HC_BIGBLK=1)
   endif()
   if(STRATA_WITH_LOOP_BUILD)   # the looped-core adapter (q4_lite only): its kernels and cuBLAS

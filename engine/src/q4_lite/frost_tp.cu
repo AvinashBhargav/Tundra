@@ -27,6 +27,7 @@
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/native_moe.hpp"
 #include "strata/prefill/kernels.hpp"
+#include "../../../downstream/pr_harvest/hc_q8_bigblk.hpp"
 #include "strata/prefill/gemm.hpp"
 #include "strata/prefill/moe_fused_iq.hpp"
 #include "strata/tp/comm.hpp"

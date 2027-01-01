@@ -204,7 +204,9 @@ struct Local {
             a.inject_out=inj.ptr+(half*MaxT+t)*4;
             a.lo=lo.ptr+t*256; a.rs=rs.ptr+t*4; a.mixed=mix.ptr+t*H;
         }
-        if(!fused_gr_read_multi(args,n,scratch.ptr,s))
+        // Match the verifier's Q8 hyper-connection sum of squares across
+        // all window widths, including the peer's final head input.
+        if(!bigblk::read(args,n,scratch.ptr,s))
             native_quantize_q8_1(mix.ptr,r.xq.ptr,n*H,1,s);
     }
     void apply_ple(int n,float* residual,const float* result,float* hist0,float* snap0,cudaStream_t s) {
