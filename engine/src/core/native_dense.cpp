@@ -1,3 +1,4 @@
+#include "../q4_lite/frost_parallel.hpp"
 #include "strata/core/native_dense.hpp"
 #ifdef STRATA_RTX30_CUDA
 #include "tundra/comm/projection.hpp"
@@ -395,6 +396,12 @@ bool NativeDense::project(const void* weights, const void* x, float* output, int
 bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& table, std::string& err,
                        bool include_ple_key, int64_t layer_lo, int64_t layer_hi, bool mixed_pair) {
     auto outside = [&](const std::string& name) {   // a blk.<l>. tensor of another stage's layers
+        // These tensors are loaded from GGUF in rank-local order by the
+        // FROST group. Do not reserve a second full copy on the first rank.
+        if (tundra::frost::tp2 && (name.ends_with(".ffn_gate_shexp.weight") ||
+            name.ends_with(".ffn_up_shexp.weight") || name.ends_with(".ffn_down_shexp.weight") ||
+            (tundra::frost::local_attention() && (name.ends_with(".ssm_out.weight") ||
+             name.ends_with(".attn_output.weight"))))) return true;
         if (layer_hi < 0 || name.rfind("blk.", 0) != 0) return false;
         const long l = std::strtol(name.c_str() + 4, nullptr, 10);
         return l < layer_lo || l >= layer_hi;

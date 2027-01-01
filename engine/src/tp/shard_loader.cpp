@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-#include "strata/tp/shard_loader.hpp"
+#include "tundra/parallel/shard_plan.hpp"
 #include <algorithm>
 #include <cstring>
 #include <limits>
@@ -58,6 +58,8 @@ size_t row_bytes(int type, size_t cols) {
         case 23: size = 136; break;
         case 40: block = 64; size = 36; break;
         case 41: block = 128; size = 18; break;
+        case 160: block = 128; size = 60; break;
+        case 161: block = 128; size = 74; break;
         default: throw std::invalid_argument("unsupported TP tensor type");
     }
     if (cols%block) throw std::invalid_argument("TP slice splits a quantization block");
@@ -72,7 +74,12 @@ size_t copy_shard(void* dst, size_t capacity, const void* src, int type,
         throw std::out_of_range("TP slice extent");
     const size_t stride = row_bytes(type,cols);
     bytes(rows,stride);
-    const size_t begin = outputs ? s.first*stride : row_bytes(type,s.first);
+    // FROST interleaves sixteen output rows within each K128 tile.
+    // Only complete row groups may be sliced or copied as a unit.
+    const size_t group = type==160 || type==161 ? 16 : 1;
+    if (rows%group || (outputs && (s.first%group || s.count%group)))
+        throw std::invalid_argument("TP slice splits an output tile");
+    const size_t begin = outputs ? s.first*stride : group*row_bytes(type,s.first);
     const size_t width = outputs ? stride : row_bytes(type,s.count);
     const size_t n = outputs ? s.count : rows;
     const size_t length = bytes(n,width);
@@ -81,7 +88,21 @@ size_t copy_shard(void* dst, size_t capacity, const void* src, int type,
     auto* out = static_cast<unsigned char*>(dst);
     const auto* in = static_cast<const unsigned char*>(src) + begin;
     if (width == stride) std::memcpy(out,in,length);
-    else for (size_t i = 0; i < n; ++i) std::memcpy(out+i*width,in+i*stride,width);
+    else for (size_t i = 0; i < n; i+=group) std::memcpy(out+i*width,in+i*stride,width*group);
     return length;
 }
 } // namespace strata::tp
+
+namespace tundra::parallel {
+ShardPlan ShardPlan::make(int type, size_t rows, size_t cols, Axis axis, int rank, int ranks) {
+    const bool columns = axis == Axis::ColumnParallel;
+    const bool small = type==2 || type==3 || type==6 || type==7 || type==8 || type==20 || type==39;
+    const bool tiled = type==160 || type==161;
+    const size_t block = tiled ? 128 : type==0 || type==1 || type==30 ? 1 : small ? 32 : type==40 ? 64 : 256;
+    const size_t stride = row_bytes(type,cols);
+    if (!rows || !cols || (tiled && rows%16) || rows>std::numeric_limits<size_t>::max()/stride)
+        throw std::invalid_argument("invalid tensor shape");
+    auto part = columns ? split(rows,rank,ranks,tiled ? 16 : 1) : split(cols,rank,ranks,block);
+    return {axis,part,columns ? part.count*stride : rows*row_bytes(type,part.count)};
+}
+} // namespace tundra::parallel

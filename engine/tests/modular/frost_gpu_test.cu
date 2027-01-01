@@ -15,7 +15,7 @@ template <class T> T *device(const std::vector<T> &host) {
 }
 // Check both K32 producer layouts. Use a small enough activation range that
 // every intermediate integer sum is exactly representable as a float.
-static double gate(int t, int n, std::mt19937 &rng, int tile,
+template<int F> static double gate(int t, int n, std::mt19937 &rng, int tile,
                    const std::vector<Byte> &w, Byte *dw,
                    unsigned long long *ptr) {
   std::vector<Byte> decode_x(n * 32 * 72), prompt_x(n * 32 * 80);
@@ -52,22 +52,22 @@ static double gate(int t, int n, std::mt19937 &rng, int tile,
   for (int kind = 0; kind < 6; ++kind) {
     check(cudaMemset(out, 0xff, y.size() * sizeof(float)));
     if (kind == 0)
-      dispatch<false, false, 1>(t, groups, 2, 1, x, out, 0, nullptr);
+      dispatch<false, false, 1, 1, false, F>(t, groups, 2, 1, x, out, 0, nullptr);
     if (kind == 1)
-      dispatch<false, false, 4>(t, groups, 2, 1, x, out, 0, nullptr);
+      dispatch<false, false, 4, 1, false, F>(t, groups, 2, 1, x, out, 0, nullptr);
     if (kind == 2)
-      dispatch<false, true, 1>(t, prompt, 2, 3, q, out, 0, nullptr);
+      dispatch<false, true, 1, 1, false, F>(t, prompt, 2, 3, q, out, 0, nullptr);
     if (kind == 3)
-      dispatch<false, true, 1, 2>(t, prompt, 2, 2, q, out, 0, nullptr);
+      dispatch<false, true, 1, 2, false, F>(t, prompt, 2, 2, q, out, 0, nullptr);
     if (kind == 4)
-      dispatch<false, false, 4, 1, true>(t, groups, 2, 1, x, out, 0, nullptr);
+      dispatch<false, false, 4, 1, true, F>(t, groups, 2, 1, x, out, 0, nullptr);
     if (kind == 5)
-      dispatch<false, true, 1, 4>(t, prompt, 2, 2, q, out, 0, nullptr);
-    const int stride = kind == 2 || kind == 3 || kind == 5 ? 2048 : 1024;
+      dispatch<false, true, 1, 4, false, F>(t, prompt, 2, 2, q, out, 0, nullptr);
+    const int stride = kind == 2 || kind == 3 || kind == 5 ? 2048 : 2 * F;
     check(cudaMemcpy(y.data(), out, y.size() * sizeof(float),
                      cudaMemcpyDeviceToHost));
     for (int i = 0; i < n; ++i)
-      for (int r = 0; r < 1024; r += 13) {
+      for (int r = 0; r < 2 * F; r += 13) {
         double expected = 0;
         for (int j = 0; j < 2048; ++j) {
           float scale;
@@ -89,6 +89,48 @@ static double gate(int t, int n, std::mt19937 &rng, int tile,
   check(cudaFree(x));
   check(cudaFree(q));
   return error;
+}
+
+template<int F> void activation_graph() {
+  constexpr int n = 17;
+  std::vector<float> rows(n * 2 * F);
+  for (int i = 0; i < n; ++i)
+    for (int j = 0; j < F; ++j) {
+      rows[i * 2 * F + j] = 1.f;
+      rows[i * 2 * F + F + j] = (j % 2 ? -1.f : 1.f) * (i + j / 64 + 1);
+    }
+  std::vector<Q8Blk> data(n * (F / 64));
+  auto x = device(rows);
+  auto h = device(data);
+  auto start = device(std::vector<int>{0, 1, 1, n});
+  auto count = device(std::vector<int>{3});
+  Groups g{nullptr, start, count, nullptr, nullptr};
+  cudaStream_t s{};
+  cudaGraph_t graph{};
+  cudaGraphExec_t exec{};
+  check(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+  check(cudaStreamBeginCapture(s, cudaStreamCaptureModeGlobal));
+  swiglu<F><<<dim3(3, 3), F / 2, 0, s>>>(g, x, h, 2 * F);
+  check(cudaStreamEndCapture(s, &graph));
+  check(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+  for (int i = 0; i < 3; ++i) check(cudaGraphLaunch(exec, s));
+  check(cudaStreamSynchronize(s));
+  check(cudaMemcpy(data.data(), h, data.size() * sizeof(Q8Blk), cudaMemcpyDeviceToHost));
+  for (int i = 0; i < n; ++i)
+    for (int j = 0; j < F; ++j) {
+      auto& b = data[i * (F / 64) + j / 64];
+      float expected = (i + j / 64 + 1) / ((1.f + expf(-1.f)) * 127.f);
+      if (!std::isfinite(b.d) || fabsf(expected - b.d) > 1e-6f ||
+          reinterpret_cast<const signed char*>(b.q)[j % 64] != (j % 2 ? -127 : 127))
+        throw std::runtime_error("SwiGLU row or block mismatch");
+    }
+  check(cudaGraphExecDestroy(exec));
+  check(cudaGraphDestroy(graph));
+  check(cudaStreamDestroy(s));
+  check(cudaFree(count));
+  check(cudaFree(start));
+  check(cudaFree(h));
+  check(cudaFree(x));
 }
 
 int main() {
@@ -113,6 +155,8 @@ int main() {
   check(cudaFree(marker));
   std::mt19937 rng(42);
   double error = 0;
+  for (int width : {512, 256, 128}) with_width(width, [&]<int F>() {
+  activation_graph<F>();
   for (int t : {160, 161}) {
     int tile = bytes(t) * 16;
     std::vector<Byte> w(tile * 1024);
@@ -134,16 +178,16 @@ int main() {
     check(cudaHostGetDevicePointer(&alias, host, 0));
     auto mapped = device(std::vector<unsigned long long>{
         reinterpret_cast<unsigned long long>(alias), 0});
-    error = std::max(error, gate(t, 8, rng, tile, w, dw, mapped));
+    error = std::max(error, gate<F>(t, 8, rng, tile, w, dw, mapped));
     check(cudaFree(mapped));
     check(cudaFreeHost(host));
     for (int n : {1, 2, 8, 9, 12, 15, 16, 17, 31, 32, 33, 49}) {
-      error = std::max(error, gate(t, n, rng, tile, w, dw, ptr));
-      std::vector<Q8Blk> x(n * 8);
+      error = std::max(error, gate<F>(t, n, rng, tile, w, dw, ptr));
+      std::vector<Q8Blk> x(n * (F / 64));
       for (auto &block : x) {
         for (auto &q : block.q)
           q = {U(rng()), U(rng())};
-        block.d = float(1 << (((&block - x.data()) / 8) % 4));
+        block.d = float(1 << (((&block - x.data()) / (F / 64)) % 4));
       }
       std::vector<int> dst(n);
       for (int i = 0; i < n; i++)
@@ -161,32 +205,32 @@ int main() {
       for (int kind = 0; kind < 5; ++kind) {
         check(cudaMemset(dy, 0xff, y.size() * sizeof(float)));
         if (kind == 1)
-          dispatch<true, true, 1>(t, prompt, 2, 3, dx, dy, 0, nullptr);
+          dispatch<true, true, 1, 1, false, F>(t, prompt, 2, 3, dx, dy, 0, nullptr);
         else if (kind == 2)
-          dispatch<true, true, 1, 2>(t, prompt, 2, 2, dx, dy, 0, nullptr);
+          dispatch<true, true, 1, 2, false, F>(t, prompt, 2, 2, dx, dy, 0, nullptr);
         else if (kind == 3)
-          dispatch<true, false, 1, 1, true>(t, g, 2, 1, dx, dy, 0, nullptr);
+          dispatch<true, false, 1, 1, true, F>(t, g, 2, 1, dx, dy, 0, nullptr);
         else if (kind == 4)
-          dispatch<true, true, 1, 4>(t, prompt, 2, 2, dx, dy, 0, nullptr);
+          dispatch<true, true, 1, 4, false, F>(t, prompt, 2, 2, dx, dy, 0, nullptr);
         else
-          dispatch<true, false, 1>(t, g, 2, 1, dx, dy, 0, nullptr);
+          dispatch<true, false, 1, 1, false, F>(t, g, 2, 1, dx, dy, 0, nullptr);
         check(cudaMemcpy(y.data(), dy, y.size() * sizeof(float),
                          cudaMemcpyDeviceToHost));
         for (int r = 0; r < 2048; r++)
           for (int i = 0; i < n; i++) {
             double expected = 0;
-            for (int j = 0; j < 512; j++) {
+            for (int j = 0; j < F; j++) {
               float scale;
-              int level = decode(w.data() + (r / 16 * 4 + j / 128) * tile, t,
+              int level = decode(w.data() + (r / 16 * (F / 128) + j / 128) * tile, t,
                                  r % 16, j % 128, defaults, scale);
               expected += double(level) * reinterpret_cast<const signed char *>(
-                                              x[i * 8 + j / 64].q)[j % 64];
+                                              x[i * (F / 64) + j / 64].q)[j % 64];
             }
             expected *= (1 << (i % 4));
             const bool prefill = kind == 1 || kind == 2 || kind == 4;
             float value = y[(prefill ? i : dst[i]) * 2048 + r];
             if (!std::isfinite(value))
-              return 2;
+              throw std::runtime_error("non-finite down");
             error = std::max(error, std::fabs(value - expected));
           }
       }
@@ -199,6 +243,7 @@ int main() {
     check(cudaFree(ptr));
     check(cudaFree(dw));
   }
-  std::printf("int_max_diff=%.0f\n", error);
+  std::printf("F=%d int_max_diff=%.0f\n", F, error);
+  });
   return error != 0;
 }

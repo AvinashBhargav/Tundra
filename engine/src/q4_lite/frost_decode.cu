@@ -11,7 +11,7 @@ decltype(iq_row_bytes) stock_iq_row_bytes;
 bool native_expert_supported(int g, int d, int64_t n, int64_t k) noexcept {
   if (!frost::known(g) && !frost::known(d))
     return stock_native_expert_supported(g, d, n, k);
-  return frost::pair(g, d, n, k);
+  return frost::local_pair(g, d, n, k);
 }
 size_t iq_row_bytes(int t, int64_t n) noexcept {
   if (!frost::known(t))
@@ -21,7 +21,7 @@ size_t iq_row_bytes(int t, int64_t n) noexcept {
 NativeExpertLayout native_expert_layout(int g, int d, int64_t n, int64_t k) {
   if (!frost::known(g) && !frost::known(d))
     return stock_native_expert_layout(g, d, n, k);
-  if (!frost::pair(g, d, n, k))
+  if (!frost::local_pair(g, d, n, k))
     throw std::invalid_argument("Invalid FROST expert pair");
   // The layout API has no stream to query. Staging is safe even if the
   // first layout request is inside capture on a nonblocking stream.
@@ -55,16 +55,17 @@ void native_expert_grouped(const NativeExpertLayout &l,
   frost::Groups route{ptr, start, count, dst, tok};
   auto s = static_cast<cudaStream_t>(stream);
   auto *gu = static_cast<float *>(scratch);
-  auto *h = reinterpret_cast<frost::Q8Blk *>(gu + 1024 * entries);
+  auto *h = reinterpret_cast<frost::Q8Blk *>(gu + (2 * l.n_ff) * entries);
   // Keep the K reduction order identical for one-token decode and every
   // speculative verification window. A different partial-sum order here
   // changes the next activation codes near a rounding boundary.
+  frost::with_width(l.n_ff, [&]<int F>() {
   auto launch = [&]<bool Single>() {
-    frost::dispatch<false, false, 4, 1, Single>(l.gu_type, route, groups, 1, x, gu,
+    frost::dispatch<false, false, 4, 1, Single, F>(l.gu_type, route, groups, 1, x, gu,
                                             0, s);
-    frost::swiglu<<<dim3(1, groups), 256, 0, s>>>(route, gu, h, 1024);
+    frost::swiglu<F><<<dim3(1, groups), F / 2, 0, s>>>(route, gu, h, 2 * F);
     frost::check(cudaGetLastError());
-    frost::dispatch<true, false, 1, 1, Single>(l.d_type, route, groups, 1, h, out,
+    frost::dispatch<true, false, 1, 1, Single, F>(l.d_type, route, groups, 1, h, out,
                                            l.down_off, s);
   };
   // One token routes to eight experts. A group with repeated entries
@@ -73,5 +74,6 @@ void native_expert_grouped(const NativeExpertLayout &l,
     launch.template operator()<true>();
   else
     launch.template operator()<false>();
+  });
 }
 } // namespace strata::kernels

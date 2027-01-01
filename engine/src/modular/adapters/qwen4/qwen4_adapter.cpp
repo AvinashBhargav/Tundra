@@ -221,6 +221,17 @@ std::vector<std::string> qwen4_native_args(const Qwen4Plan& p, std::vector<std::
         if (!has("--native")) put("--native", pack_model(model).string());
     } else put("--native", c.model_path);
     if (!has("--pack") && model.extension() == ".gguf") put("--pack", find_pack(model).string());
+#ifdef TUNDRA_FROST_RUNNER
+    if (c.tp_degree == 2) {
+        // Lending slots restores full GGUF blobs into half-width expert slots.
+        if (!has("--no-prefill-borrow")) a.emplace_back("--no-prefill-borrow");
+        auto chunk = std::find(a.begin(), a.end(), "--prefill");
+        if (chunk != a.end() && chunk + 1 != a.end() && chunk[1] == "auto") chunk[1] = "512";
+        put("--prefill", "512");
+        if (!c.lora_adapters.empty() || has("--lora"))
+            throw std::invalid_argument("FROST TP2 does not support adapters");
+    }
+#endif
     put("--prefill", "auto");
     [&]<class Config>(const Config& config) {
         if constexpr (requires { config.max_context; })
@@ -576,11 +587,7 @@ bool qwen4_translate_entry_args(std::span<const std::string_view> raw_args,
         auto plan = qwen4_plan(c);
         out_args = qwen4_native_args(plan, std::move(a));
 #ifdef TUNDRA_FROST_RUNNER
-        frost::split_rows = c.tp_degree == 2;
-        if (frost::split_rows)
-            std::fprintf(stderr, "Warning: current FROST --tp 2 reads weights from GPU0 over PCIe "
-                                 "(~25x slower than one GPU on RTX 3090). For two GPUs use "
-                                 "--layer-split 20 --split-device 1 instead.\n");
+        frost::tp2 = c.tp_degree == 2;
 #endif
         append_loras(out_args);
         return true;

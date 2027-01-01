@@ -1,3 +1,4 @@
+#include "../q4_lite/frost_parallel.hpp"
 #include "strata/execution/runtime_policy.hpp"
 
 // src/core/layer.cpp - the GDN layer, composed.  See the header for the operation order and its traps.
@@ -1311,7 +1312,8 @@ bool qsa_kv_rot_configured() {
 
 uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells,
                          bool external_kv_pool, bool with_page_table, bool external_idx_pool, bool with_indexer) {
-    const QsaShapes s = qsa_shapes(g);
+    QsaShapes s = qsa_shapes(g);
+    if (tundra::frost::local_attention()) s.n_head_kv = 1;
     const KvPlan p = kv_plan(s, max_cells, ring_cells, with_indexer);
     const bool slot_vmm = !external_kv_pool && g_slot_kv_elastic && !g_kv_elastic && p.mode == 0 &&
                           ring_cells <= 0 && ring_cells != strata::core::kQsaRingNoIndexer;
@@ -1359,7 +1361,8 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
                         const std::shared_ptr<SharedKvArena>& shared_arena,
                         std::shared_ptr<SharedKvBinding>* shared_binding,
                         int32_t shared_layer_idx, bool with_indexer) {
-    const QsaShapes s = qsa_shapes(g);
+    QsaShapes s = qsa_shapes(g);
+    if (tundra::frost::local_attention()) s.n_head_kv = 1;
     const KvPlan p = kv_plan(s, max_cells, ring_cells, with_indexer);
     const int64_t pages = p.pages;
     Cursor c{(uint8_t*) base};
@@ -1759,7 +1762,8 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
 }
 
 void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
-    const QsaShapes s = qsa_shapes(g);
+    QsaShapes s = qsa_shapes(g);
+    if (tundra::frost::local_attention()) s.n_head_kv = 1;
     const size_t e12_row_b = strata::kernels::e12_decode::e12_decode_shadow_row_bytes(
         strata::kernels::e12_decode::e12_decode_mode());
     cudaStream_t cs = (cudaStream_t) stream;

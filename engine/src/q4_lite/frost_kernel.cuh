@@ -85,54 +85,7 @@ static void stage() {
   });
 }
 
-// Two ranks compute disjoint output rows of each routed projection. Rank
-// zero owns the cache, input and destination. Rank one uses peer addressing
-// for these buffers. The event pair makes the fork and join graph nodes.
-struct Peer {
-  cudaStream_t stream{};
-  cudaEvent_t start{}, done{};
-  struct Select {
-    Select() { check(cudaSetDevice(1)); }
-    ~Select() { (void)cudaSetDevice(0); }
-  };
-  Peer() {
-    RelaxCapture relaxed;
-    int owner, available;
-    check(cudaGetDevice(&owner));
-    check(cudaDeviceCanAccessPeer(&available, 1, 0));
-    if (owner || !available)
-      throw std::runtime_error(
-          "FROST TP2 needs a primary CUDA0 with peer access from CUDA1");
-    check(cudaEventCreateWithFlags(&start, cudaEventDisableTiming));
-    Select rank;
-    auto rc = cudaDeviceEnablePeerAccess(0, 0);
-    if (rc == cudaErrorPeerAccessAlreadyEnabled)
-      (void)cudaGetLastError();
-    else
-      check(rc);
-    check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
-    check(cudaEventCreateWithFlags(&done, cudaEventDisableTiming));
-    std::fprintf(stderr, "FROST TP2: routed output rows split equally on CUDA0 "
-                         "and CUDA1, cache on CUDA0\n");
-  }
-  ~Peer() {
-    (void)cudaEventDestroy(start);
-    (void)cudaEventDestroy(done);
-    (void)cudaStreamDestroy(stream);
-  }
-};
-inline Peer &peer() {
-  static thread_local Peer p;
-  return p;
-}
-static void prepare() {
-  stage();
-  if (split_rows) {
-    (void)peer();
-    Peer::Select rank;
-    stage();
-  }
-}
+static void prepare() { stage(); }
 
 #define FROST_INLINE __device__ __forceinline__
 FROST_INLINE float fp(U bits) {
@@ -261,7 +214,7 @@ FROST_INLINE void add(float4 &acc, int4 v, float ds, U s) {
   float odd = Single ? 0 : __shfl_sync(~0u, ds, col + 4);
   accumulate<Single>(acc, v, even, odd, s);
 }
-template <int Bits, bool Down, bool Prefill, int Split, int J, bool Single,
+template <int Bits, bool Down, bool Prefill, int Split, int J, bool Single, int F,
           class Route>
 __global__ __launch_bounds__(128, 8) void product(Route route,
                                                   const Byte *input,
@@ -269,7 +222,7 @@ __global__ __launch_bounds__(128, 8) void product(Route route,
                                                   int row_base) {
   constexpr bool Verify = !Single && !Prefill && !Down;
   static_assert(Split == 1 || Split == 2 || Split == 4);
-  constexpr int k = Down ? 512 : 2048;
+  constexpr int k = Down ? F : 2048;
   constexpr int table = Bits == 3 ? 64 : 32;
   static_assert(J == 1 || ((J == 2 || J == 4) && Prefill && Split == 1));
   static_assert(!Single || (!Prefill && J == 1));
@@ -388,7 +341,7 @@ __global__ __launch_bounds__(128, 8) void product(Route route,
           int entry = first + 8 * j + 2 * (lane % 4) + i;
           if (Single ? (i == 0 && lane % 4 == 0) : entry < hi) {
             int dest = Down ? route.output(entry) : entry;
-            float *y = result + size_t(dest) * (Down || Prefill ? 2048 : 1024) +
+            float *y = result + size_t(dest) * (Down || Prefill ? 2048 : 2 * F) +
                        row + lane / 4;
             y[0] = i ? acc[j].y : acc[j].x;
             y[8] = i ? acc[j].w : acc[j].z;
@@ -400,19 +353,20 @@ __global__ __launch_bounds__(128, 8) void product(Route route,
 }
 
 // One warp quantizes 64 SwiGLU outputs. A group may own zero entries.
-template <class Route>
+template <int F, class Route>
 __global__ void swiglu(Route route, const float *gu, Q8Blk *h, int stride) {
   int g = blockIdx.y;
   if (g >= route.size())
     return;
+  constexpr int warps = F / 64;
   int warp = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
   int lane = threadIdx.x % 32;
-  for (int i = route.start[g] + warp / 8; i < route.start[g + 1];
+  for (int i = route.start[g] + warp / warps; i < route.start[g + 1];
        i += gridDim.x) {
-    int col = warp % 8 * 64;
+    int col = warp % warps * 64;
     const float *x = gu + size_t(i) * stride + col + lane;
-    float a = x[0] / (1.f + expf(-x[0])) * x[512];
-    float b = x[32] / (1.f + expf(-x[32])) * x[544];
+    float a = x[0] / (1.f + expf(-x[0])) * x[F];
+    float b = x[32] / (1.f + expf(-x[32])) * x[32 + F];
     float peak = fmaxf(fabsf(a), fabsf(b));
 #pragma unroll
     for (int j = 16; j; j >>= 1)
@@ -420,7 +374,7 @@ __global__ void swiglu(Route route, const float *gu, Q8Blk *h, int stride) {
     float d = peak / 127.f, inv = d > 0 ? 1.f / d : 0;
     int qa = max(-127, min(127, __float2int_rn(a * inv)));
     int qb = max(-127, min(127, __float2int_rn(b * inv)));
-    Q8Blk &v = h[i * 8 + warp % 8];
+    Q8Blk &v = h[i * warps + warp % warps];
     auto *codes = reinterpret_cast<signed char *>(v.q);
     codes[lane] = qa;
     codes[lane + 32] = qb;
@@ -433,36 +387,32 @@ __global__ void swiglu(Route route, const float *gu, Q8Blk *h, int stride) {
 }
 #undef FROST_INLINE
 
-template <bool Down, bool Prefill, int Split, int J = 1, bool Single = false,
+template <bool Down, bool Prefill, int Split, int J = 1, bool Single = false, int F = 512,
           class Route>
 void dispatch(int type, Route route, int groups, int batches, const void *x,
               float *y, int off, cudaStream_t stream) {
-  int rows = Down ? 2048 : 1024;
-  int width = split_rows ? rows / 2 : rows;
+  static_assert(F == 512 || F == 256 || F == 128);
+  constexpr int width = Down ? 2048 : 2 * F;
   dim3 grid(width / 64 * Split, Prefill ? batches : groups,
             Prefill ? groups : batches);
   auto launch = [&](cudaStream_t s, int first) {
     if (type == 160)
-      product<3, Down, Prefill, Split, J, Single><<<grid, 128, 0, s>>>(
+      product<3, Down, Prefill, Split, J, Single, F><<<grid, 128, 0, s>>>(
           route, static_cast<const Byte *>(x), y, off, first);
     else
-      product<4, Down, Prefill, Split, J, Single><<<grid, 128, 0, s>>>(
+      product<4, Down, Prefill, Split, J, Single, F><<<grid, 128, 0, s>>>(
           route, static_cast<const Byte *>(x), y, off, first);
     check(cudaGetLastError());
   };
-  if (!split_rows) {
-    launch(stream, 0);
-    return;
-  }
-  auto &p = peer();
-  check(cudaEventRecord(p.start, stream));
-  {
-    Peer::Select rank;
-    check(cudaStreamWaitEvent(p.stream, p.start, 0));
-    launch(p.stream, width);
-    check(cudaEventRecord(p.done, p.stream));
-  }
   launch(stream, 0);
-  check(cudaStreamWaitEvent(stream, p.done, 0));
+}
+
+template<class Fn> void with_width(int f, Fn fn) {
+  switch (f) {
+  case 512: return fn.template operator()<512>();
+  case 256: return fn.template operator()<256>();
+  case 128: return fn.template operator()<128>();
+  default: throw std::invalid_argument("FROST rank width");
+  }
 }
 } // namespace tundra::frost

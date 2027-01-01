@@ -30,7 +30,7 @@ public:
     bool distributed() const { return bool(tp_); }
     void bind_projections(const NativeDense& dense) { dense_ = &dense; }
     const NativeDense* projections() const { return dense_; }
-    void project(const void* x, float* y, int count, void* stream) const;
+    void project(const void* x, float* y, int count, void* stream, bool candidates=false) const;
     void unload();
     /// Moves the loaded weights from VRAM to mapped pinned host memory (a card too short for it: every logits row then reads them over PCIe).  False: not loaded, already
     /// on the host, or a repacked layout that stays in VRAM.

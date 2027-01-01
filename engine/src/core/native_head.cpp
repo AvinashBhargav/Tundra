@@ -1,3 +1,4 @@
+#include "../q4_lite/frost_parallel.hpp"
 #include "strata/core/native_head.hpp"
 #ifdef STRATA_RTX30_CUDA
 #include "tundra/comm/projection.hpp"
@@ -170,7 +171,8 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         int dev0 = -1;
         if (cudaGetDevice(&dev0) != cudaSuccess) { (void) cudaGetLastError(); dev0 = -1; }
         const bool ask_host = std::getenv("STRATA_HEAD_HOST") != nullptr;
-        if (mixed_pair) {
+        const bool frost_tp = tundra::frost::tp2 && !tundra::frost::option("TUNDRA_TP_VIRTUAL");
+        if (mixed_pair || frost_tp) {
 #ifdef STRATA_RTX30_CUDA
             if (ask_host || peer_device >= 0 || strata::kernels::native_q6_k_packed_enabled() ||
                 strata::core::env_flag_is_exact_1(std::getenv("STRATA_Q8_SM60")))
@@ -179,9 +181,11 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
             if (tundra::gpu_plugins::global_lora_bank().has_head())
                 throw std::invalid_argument("mixed replica pair cannot split an output LoRA");
 #endif
+            if (frost_tp && n_out % 128)
+                throw std::invalid_argument("TP vocabulary must be a multiple of 128");
             auto tp = std::make_shared<tundra::comm::Projection>();
             tp->init(n_in, n_out, tensor->type, bytes / n_out, strata::kernels::kVerifyMaxT,
-                     gguf.tensor_data(*tensor), true);
+                     gguf.tensor_data(*tensor), true, frost_tp);
             tp_ = std::move(tp);
 #else
             throw std::invalid_argument("mixed replica pair requires the Ampere CUDA runner");
@@ -289,7 +293,7 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         cudaError_t status = ask_host ? cudaErrorMemoryAllocation : cudaMalloc(&weights, bytes);
         bool discrete = false;
         { int d = 0; cudaDeviceProp pr{}; if (cudaGetDevice(&d) == cudaSuccess && cudaGetDeviceProperties(&pr, d) == cudaSuccess) discrete = strata::spill_allowed(strata::kSpillMetalBuild, pr.integrated != 0); else (void) cudaGetLastError(); }
-        if (status != cudaSuccess && discrete && std::getenv("STRATA_HEAD_HOST_OFF") == nullptr && !strata::kernels::native_q6_k_packed_enabled()) {
+        if (status != cudaSuccess && !frost_tp && discrete && std::getenv("STRATA_HEAD_HOST_OFF") == nullptr && !strata::kernels::native_q6_k_packed_enabled()) {
             (void) cudaGetLastError();
             void* hp = nullptr;
             void* dp = nullptr;
@@ -318,6 +322,20 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
             err = std::string("native head upload: ") + cudaGetErrorString(status);
             return false;
         }
+#ifdef STRATA_RTX30_CUDA
+        if (frost_tp) {
+            for (int i = 0; i < 2; ++i) {
+                cudaPointerAttributes attr{};
+                const auto ptr = i ? tp_->part[i].weights : weights;
+                if (cudaPointerGetAttributes(&attr, ptr) != cudaSuccess ||
+                    attr.type != cudaMemoryTypeDevice || attr.device != i) {
+                    cudaFree(weights);
+                    cudaFree(scratch);
+                    throw std::runtime_error("nonlocal TP vocabulary weights");
+                }
+            }
+        }
+#endif
         weights_ = weights;
         host_ = host;
         { int d = -1; if (cudaGetDevice(&d) == cudaSuccess) device_ = d; }
@@ -393,8 +411,16 @@ bool NativeHead::to_host(std::string& err) {
     return true;
 }
 
-void NativeHead::project(const void* x, float* y, int count, void* stream) const {
+void NativeHead::project(const void* x, float* y, int count, void* stream, bool candidates) const {
 #ifdef STRATA_RTX30_CUDA
+    // The head loads before the cache and cannot issue its own peer probe.
+    if (auto* group = tundra::frost::active) {
+        if (candidates) {
+            group->candidates(weights_,tp_->part[1].weights,type_,n_out_,x,y,count,stream);
+            return;
+        }
+        tp_->part[1].link.direct = group->peer_enabled();
+    }
     tp_->run(weights_, x, y, count, static_cast<cudaStream_t>(stream));
 #else
     throw std::logic_error("distributed projection requires CUDA");

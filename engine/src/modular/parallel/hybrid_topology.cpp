@@ -51,16 +51,6 @@ RankGroup Topology::ep_group(int r) const {
     return group;
 }
 
-ShardPlan ShardPlan::make(int type, size_t rows, size_t cols, Axis axis, int rank, int ranks) {
-    const bool columns = axis == Axis::ColumnParallel;
-    const bool small = type==2 || type==3 || type==6 || type==7 || type==8 || type==20 || type==39;
-    const size_t block = type==0 || type==1 || type==30 ? 1 : small ? 32 : type==40 ? 64 : 256;
-    const size_t stride = row_bytes(type,cols);
-    if (!rows || !cols || rows>std::numeric_limits<size_t>::max()/stride)
-        throw std::invalid_argument("invalid tensor shape");
-    auto part = columns ? split(rows,rank,ranks) : split(cols,rank,ranks,block);
-    return {axis,part,columns ? part.count*stride : rows*row_bytes(type,part.count)};
-}
 ExpertMap expert_map(const int* owners, const int* slots, int experts) {
     if (experts<1 || !owners) throw std::invalid_argument("empty split ownership");
     ExpertMap result;

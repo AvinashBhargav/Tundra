@@ -1,3 +1,4 @@
+#include "../q4_lite/frost_parallel.hpp"
 #include "../prefill/terminal.hpp"
 #include "strata/core/dispatch_stats.hpp"
 #include <fstream>
@@ -866,7 +867,7 @@ inline double cpu_share_env() {   // -1: measured
     const double v = cpu_share_explicit();
     return v == -2.0 ? (g_share_default ? (g_share_fixed >= 0.0 ? g_share_fixed : -1.0) : 0.0) : v;
 }
-inline bool cpu_share_on() { return cpu_share_env() != 0.0; }
+inline bool cpu_share_on() { return !tundra::frost::active && cpu_share_env() != 0.0; }
 // STRATA_PF_PEER_CPU=1 (opt-in): the share also runs beside a peer GPU (--peer-device), which it otherwise leaves off.  It
 // takes only experts that neither card computes, and its rows go before the peer's block, so the peer's stays the tail
 // its combine reads from (back_at); the staged chunks then go up to cpu_share_max()'s 3072 tokens, not the default
@@ -7038,7 +7039,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                        ld_y);
                     pt.mark(kPfGdnOut, cs);
                     if (!kva_state_only) {   // KVA: the out projection feeds only the residual write and the MoE half
-                        if (!native_proj(m.gemm, wo, m.y_h, m.bo, T, v.name("ssm_out.weight"), err, 0, ld_y, gdn_y_bf16 ? m.y_h : nullptr)) return false;
+                        if (auto* tp=tundra::frost::active; tp && tp->mixer)
+                            tp->project(l,T,m.y_h,ld_y,gdn_y_bf16,m.bo,m.cs,true);
+                        else if (!native_proj(m.gemm, wo, m.y_h, m.bo, T, v.name("ssm_out.weight"), err, 0, ld_y, gdn_y_bf16 ? m.y_h : nullptr)) return false;
 #ifdef STRATA_WITH_LOOP
                         if (loop_on) strata::kernels::loop_lora_add_f16(m.y_h, (int) (ld_y ? ld_y : ZV), m.bo, (int) N, pass, l, strata::kernels::LoopTarget::kGdnOut, (int) T, m.cs);
 #endif
@@ -7195,7 +7198,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #endif
                     const bool host_by_dma = core::kv_host_dma_use(kv_host_dma, staged, m.stage.present());
                     const strata::kernels::KvHostPools* host_w = host_by_dma ? nullptr : &st.host;
-                    if (st.kv_hybrid) {   // K8V4: K INT8 unrotated, V rotated Q4_0 (only V and the output rotate)
+                    if (auto* tp=tundra::frost::active; tp && tp->mixer) {
+                        if (st.kv_mode!=0 || !st.kv_int8 || st.kv_rot || st.shared_kv) {
+                            err="TP prompt attention needs linear, resident INT8 KV";
+                            return false;
+                        }
+                        tp->append(l,T,st,m.Kc,kv_cat_done?m.Kc+kKvW:m.Vc,kv_cat_done?2*kKvW:kKvW,m.steps_dev,m.cs);
+                    } else if (st.kv_hybrid) {   // K8V4: K INT8 unrotated, V rotated Q4_0 (only V and the output rotate)
                         // streamed: each half writes its part of the host copy and of the staging pool
                         strata::kernels::fwht256_inplace_cuda(m.Vc, T * 2, m.cs);
                         const strata::kernels::KvHostPools hk = strata::kernels::kv_hybrid_k_half(st.host),
@@ -7558,6 +7567,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             }
                         }
                     }
+                    if (auto* tp=tundra::frost::active; tp && tp->mixer) {
+                        tp->attend(l,T,st,m.q,m.Qf,m.sel_ids,m.steps_dev,m.cap,m.bo,m.cs,true);
+                    } else {
                     const strata::kernels::QsaAttnPools pools = staged ? pools_of(m.stage, m.ident_table, st.storage)
                                                                        : core::qsa_attn_pools(st);
                     pt.mark(kPfQsaAttn, cs);
@@ -7659,6 +7671,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         }
                     }
 #endif
+                    }
                     ++qsa_index;
                     if (!kv_prefetch_after(l + 1, qsa_index)) return false;
                 } else {
@@ -7761,6 +7774,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         }
                     }
                     // the shared expert and its scalar gate
+                    if (auto* tp = tundra::frost::active) {
+                        if (!wgi->data || !need_mixed_f32) {
+                            err = "FROST TP2 expects a shared gate and FP32 mixer output";
+                            return false;
+                        }
+                        tp->ffn(l,T,m.mixed,m.ids,m.w,static_cast<const uint16_t*>(wgi->data),
+                                m.bo,m.cs,true);
+                    } else {
                     // Run m.sg first while m.mixed_bf is still warm in L2 from gr_upmix + router (bit-exact reorder).
                     auto shared_expert = [&]() -> bool {
                         if (wgi->kind != core::WeightKind::Bf16InF32) { err = "prefill: shared gate is not BF16"; return false; }
@@ -10562,6 +10583,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     moe_combine_deferred = combine_deferred;
                     moe_combine_dm16 = dm16_used;
 #endif
+                    }
                 }
 #ifdef STRATA_WITH_LOOP
                 if (loop_on && strata::kernels::loop_adapter().dual_coda)   // strata_dual_coda_loop_v1: the block's LoRA on its HC-mixed input, added to its output
@@ -14292,9 +14314,9 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
         return non_res * 100 >= total * 55 && spilled_bytes >= (4000ULL << 20);
     };
 #ifdef STRATA_WITH_LOOP
-    if (hand_in_ == nullptr && impl_ && !strata::kernels::loop_adapter().loaded() &&
+    if (!tundra::frost::active && hand_in_ == nullptr && impl_ && !strata::kernels::loop_adapter().loaded() &&
 #else
-    if (hand_in_ == nullptr && impl_ &&
+    if (!tundra::frost::active && hand_in_ == nullptr && impl_ &&
 #endif
 #ifdef TUNDRA_WITH_LORA
         !tundra::gpu_plugins::global_lora_bank().any_moe_exps() &&

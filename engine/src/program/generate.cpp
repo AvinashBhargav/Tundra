@@ -1,3 +1,6 @@
+#ifdef TUNDRA_FROST_RUNNER
+#include "../q4_lite/frost_parallel.hpp"
+#endif
 #include "../prefill/terminal.hpp"
 #include "../../include/strata/platform/product.hpp"   // the product name and release number --version prints
 #include "strata/artifact/pack_file.hpp"
@@ -12774,6 +12777,18 @@ int main(int argc, char** argv) {
     }
 #endif
     strata::core::ExpertCache xcache;
+#ifdef TUNDRA_FROST_RUNNER
+    std::unique_ptr<tundra::frost::Parallel> tensor_group;
+    if (tundra::frost::tp2) {
+        if (g.n_layers != 40 || g.n_expert != 256 || g.n_ff != 512 || o.native_preset.empty() ||
+            (o.expert_cache > 0 && o.expert_cache != 10240) || o.batch > 1) {
+            std::fprintf(stderr, "FROST TP2 requires a full 40x256 cache and single-slot execution\n");
+            return 2;
+        }
+        o.no_prefill_borrow = true;
+        o.expert_cache = 10240;
+    }
+#endif
     // THE HEAD BEFORE THE CACHE: the native head and the logits are allocated above, before the expert arena (#620)
     const bool auto_cache = o.expert_cache < 0;
     // #8724: set where an integrated GPU's auto cache is sized from the RAM the OS has left (HIP, not Windows).  The native-pack
@@ -13649,6 +13664,19 @@ int main(int argc, char** argv) {
         // page back while the verify graph spun on a host flag never finished.  So the slots are zeroed and the
         // free figure read again; while it is short of the reserve the cache is reopened smaller.
         // STRATA_TEST_CACHE_FAIL=N: the first N opens fail as an out-of-commit cudaMalloc does (tests the retry)
+#ifdef TUNDRA_FROST_RUNNER
+        if (tundra::frost::tp2) {
+            sized_slots.clear();
+            const auto& lay = strata::kernels::cpu::expert_layout();
+            for (int l=0;l<40;++l) {
+                const auto& fmt=lay.fmt.at(l);
+                if (!tundra::frost::pair(fmt.gu_type,fmt.d_type,fmt.n_embd,fmt.n_ff)) return 2;
+                sized_slots.insert(sized_slots.end(),256,fmt.bytes/2);
+            }
+            o.expert_cache=10240;
+            o.expert_cache_per_layer=false;
+        }
+#endif
         int fake_fails = ::strata::program::RuntimeConfig::value("STRATA_TEST_CACHE_FAIL") ? std::atoi(::strata::program::RuntimeConfig::value("STRATA_TEST_CACHE_FAIL")) : 0;
         int failed = 0;
         int zero_reads = 0;
@@ -13780,7 +13808,11 @@ int main(int argc, char** argv) {
     }
     bool remote_any = false;
     for (int r = 0; r < 3; ++r) if (o.expert_cache_remote[(size_t) r] > 0) remote_any = true;
-    const bool unified_fill = unified_startup_ok && srcp == &src && src.unbuffered() &&
+    const bool unified_fill =
+#ifdef TUNDRA_FROST_RUNNER
+                              !tundra::frost::tp2 &&
+#endif
+                              unified_startup_ok && srcp == &src && src.unbuffered() &&
                               src.layer_regions_supported() && !per_layer && !nib::any_on() &&
                               o.resident_cpu_experts && !multi_gpu && stages.empty() && !remote_any &&
                               !profile.empty();
@@ -13799,6 +13831,18 @@ int main(int argc, char** argv) {
                      o.expert_cache_per_layer ? "per-layer " : "",
                      (long long) xcache.slots(), profile.size());
     }
+#ifdef TUNDRA_FROST_RUNNER
+    if (tundra::frost::tp2) {
+        try {
+            tensor_group=tundra::frost::load_parallel(o.native_preset,xcache,o.max_context);
+            tundra::frost::active=tensor_group.get();
+            prefilled=xcache.resident();
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "FROST TP2: %s\n", e.what());
+            return 2;
+        }
+    } else
+#endif
     if (!profile.empty() && srcp != nullptr) {
         // #369 (dag08): per layer, a full layer skips only its own pairs - each layer takes its hottest experts until
         // its range is full (one full layer used to end the whole fill, leaving most layers empty)

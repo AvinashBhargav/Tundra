@@ -34,19 +34,22 @@ void frost_prompt(const B &b, const NativeGeom &g, int experts, int64_t n,
   route.start = static_cast<const int *>(scratch) + experts + b.e0;
   route.tok = src;
   auto s = static_cast<cudaStream_t>(stream);
+  if (!g.gu_row || g.up_off % g.gu_row)
+    throw std::invalid_argument("invalid FROST prompt layout");
+  frost::with_width(g.up_off / g.gu_row, [&]<int F>() {
   auto launch = [&]<int J>() {
     constexpr int rows = J * 8;
     // A few experts can receive most of a prompt. Give those groups
     // more concurrent tiles without launching a full grid per token.
     const int batches =
         std::min<int64_t>(64, (J >= 2 ? 4 : 1) * (1 + n / (rows * experts)));
-    // Use the first 1024 floats of each output row until H is quantized.
-    frost::dispatch<false, true, 1, J>(g.gu_type, route, route.count, batches, xa,
+    // Use the first 2*F floats of each output row until H is quantized.
+    frost::dispatch<false, true, 1, J, false, F>(g.gu_type, route, route.count, batches, xa,
                                    dm, 0, s);
-    frost::swiglu<<<dim3(std::min<int64_t>(128, 1 + n / experts), route.count), 256,
+    frost::swiglu<F><<<dim3(std::min<int64_t>(128, 1 + n / experts), route.count), F / 2,
                 0, s>>>(route, dm, static_cast<frost::Q8Blk *>(ha), 2048);
     frost::check(cudaGetLastError());
-    frost::dispatch<true, true, 1, J>(g.d_type, route, route.count, batches, ha, dm,
+    frost::dispatch<true, true, 1, J, false, F>(g.d_type, route, route.count, batches, ha, dm,
                                   g.down_off, s);
   };
   if (n >= 24LL * experts)
@@ -55,6 +58,7 @@ void frost_prompt(const B &b, const NativeGeom &g, int experts, int64_t n,
     launch.template operator()<2>();
   else
     launch.template operator()<1>();
+  });
 }
 void experts_native(const Batch &b, const NativeGeom &g, int e, int64_t n,
                     const void *scratch, const void *x, const int *src, void *h,
