@@ -6,7 +6,7 @@
     bool peer_head=false,gathered=false;
     bool replicas=option("TUNDRA_TP_VERIFY_REPLICAS");
     Local ctx[2];
-    cudaEvent_t ready{};
+    cudaEvent_t ready{},peer_window_done{};
     cudaGraph_t pending{};
     cudaGraphExec_t exec[MaxT+1]{};
     Buffer<unsigned long long> times;
@@ -23,6 +23,11 @@
         Restore restore;
         check(cudaSetDevice(0),"init root");
         check(cudaEventCreateWithFlags(&ready,cudaEventDisableTiming),"window ready");
+        if(!oracle) {
+            check(cudaSetDevice(devices[1]),"window event device");
+            check(cudaEventCreateWithFlags(&peer_window_done,cudaEventDisableTiming),"window completion");
+            check(cudaSetDevice(0),"window root");
+        }
         if(option("TUNDRA_TP_PROFILE")) times.alloc(164+8*Layers+1);
         for(int i=0;i<2;++i) ctx[i].prepare(i,devices[i],mixer?4096:8192,mt,ss,wt,shape);
         max_rows=mt;
@@ -165,6 +170,12 @@
                 copy_from_mapped(win.inject,ctx[0].inj.ptr+MaxT*4,n*4,cs);
             }
             stamp(161,cs);
+            // The last reduction only publishes the FFN result. Rank 1
+            // still has to normalize it and quantize the head input. A
+            // fork in the root graph does not order these two graph execs,
+            // even when the same peer stream was used for both captures.
+            if(split) check(cudaStreamWaitEvent(cs,peer_window_done,cudaEventWaitExternal),
+                            "wait for peer head input");
             if(bus) {
                 layers=bus->counts();
                 reductions=int(layers.reductions-start.reductions);
@@ -216,6 +227,7 @@
         fork(static_cast<cudaStream_t>(stream));
         check(cudaSetDevice(1),"launch rank 1");
         check(cudaGraphLaunch(exec[n],peer.stream),"rank 1 replay");
+        check(cudaEventRecord(peer_window_done,peer.stream),"publish peer head input");
     }
     void keep(const int* count,const int* mapped,void* stream) override {
         Restore restore;

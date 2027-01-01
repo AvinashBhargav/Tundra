@@ -430,6 +430,7 @@ struct Native final : Parallel, Recurrent {
         cudaSetDevice(devices[1]);
         for(auto g:exec) if(g) cudaGraphExecDestroy(g);
         if(pending) cudaGraphDestroy(pending);
+        if(peer_window_done) cudaEventDestroy(peer_window_done);
         if(ready) cudaEventDestroy(ready);
         ranks[1].reset();
         second.reset();
