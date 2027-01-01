@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "strata/tp/comm.hpp"
+#include "tundra/parallel/transport.hpp"
+#include <cstdlib>
 namespace strata::tp {
 static __global__ void posted_probe(Word* remote, Word value) {
     *reinterpret_cast<volatile Word*>(remote) = value;
@@ -16,6 +18,7 @@ bool connect(int ranks, Word* const* scratch) {
 
 bool connect_devices(int ranks, const int* devices, Word* const* scratch) {
     Restore restore;
+    if (auto* off=std::getenv("TUNDRA_MGPU_FORCE_HOST"); ranks>1 && off && std::atoi(off)) return false;
     if (!devices || !scratch || (ranks != 1 && ranks != 2 && ranks != 4)) return false;
     for (int i = 0; i < ranks; ++i) for (int j = 0; j < ranks; ++j) if (i != j) {
         const int a=devices[i], b=devices[j];
@@ -109,8 +112,8 @@ void all_gather(int ranks, void* const* data, size_t bytes, cudaStream_t* stream
         for (int k=1; k<ranks; ++k) {
             int src=(r+k)%ranks;
             check(cudaStreamWaitEvent(streams[r],ready[src],0),"TP wait shard");
-            check(cudaMemcpyPeerAsync(static_cast<char*>(data[r])+src*bytes,devices[r],
-                static_cast<char*>(data[src])+src*bytes,devices[src],bytes,streams[r]),"TP gather");
+            check(cudaMemcpyAsync(static_cast<char*>(data[r])+src*bytes,
+                static_cast<char*>(data[src])+src*bytes,bytes,cudaMemcpyDeviceToDevice,streams[r]),"TP gather");
         }
     }
     // All readers must be done before a source can overwrite its local shard.
@@ -125,3 +128,85 @@ void all_gather(int ranks, void* const* data, size_t bytes, cudaStream_t* stream
     }
 }
 } // namespace strata::tp
+
+namespace tundra::mgpu {
+using strata::tp::Word;
+using strata::tp::check;
+
+static __global__ void write_pattern(Word* target, Word magic) {
+    reinterpret_cast<volatile Word*>(target)[threadIdx.x] = magic ^ threadIdx.x;
+    __threadfence_system();
+}
+
+Probe probe(int ranks, const int* devices, TransportConfig config) {
+    if (!devices || ranks < 2 || ranks > 4) throw std::invalid_argument("invalid device group");
+    strata::tp::Restore restore;
+    const char* env = std::getenv("TUNDRA_MGPU_FORCE_HOST");
+    const bool off = (env && std::atoi(env)) || config.force_p2p_off ||
+                     config.policy == BackendPolicy::MappedHostSpin ||
+                     config.policy == BackendPolicy::HostStagedDma;
+    Probe result{};
+    result.spin = config.allow_spin_kernels && config.policy != BackendPolicy::HostStagedDma;
+    for (int i = 0; i < ranks; ++i) {
+        for (int j = 0; j < i; ++j)
+            if (devices[i] == devices[j]) throw std::invalid_argument("duplicate GPU");
+        cudaDeviceProp prop{};
+        check(cudaGetDeviceProperties(&prop,devices[i]),"transport device");
+        if (prop.kernelExecTimeoutEnabled || !prop.unifiedAddressing) result.spin = false;
+#ifdef _WIN32
+        if (!prop.tccDriver) result.spin = false;
+#endif
+    }
+    if (off) return result;
+    // Always verify the mapping in this process, including already-enabled links.
+    struct Scratch {
+        int device{};
+        Word* ptr{};
+        ~Scratch() { if (ptr) { cudaSetDevice(device); cudaFree(ptr); } }
+    } tmp[4];
+    Word host[256]{};
+    for (int i = 0; i < ranks; ++i) {
+        check(cudaSetDevice(tmp[i].device = devices[i]),"probe device");
+        check(cudaMalloc(&tmp[i].ptr,sizeof(host)),"probe buffer");
+    }
+    auto direction = [&](int i, int j) {
+        int a = devices[i], b = devices[j], can = 0;
+        ++result.peer_calls;
+        if (cudaDeviceCanAccessPeer(&can,a,b) != cudaSuccess || !can) return false;
+        check(cudaSetDevice(a),"probe source");
+        ++result.peer_calls;
+        const auto rc = cudaDeviceEnablePeerAccess(b,0);
+        if (rc == cudaErrorPeerAccessAlreadyEnabled) cudaGetLastError();
+        else if (rc != cudaSuccess) return false;
+        const Word magic = 0x69e8f20a44bb0000ULL | (i << 8) | j;
+        for (int k=0;k<256;++k) host[k]=magic^k;
+        check(cudaMemcpy(tmp[i].ptr,host,sizeof(host),cudaMemcpyHostToDevice),"seed");
+        ++result.peer_calls;
+        if (cudaMemcpyPeer(tmp[j].ptr,b,tmp[i].ptr,a,sizeof(host)) != cudaSuccess) return false;
+        for (int threads : {0,1,256}) {
+            const Word value = magic ^ (Word(threads)<<32);
+            if (threads) {
+                check(cudaSetDevice(a),"posted source");
+                write_pattern<<<1,threads>>>(tmp[j].ptr,value);
+                if (cudaDeviceSynchronize() != cudaSuccess) return false;
+            }
+            check(cudaSetDevice(b),"readback");
+            int n = threads ? threads : 256;
+            if (cudaMemcpy(host,tmp[j].ptr,n*sizeof(Word),cudaMemcpyDeviceToHost)!=cudaSuccess)
+                return false;
+            for (int k=0;k<n;++k) if (host[k]!=(value^k)) return false;
+        }
+        return true;
+    };
+    for (int i=0;i<ranks;++i) for (int j=0;j<ranks;++j) if (i!=j) {
+        if (!direction(i,j)) {
+            (void)cudaGetLastError();
+            result.spin = false;
+            return result;
+        }
+        ++result.verified;
+    }
+    result.peer = true;
+    return result;
+}
+} // namespace tundra::mgpu

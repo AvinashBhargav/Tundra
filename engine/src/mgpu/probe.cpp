@@ -371,6 +371,14 @@ void probe_pair(PairCtx& c) {
     fji = Link();
     fij.path = fji.path = Path::HostStaged;
 
+    if (env_on("TUNDRA_MGPU_FORCE_HOST")) {
+        fij.why = fji.why = "peer access disabled by TUNDRA_MGPU_FORCE_HOST";
+        if (o.measure) {
+            fij.gbps_staged = staged_gbps(di.ordinal, dj.ordinal, o.bw_bytes, o.reps);
+            fji.gbps_staged = staged_gbps(dj.ordinal, di.ordinal, o.bw_bytes, o.reps);
+        }
+        return;
+    }
     int ca = 0, cb = 0;
     if (cudaDeviceCanAccessPeer(&ca, di.ordinal, dj.ordinal) != cudaSuccess) { ca = 0; (void) cudaGetLastError(); }
     if (cudaDeviceCanAccessPeer(&cb, dj.ordinal, di.ordinal) != cudaSuccess) { cb = 0; (void) cudaGetLastError(); }

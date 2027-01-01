@@ -22,7 +22,7 @@ find_package(CUDAToolkit REQUIRED)
 get_filename_component(_engine "${CMAKE_CURRENT_SOURCE_DIR}/../../.." ABSOLUTE)
 set(_tp "${_engine}/src/tp")
 add_library(tundra_parallel STATIC
-  parallel_engine.cpp hybrid_topology.cpp ep_dispatch.cu
+  parallel_engine.cpp hybrid_topology.cpp transport.cu ep_dispatch.cu
   ${_tp}/comm.cu ${_tp}/split_kv.cu ${_tp}/sharded_head.cu ${_tp}/head_cert.cu
   ${_tp}/cvec_tp.cu ${_tp}/shard_loader.cpp ${_tp}/hybrid_moe.cpp
   ${_tp}/config.cpp ${_tp}/adaptive_draft.cpp ${_tp}/superblock_prefill.cpp)
@@ -63,5 +63,16 @@ if(STRATA_BUILD_TESTS)
     add_test(NAME parallel_engine_${n} COMMAND parallel_engine_test ${n})
     set_tests_properties(parallel_engine_${n} PROPERTIES SKIP_RETURN_CODE 77 LABELS "modular;gpu;cuda;sm86"
                          RESOURCE_LOCK parallel_gpus TIMEOUT 120)
+  endforeach()
+endif()
+
+if(STRATA_BUILD_TESTS)
+  add_executable(tundra_mgpu_transport_test "${_engine}/tests/modular/mgpu_transport_test.cu")
+  target_link_libraries(tundra_mgpu_transport_test PRIVATE tundra_parallel)
+  _parallel_cuda(tundra_mgpu_transport_test)
+  foreach(n 2 4)
+    add_test(NAME mgpu_transport_${n} COMMAND tundra_mgpu_transport_test ${n})
+    set_tests_properties(mgpu_transport_${n} PROPERTIES SKIP_RETURN_CODE 77 LABELS "modular;gpu;cuda;sm86"
+                         RESOURCE_LOCK parallel_gpus TIMEOUT 180)
   endforeach()
 endif()

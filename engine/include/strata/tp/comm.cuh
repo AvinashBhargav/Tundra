@@ -281,14 +281,13 @@ inline void broadcast_stripe(Stripes<R> dst, int rank, int vectors, cudaStream_t
     const size_t end=size_t(vectors)*rank/(R-1);
     if (end==first) return;
     const size_t bytes=(end-first)*sizeof(uint4);
-    const int device=stream_device(stream);
-    check(cudaMemcpyPeerAsync(dst.packet[rank]+first,device,dst.packet[0]+first,
-                              allocation_device(dst.packet[0]),bytes,stream),
+    check(cudaMemcpyAsync(dst.packet[rank]+first,dst.packet[0]+first,
+                          bytes,cudaMemcpyDeviceToDevice,stream),
           "TP packet stripe");
     for (int hop=1;hop<R-1;++hop) {
         const int to=1+(rank-1+hop)%(R-1);
-        check(cudaMemcpyPeerAsync(dst.packet[to]+first,allocation_device(dst.packet[to]),
-                                  dst.packet[rank]+first,device,bytes,stream),
+        check(cudaMemcpyAsync(dst.packet[to]+first,dst.packet[rank]+first,
+                              bytes,cudaMemcpyDeviceToDevice,stream),
               "TP packet relay");
     }
 }
@@ -301,11 +300,10 @@ inline void scatter_float_stripes(Stripes<R> dst, int rank, const float2* values
     static_assert(R==2 || R==4);
     if (rank<0 || rank>=R || !values || shard<=0) throw std::invalid_argument("TP shard geometry");
     const size_t bytes=size_t(shard)*sizeof(float2);
-    const int device=stream_device(stream);
     for (int hop=1;hop<R;++hop) {
         const int to=rank^hop;
         auto* out=static_cast<float2*>(dst.partial[to])+size_t(rank)*shard;
-        check(cudaMemcpyPeerAsync(out,allocation_device(out),values+size_t(to)*shard,device,bytes,stream),
+        check(cudaMemcpyAsync(out,values+size_t(to)*shard,bytes,cudaMemcpyDeviceToDevice,stream),
               "TP reduce stripe");
     }
     const auto offset=size_t(rank)*shard;
@@ -519,8 +517,8 @@ inline void prefill(Dma* p, int count) {
         pack<<<grid, threads, 0, p[g].stream>>>(p[g], pairs);
         for (int k = 1; k < R; ++k) {
             int dst = (g + k) % R;
-            check(cudaMemcpyPeerAsync(p[dst].recv + g * shard, devices[dst], p[g].send + dst * shard,
-                                      devices[g], bytes, p[g].stream), "scatter");
+            check(cudaMemcpyAsync(p[dst].recv + g * shard, p[g].send + dst * shard,
+                                      bytes, cudaMemcpyDeviceToDevice, p[g].stream), "scatter");
         }
         check(cudaEventRecord(p[g].sent, p[g].stream), "sent");
     }
@@ -531,8 +529,8 @@ inline void prefill(Dma* p, int count) {
         reduce<R><<<(shard + threads - 1) / threads, threads, 0, p[g].stream>>>(p[g], g, shard);
         for (int k = 1; k < R; ++k) {
             int dst = (g + k) % R;
-            check(cudaMemcpyPeerAsync(p[dst].out + g * shard, devices[dst], p[g].out + g * shard,
-                                      devices[g], bytes, p[g].stream), "gather");
+            check(cudaMemcpyAsync(p[dst].out + g * shard, p[g].out + g * shard,
+                                      bytes, cudaMemcpyDeviceToDevice, p[g].stream), "gather");
         }
         check(cudaEventRecord(p[g].gathered, p[g].stream), "gathered");
     }
