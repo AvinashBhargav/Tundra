@@ -110,7 +110,10 @@ constexpr bool default_share_has_work(int64_t resident_slots, int64_t total_pair
 // `later_stages`: the layer split's stages after the first (0: no split); `multi_gpu`: a layer split across devices; `env`: STRATA_SPLIT_CPU_SHARE as read (-1 unset, 0 off, 1 on).
 // One card as before; exactly one later stage (two cards) by the switch's default on a CUDA build (not measured on HIP or SYCL); three and four cards, and the helper caches, are not measured and stay off.
 inline constexpr bool kSplitShareDefault = true;
-constexpr bool default_share_layout(int later_stages, bool multi_gpu, int env, bool cuda = true) {
+constexpr bool default_share_layout(int later_stages, bool multi_gpu, int env, bool cuda = true, bool frost_remote = false) {
+    // EP and peer slots are absent from the local count. Timing-dependent CPU
+    // routing changes rounding and can change greedy tokens on identical prompts.
+    if (frost_remote) return false;
     if (later_stages == 0 && !multi_gpu) return true;
     if (later_stages == 1 && multi_gpu && cuda) return env < 0 ? kSplitShareDefault : env != 0;
     return false;

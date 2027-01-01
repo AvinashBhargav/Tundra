@@ -13195,14 +13195,16 @@ int main(int argc, char** argv) {
     // prefix leaves whole layers empty. Neither restoration after a prompt nor the
     // per-layer admission policy can promote an expert into a layer with no slots.
     bool frost_partial = false;
+    bool frost_remote = false;
 #if defined(STRATA_Q4_OPT) && defined(STRATA_RTX30_CUDA)
-    if (o.serve && native_pack && !q4s_layout() && !multi_gpu && !peer_on(o) && !remote_caches &&
-        !reference_slots && !o.expert_cache_per_layer && o.batch == 0 && srcp == &arena_src &&
-        g.n_layers == 40 && g.n_expert == 256 && o.expert_cache > 0 && o.expert_cache < g.n_layers * g.n_expert) {
+    if (native_pack && !q4s_layout() && !multi_gpu && g.n_layers == 40 && g.n_expert == 256) {
         const auto& fmt = strata::kernels::cpu::expert_layout().fmt;
-        frost_partial = fmt.size() == (size_t) g.n_layers && std::all_of(fmt.begin(), fmt.end(), [](const auto& f) {
+        const bool frost = fmt.size() == (size_t) g.n_layers && std::all_of(fmt.begin(), fmt.end(), [](const auto& f) {
             return tundra::frost::pair(f.gu_type, f.d_type, f.n_embd, f.n_ff);
         });
+        frost_remote = frost && (peer_on(o) || remote_caches);
+        frost_partial = frost && !frost_remote && o.serve && !reference_slots && !o.expert_cache_per_layer &&
+                        o.batch == 0 && srcp == &arena_src && o.expert_cache > 0 && o.expert_cache < g.n_layers * g.n_expert;
     }
     if (frost_partial) {
         const char* setting = ::strata::program::RuntimeConfig::value("STRATA_QWEN4_STRP_PROFILE");
@@ -16692,7 +16694,7 @@ int main(int argc, char** argv) {
     const bool serve_share_layout = !frost_partial && strata::prefill::share_rules::default_share_layout(
         (int) stages.size(), multi_gpu,
         strata::prefill::share_rules::split_share_env_of(::strata::program::RuntimeConfig::value("STRATA_SPLIT_CPU_SHARE")),
-        serve_share_cuda_build);
+        serve_share_cuda_build, frost_remote);
     if (o.serve) {
         if (stages.empty() && !multi_gpu && o.batch <= 0)   // STRATA_SWITCH_POINT: before any bytes_needed
             strata::prefill::Prefill::set_card_expert_share(
@@ -38099,7 +38101,7 @@ int main(int argc, char** argv) {
         strata::prefill::Prefill::set_card_expert_share((int64_t) xcache.slots(), (int64_t) (g.n_layers * g.n_expert), xcache.slots() > 0 ? (double) xcache.bytes() / (double) xcache.slots() / 1e6 : 0.0, o.pcie_probe_gbps, pool.workers());
     // #1595: not by default when the cache holds every expert (nothing to take)
     strata::prefill::Prefill::arm_cpu_share(!multi_gpu && !o.no_pool,
-        !multi_gpu && !o.no_pool && o.batch <= 0 &&
+        !multi_gpu && !frost_remote && !o.no_pool && o.batch <= 0 &&
         strata::prefill::share_rules::default_share_has_work((int64_t) xcache.slots(), (int64_t) (g.n_layers * g.n_expert)) &&
         share_default_ok());   // H11   // before the chunk below sizes the loan
     bool kvg_started = false;   // the elastic K/V took this run's cells

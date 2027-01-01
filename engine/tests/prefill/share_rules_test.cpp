@@ -36,6 +36,11 @@ int main() {
         CHECK(!default_share_layout(1, true, -1, false) && !default_share_layout(1, true, 1, false) && default_share_layout(0, false, -1, false));   // HIP / SYCL: the split stays off, one card as before
         CHECK(!default_share_layout(1, false, 1) && !default_share_layout(0, true, 1));                                        // helper caches (no layer split) and an inconsistent split: off
         CHECK(split_share_env_of(nullptr) == -1 && split_share_env_of("") == -1 && split_share_env_of("0") == 0 && split_share_env_of("1") == 1 && split_share_env_of("on") == 1);
+        // EP2 and peer caches have no layer split. Only FROST suppresses the default.
+        CHECK(default_share_has_work(5120, 10240));
+        CHECK(!default_share_layout(0, false, -1, true, true));
+        CHECK(!default_share_layout(0, false, 1, true, true));
+        CHECK(default_share_layout(0, false, -1, true, false));
         static_assert(default_share_layout(0, false, -1), "constexpr");
     }
     // H11: memory verdicts
