@@ -1475,6 +1475,13 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_include_directories(kv_stream_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(kv_stream_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME kv_stream_parity COMMAND kv_stream_parity)
+  if(STRATA_ENABLE_CUDA AND NOT STRATA_GEOMETRY_FILE AND STRATA_GEOMETRY STREQUAL "q4_lite")
+    add_executable(paged_kv_parity src/kernels/paged_kv_parity.cpp)
+    target_include_directories(paged_kv_parity PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(paged_kv_parity PRIVATE strata_engine strata_kernels ${_strata_gpu_runtime_target})
+    add_test(NAME paged_kv_parity COMMAND paged_kv_parity)
+    add_test(NAME kv_stream_tags COMMAND kv_stream_parity --tags)
+  endif()
 
   # #2403: the verify window's KV calls on a streamed layer and on a ring (steps appends with the host copy, batched
   # resolve + attention, plain launches and graph replays), q4_0 / int8 / K8V4 (GPU, synthetic, no model).
