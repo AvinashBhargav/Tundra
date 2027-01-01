@@ -5930,6 +5930,11 @@ bool NcEngine::step_split(int last_token,int depth,std::vector<int>& out_tokens,
             }
         }
         if(first_logits){
+            // The certified verify graph writes target IDs only. score_mtp
+            // needs the distribution for the input token, before the drafts.
+            if (impl_->verify_ready && gl.head_cert.q4 && !impl_->has_head_lora()) {
+                nc_linear_f32(gl.cublas, gl.d_final_h, gl.output_w, gl.d_logits, 1, gl.d_fp8_deq, gl.stream);
+            }
             first_logits->resize(cfg_.vocab_size);
             NC_CUDA_CHECK(cudaMemcpyAsync(first_logits->data(),gl.d_logits,
                 size_t(cfg_.vocab_size)*sizeof(float),cudaMemcpyDeviceToHost,gl.stream));

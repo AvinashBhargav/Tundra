@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: MIT
 """Check the sm86 CLI on a resident checkpoint. Run with one visible GPU.
 
-python3 check_graph_logits.py BINARY MODEL_DIR [--one-moe]
---one-moe needs ~10 GiB of scratch space. It keeps the original embedding,
-all 40 mixers, dense layers, first routed layer and full BF16 head, so that
-a 24 GiB GPU can replay graphs. It is only a regression fixture.
+python3 check_graph_logits.py BINARY MODEL_DIR [--one-moe] [--mtp-unit PATH_TO_NC86_UNIT]
+--one-moe needs ~10 GiB of scratch space (~12 GiB with --mtp-unit).
+The regression fixture keeps the embedding, all 40 mixers, dense layers,
+first routed layer and full BF16 head so a 24 GiB GPU can replay graphs.
+--mtp-unit also keeps the draft weights and checks score_mtp at depth three.
 """
 import argparse
 import json
@@ -16,7 +17,7 @@ import tempfile
 import numpy as np
 
 
-def one_moe(src, dest):
+def one_moe(src, dest, keep_mtp=False):
     dest.mkdir()
     (dest / "tekken.json").symlink_to((src / "tekken.json").resolve())
     cfg = json.loads((src / "params.json").read_text())
@@ -42,7 +43,8 @@ def one_moe(src, dest):
                         continue
                     name = f"layers.{keep.index(i)}.{rest}"
                 elif name not in ("tok_embeddings.weight", "output.weight", "norm.weight",
-                                  "wide_residual_readout.read_logit"):
+                                  "wide_residual_readout.read_logit") and not (
+                                      keep_mtp and name.startswith("mtp_")):
                     continue
                 lo, hi = spec["data_offsets"]
                 reads.append((base + lo, hi - lo))
@@ -105,11 +107,14 @@ if __name__ == "__main__":
     parser.add_argument("binary", type=Path)
     parser.add_argument("model", type=Path)
     parser.add_argument("--one-moe", action="store_true")
+    parser.add_argument("--mtp-unit", type=Path, help="also check score_mtp with nc86_unit")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         model = args.model
         if args.one_moe:
             model = root / "model"
-            one_moe(args.model, model)
+            one_moe(args.model, model, keep_mtp=args.mtp_unit is not None)
+        if args.mtp_unit:
+            subprocess.run([args.mtp_unit.resolve(), "--score-mtp-graphs", model], check=True)
         check(args.binary.resolve(), model, root)

@@ -1038,6 +1038,57 @@ static bool test_split_policy() {
     return true;
 }
 
+// Needs a resident checkpoint. Exercise capture and subsequent replays of
+// the four-row certified head while requesting only the first distribution.
+static bool test_score_mtp_graphs(const char* model) {
+    NcEngineOpts o;
+    o.model_dir=model; o.placement="split"; o.split_fast=true; o.stable=true;
+    o.fast_head=1; o.load_mtp=true; o.mtp_depth=3;
+    o.max_ctx=512; o.max_chunk=32; o.cpu_threads=6;
+    const int prompt[]={1,112,451,802}, teacher[]={352,1003,2117};
+    std::vector<std::vector<float>> reference;
+    for(bool graphs : {false,true}){
+        NcEngine eng;
+        o.graphs=graphs;
+        std::string err;
+        std::vector<float> prefix;
+        if(!eng.load(o,err) || !eng.forward_tokens(prompt,4,true,&prefix,nullptr,err)){
+            std::fprintf(stderr,"MTP prefill failed: %s\n",err.c_str());
+            return false;
+        }
+        eng.reset_stats();
+        int step=0;
+        for(int token : teacher){
+            ++step;
+            std::vector<float> row;
+            int best=-1;
+            if(!eng.score_mtp(token,o.mtp_depth,row,best,err)){
+                std::fprintf(stderr,"score_mtp failed: %s\n",err.c_str());
+                return false;
+            }
+            const auto& s=eng.stats();
+            if(s.widths[3]!=uint64_t(step) || s.graph_steps!=(graphs?uint64_t(step):0) ||
+               eng.cur_pos()!=4+step || row.size()!=262144 ||
+               !std::all_of(row.begin(),row.end(),[](float x){return std::isfinite(x);})){
+                std::fprintf(stderr,"score_mtp step=%d graphs=%d launches=%llu width4=%llu pos=%d size=%zu\n",
+                             step,int(graphs),(unsigned long long)s.graph_steps,
+                             (unsigned long long)s.widths[3],eng.cur_pos(),row.size());
+                return false;
+            }
+            int top=int(std::max_element(row.begin(),row.end())-row.begin());
+            if(best!=top || row==prefix || (graphs &&
+               std::memcmp(row.data(),reference.at(step-1).data(),row.size()*sizeof(float)))){
+                std::fprintf(stderr,"score_mtp step=%d graphs=%d best=%d argmax=%d stale_prefill=%d\n",
+                             step,int(graphs),best,top,int(row==prefix));
+                return false;
+            }
+            if(!graphs)reference.push_back(std::move(row));
+        }
+    }
+    std::puts("[PASS] score_mtp depth=3, 3 verify graph launches, 786432 bit-identical logits");
+    return true;
+}
+
 // Optional checkpoint test on one 24 GiB card. Staging guarantees the same
 // prefill arithmetic when four slots move between the fixed and borrowed sets.
 // Each cycle appends to the existing state rather than resetting the engine.
@@ -1415,6 +1466,8 @@ static bool test_split_pipe(const char* model) {
 
 int main(int argc,char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    if(argc==3 && !std::strcmp(argv[1],"--score-mtp-graphs"))
+        return test_score_mtp_graphs(argv[2]) ? 0 : 1;
     if(argc==4 && !std::strcmp(argv[1],"--split-live"))
         return test_split_live(argv[2],argv[3]) ? 0 : 1;
     if(argc==4 && !std::strcmp(argv[1],"--split-refill"))
