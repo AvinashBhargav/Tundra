@@ -3,6 +3,7 @@
 #ifdef TUNDRA_FROST_RUNNER
 #include "../../../q4_lite/frost_parallel.hpp"
 #include <charconv>
+#include <cstdio>
 #endif
 #include "strata/artifact/gguf_reader.hpp"
 #include "tundra/core/adapter_registry.hpp"
@@ -576,6 +577,10 @@ bool qwen4_translate_entry_args(std::span<const std::string_view> raw_args,
         out_args = qwen4_native_args(plan, std::move(a));
 #ifdef TUNDRA_FROST_RUNNER
         frost::split_rows = c.tp_degree == 2;
+        if (frost::split_rows)
+            std::fprintf(stderr, "Warning: current FROST --tp 2 reads weights from GPU0 over PCIe "
+                                 "(~25x slower than one GPU on RTX 3090). For two GPUs use "
+                                 "--layer-split 20 --split-device 1 instead.\n");
 #endif
         append_loras(out_args);
         return true;
