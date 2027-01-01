@@ -24,6 +24,8 @@
 #include <vector>
 
 namespace tundra::frost {
+const void* decode_codebook();
+const void* prompt_codebook();
 namespace {
 using namespace strata::kernels;
 using strata::tp::Restore;
@@ -57,7 +59,7 @@ struct Layer {
     Buffer<unsigned long long> ptr;
     Buffer<uint8_t> gate,up,down;
     Buffer<uint8_t> mixer,projection;
-    Buffer<float> norm;
+    Buffer<float> norm,conv;
 };
 struct Routes {
     unsigned long long ptr[64];
@@ -139,10 +141,10 @@ __global__ void gather_inputs(int layer,const float* data,float* a,float* b,floa
 }
 
 __global__ void slice_in(int layer,int rank,const uint16_t* x,int stride,
-                         bool bf16,float* dst) {
+                         bool bf16,float* dst,bool split) {
     int t=blockIdx.y, j=blockIdx.x*256+threadIdx.x;
-    uint16_t word=x[t*stride+source_col(layer,rank,j)];
-    dst[t*H+j]=bf16?float(__ushort_as_bfloat16(word)):__half2float(__ushort_as_half(word));
+    uint16_t word=x[t*stride+(split?source_col(layer,rank,j):j)];
+    dst[t*(split?H:2*H)+j]=bf16?float(__ushort_as_bfloat16(word)):__half2float(__ushort_as_half(word));
 }
 __global__ void slice_q8(int layer,int rank,const uint32_t* src,uint32_t* dest) {
     int j=threadIdx.x+blockIdx.x*blockDim.x;
@@ -160,8 +162,19 @@ constexpr int kvdim=256;
 // Replicate the selected indices verbatim. All indexer tie decisions are
 // shared between the query groups, including partially filled tail pages.
 __global__ void pack_query(float* dest,int rank,const float* q,const float* qg,
-                           const int* ids,const int* step,int cap) {
+                           const int* ids,const int* step,int cap,bool split) {
     int n=gridDim.x,t=blockIdx.x;
+    if (!split) {
+        for (int j=threadIdx.x;j<2*H;j+=256) {
+            dest[t*2*H+j]=q[t*2*H+j];
+            dest[n*2*H+t*4*H+j]=qg[t*4*H+j];
+            dest[n*2*H+t*4*H+2*H+j]=qg[t*4*H+2*H+j];
+        }
+        int* meta=reinterpret_cast<int*>(dest+6*n*H);
+        for(int j=threadIdx.x;j<cap;j+=256) meta[t*cap+j]=ids[t*cap+j];
+        if(threadIdx.x<kStepCount) meta[n*cap+t*kStepCount+threadIdx.x]=step[t*kStepCount+threadIdx.x];
+        return;
+    }
     for (int j=threadIdx.x;j<H;j+=256) {
         dest[t*H+j]=q[(2*t+rank)*H+j];
         dest[n*H+t*2*H+j]=qg[(2*t+rank)*2*H+j];
@@ -171,8 +184,15 @@ __global__ void pack_query(float* dest,int rank,const float* q,const float* qg,
     for(int j=threadIdx.x;j<cap;j+=256) meta[t*cap+j]=ids[t*cap+j];
     if(threadIdx.x<kStepCount) meta[n*cap+t*kStepCount+threadIdx.x]=step[t*kStepCount+threadIdx.x];
 }
-__global__ void pack_kv(float* dest,const float* k,const float* v,int stride,const int* step) {
+__global__ void pack_kv(float* dest,const float* k,const float* v,int stride,const int* step,bool split) {
     int t=blockIdx.x,j=threadIdx.x;
+    if (!split) {
+        dest[t*1024+j]=k[t*stride+j];
+        dest[t*1024+512+j]=v[t*stride+j];
+        if (j<kStepCount)
+            reinterpret_cast<int*>(dest+gridDim.x*1024)[t*kStepCount+j]=step[t*kStepCount+j];
+        return;
+    }
     dest[t*512+j]=k[t*stride+256+j];
     dest[t*512+256+j]=v[t*stride+256+j];
     if (j<kStepCount)
@@ -199,18 +219,51 @@ __global__ void extract_gdn(float* out,int rank,const float* h,const float* z,
     }
 }
 
-// The commit graph is shared by all speculative window sizes. Preserve
-// a fixed stride there, but only transfer the live rows in a short window.
-__global__ void record_gdn(float* out,const float* in,int end) {
-    const int i=blockIdx.x*256+threadIdx.x;
-    if (i<8*4096) out[i]=i<end*4096?in[i]:0;
-    if (i<128) {
-        out[8*4096+i]=i<end*16?in[end*4096+i]:0;
-        out[8*(4096+16)+i]=i<end*16?in[end*(4096+16)+i]:0;
+// Peer convolutions consume the local QKV projection. Their history is
+// reconstructed from the canonical checkpoint only on prefix discontinuity.
+__host__ __device__ int conv_channel(int j,bool split) {
+    if (!split) return j;
+    return j<2048?(j/1024)*2048+1024+j%1024:4096+source_col(0,1,j-2048);
+}
+__global__ void extract_conv(float* out,const float* in,bool split) {
+    int j=blockIdx.x*256+threadIdx.x;
+    out[j]=in[3*conv_channel(j/3,split)+j%3];
+}
+__global__ void gates(float* out,const float* gate,const float* beta,int heads,int rows) {
+    int j=threadIdx.x;
+    if (j<8*heads) {
+        int pos=(j/heads)*32+(heads==32?j%32:source_col(0,1,(j%16)*128)/128);
+        out[j]=j<heads*rows?gate[pos]:0;
+        out[j+8*heads]=j<heads*rows?beta[pos]:0;
     }
-    if (i<8*2048) out[8*(4096+32)+i]=i<end*2048?in[end*(4096+32)+i]:0;
+}
+__global__ void unpack_gdn(const float* data,float* qkv,float* z,int width,int rows) {
+    int i=blockIdx.x*256+threadIdx.x,t=blockIdx.y;
+    qkv[t*width+i]=t<rows?data[t*(width*3/2)+i]:0;
+    if (i<width/2) z[t*(width/2)+i]=t<rows?data[t*(width*3/2)+width+i]:0;
 }
 
+// Both replicas use identical head order and the same selected indices.
+// The root maintains the checkpoint and router. Only a divergence is
+// reported to the host, after synchronization outside the graph.
+__global__ void validate_replica(const float* a,const float* b,float* out,int* fault,int layer) {
+    int j=blockIdx.x*256+threadIdx.x;
+    if (__float_as_uint(a[j])!=__float_as_uint(b[j]) && atomicCAS(fault,0,layer+1)==0) {
+        fault[1]=j;
+        fault[2]=__float_as_int(a[j]);
+        fault[3]=__float_as_int(b[j]);
+    }
+    out[j]=a[j];
+}
+__global__ void full_inputs(const float* in,float* a,float* b,float* c) {
+    int t=blockIdx.y,j=blockIdx.x*256+threadIdx.x;
+    const int width=c?9216:12288;
+    float v=in[t*width+j];
+    if (j<8192) a[t*8192+j]=v;
+    else if (!c) b[t*4096+j-8192]=v;
+    else if (j<8704) b[t*512+j-8192]=v;
+    else c[t*512+j-8704]=v;
+}
 struct Rank {
     int id{};
     Layer layer[Layers];
@@ -268,6 +321,8 @@ struct Rank {
 
 void load_rank(int id,int device,const strata::GgufModel& model,Rank& rank,ExpertCache& cache,bool mixer) {
     check(cudaSetDevice(device),"select FROST rank");
+    local(decode_codebook(),device);
+    local(prompt_codebook(),device);
     rank.prepare(device);
     std::string error;
     for(int l=0;l<Layers;++l) {
@@ -327,7 +382,7 @@ void load_rank(int id,int device,const strata::GgufModel& model,Rank& rank,Exper
         shared(w.gate,"ffn_gate_shexp",true);
         shared(w.up,"ffn_up_shexp",true);
         shared(w.down,"ffn_down_shexp",false);
-        if (mixer) {
+        {
             if (l%4!=3) {
                 size_t idx=0;
                 auto* norm=model.find("blk."+std::to_string(l)+".ssm_norm.weight",&idx);
@@ -336,6 +391,19 @@ void load_rank(int id,int device,const strata::GgufModel& model,Rank& rank,Exper
                     throw std::runtime_error("TP GDN norm");
                 w.norm.load(model.shard(idx).tensor_data(*norm),128);
                 local(w.norm.ptr,device);
+                if (id) {
+                    const auto* c=model.find("blk."+std::to_string(l)+".ssm_conv1d.weight",&idx);
+                    if (!c || !model.in_bounds(*c,idx) || c->type!=0 ||
+                        c->shape!=std::vector<uint64_t>{4,8192})
+                        throw std::runtime_error("TP GDN convolution");
+                    const auto* src=reinterpret_cast<const float*>(model.shard(idx).tensor_data(*c));
+                    const int width=mixer?4096:8192;
+                    std::vector<float> data(width*4);
+                    for (int j=0;j<width;++j)
+                        std::memcpy(data.data()+4*j,src+4*conv_channel(j,mixer),4*sizeof(float));
+                    w.conv.load(data.data(),data.size());
+                    local(w.conv.ptr,device);
+                }
             }
             // Pack whole Q8_0 rows in the exact order consumed by
             // gather_inputs. Q and K are always contiguous groups, even
@@ -345,7 +413,14 @@ void load_rank(int id,int device,const strata::GgufModel& model,Rank& rank,Exper
             auto rows=[&](const uint8_t* src,int start,int n) {
                 blob.insert(blob.end(),src+start*pitch,src+(start+n)*pitch);
             };
-            if (l%4==3) {
+            if (!mixer && l%4==3) {
+                rows(tensor("attn_q",8192,H,false).second,0,8192);
+                rows(tensor("attn_k",512,H,false).second,0,512);
+                rows(tensor("attn_v",512,H,false).second,0,512);
+            } else if (!mixer) {
+                rows(tensor("attn_qkv",8192,H,false).second,0,8192);
+                rows(tensor("attn_gate",4096,H,false).second,0,4096);
+            } else if (l%4==3) {
                 rows(tensor("attn_q",8192,H,false).second,id*4096,4096);
                 rows(tensor("attn_k",512,H,false).second,id*256,256);
                 rows(tensor("attn_v",512,H,false).second,id*256,256);
@@ -361,6 +436,11 @@ void load_rank(int id,int device,const strata::GgufModel& model,Rank& rank,Exper
             local(w.projection.ptr,device);
             auto o=tensor(l%4==3?"attn_output":"ssm_out",H,2*H,false);
             const size_t bytes=H/32*34;
+            if (!mixer) {
+                w.mixer.load(o.second,H*2*bytes);
+                local(w.mixer.ptr,device);
+                continue;
+            }
             blob.resize(H*bytes);
             for (int i=0;i<H;++i) for (int j=0;j<H;j+=1024)
                 std::memcpy(blob.data()+i*bytes+j/32*34,
@@ -380,8 +460,8 @@ struct Native final : Parallel, Recurrent {
     strata::tp::Worker peer;
     std::unique_ptr<ExpertCache> second;
     std::unique_ptr<Rank> ranks[2];
-    Buffer<float> state,history;
-    Buffer<int> accepted;
+    Buffer<float> state,history,conv_state,conv_input;
+    Buffer<int> accepted,diverged;
     Buffer<int8_t> kv;
     Buffer<uint16_t> scale;
     Buffer<int> pages;
@@ -403,20 +483,31 @@ struct Native final : Parallel, Recurrent {
             ranks[i]=std::make_unique<Rank>();
             load_rank(i,devices[i],model,*ranks[i],i?*second:first,mixer);
         }
-        if (mixer) {
+        {
+            const int copies=mixer?1:2;
+            if (!mixer) {
+                check(cudaSetDevice(0),"replica guard");
+                const int zero[4]{};
+                diverged.load(zero,4);
+            }
             shape=qsa_real_shapes();
-            shape.n_head=8;
-            shape.n_head_kv=1;
+            shape.n_head=8*copies;
+            shape.n_head_kv=copies;
             shape.page_size=4;
             cells=(size_t(context)+3)/4*4;
             check(cudaSetDevice(devices[1]),"KV rank");
-            kv.alloc(20*cells*kvdim);
-            scale.alloc(20*cells*(kvdim/64));
+            kv.alloc(20*copies*cells*kvdim);
+            scale.alloc(20*copies*cells*(kvdim/64));
             std::vector<int> identity(cells/4);
             for (size_t i=0;i<identity.size();++i) identity[i]=int(i);
             pages.load(identity.data(),identity.size());
-            state.alloc(30*state_size);
-            history.alloc(30*gdn_record);
+            state.alloc(30*copies*state_size);
+            check(cudaMemset(state.ptr,0,30*copies*state_size*sizeof(float)),"init GDN");
+            check(cudaMemset(kv.ptr,0,20*copies*cells*kvdim),"init KV");
+            check(cudaMemset(scale.ptr,0,20*copies*cells*(kvdim/64)*sizeof(uint16_t)),"init scales");
+            history.alloc(30*copies*gdn_record);
+            conv_state.alloc(30*copies*3*4096);
+            conv_input.alloc(30*copies*8*4096);
             accepted.alloc(1);
             recurrent=this;
         }
@@ -426,7 +517,18 @@ struct Native final : Parallel, Recurrent {
         std::fprintf(stderr,"FROST TP peer=%d verified=%d peer_calls=%d spin=%d\n",x.peer,x.verified,x.peer_calls,x.spin);
     }
     bool peer_enabled() const override { return bus && bus->links().peer; }
-    void check_faults() override { if (bus) bus->check_faults(); }
+    void check_faults() override {
+        if (bus) bus->check_faults();
+        if (diverged.ptr) {
+            int fault[4]{};
+            check(cudaMemcpy(fault,diverged.ptr,sizeof(fault),cudaMemcpyDeviceToHost),"replica guard");
+            if (fault[0]) {
+                std::fprintf(stderr,"FROST mixer mismatch layer=%d index=%d root=%08x peer=%08x\n",
+                             fault[0]-1,fault[1],unsigned(fault[2]),unsigned(fault[3]));
+                throw std::runtime_error("FROST mixer replicas diverged");
+            }
+        }
+    }
     ~Native() {
         Restore restore;
         cudaSetDevice(devices[1]);
@@ -455,12 +557,23 @@ struct Native final : Parallel, Recurrent {
         check(cudaStreamWaitEvent(s[0],peer.done,0),"TP complete");
         check(cudaMemcpyAsync(y,partial[0],n*H*sizeof(float),cudaMemcpyDeviceToDevice,s[0]),"TP result");
     }
+    void collect_mixer(int l,float* y,int n,cudaStream_t* s,bool prompt) {
+        if (mixer) return finish(y,n,s,prompt);
+        // Both ranks generate a complete block output. Check their bits at
+        // the shared hyper-connection boundary without reducing or rounding.
+        auto* copy=ranks[0]->parts.ptr;
+        if (bus) bus->transfer(1,ranks[1]->result.ptr,0,copy,n*H*sizeof(float),s);
+        else check(cudaMemcpyAsync(copy,ranks[1]->result.ptr,n*H*sizeof(float),
+                                   cudaMemcpyDeviceToDevice,s[0]),"virtual replica");
+        validate_replica<<<n*H/256,256,0,s[0]>>>(ranks[0]->result.ptr,copy,y,diverged.ptr,l);
+        check(cudaGetLastError(),"replica check");
+    }
     void inputs(int layer,int rows,const void* x,bool packed,
                 float* a,float* b,float* c,void* stream) override {
         Restore restore;
         cudaStream_t s[]={static_cast<cudaStream_t>(stream),peer.stream};
         if (oracle) s[1]=s[0];
-        const int width=layer%4==3?4608:6144;
+        const int width=(layer%4==3?4608:6144)*(mixer?1:2);
         const int stride=H/32*36;
         for (int t=0;t<rows;t+=64) {
             int n=std::min(64,rows-t);
@@ -475,6 +588,12 @@ struct Native final : Parallel, Recurrent {
                 native_mmvq(8,r.layer[layer].projection.ptr,i?r.xq.ptr:q,r.parts.ptr,H,width,n,s[i]);
             }
             auto* data=root.parts.ptr;
+            if (!mixer) {
+                full_inputs<<<dim3(width/256,n),256,0,s[0]>>>(data,a+t*8192,
+                                                             b+t*(c?512:4096),c?c+t*512:nullptr);
+                check(cudaGetLastError(),"replica projection");
+                continue;
+            }
             if (bus) bus->transfer(1,ranks[1]->parts.ptr,0,data+n*width,n*width*sizeof(float),s);
             else check(cudaMemcpyAsync(data+n*width,ranks[1]->parts.ptr,n*width*sizeof(float),
                                        cudaMemcpyDeviceToDevice,s[0]),"virtual projection");
@@ -488,6 +607,15 @@ struct Native final : Parallel, Recurrent {
         cudaStream_t s[]={static_cast<cudaStream_t>(stream),peer.stream};
         if (oracle) s[1]=s[0];
         for (int i=0;i<30;++i) {
+            const int size=3*(mixer?4096:8192);
+            auto* tmp=ranks[0]->packet.ptr;
+            extract_conv<<<size/256,256,0,s[0]>>>(tmp,checkpoint+i*stride+2*state_size,mixer);
+            check(cudaGetLastError(),"restore convolution");
+            stage(tmp,conv_state.ptr+i*size,size*sizeof(float),s);
+            if (!mixer) {
+                stage(checkpoint+i*stride,state.ptr+i*2*state_size,2*state_size*sizeof(float),s);
+                continue;
+            }
             auto* data=ranks[0]->parts.ptr;
             extract_state<<<state_size/256,256,0,s[0]>>>(data,checkpoint+i*stride,1);
             check(cudaGetLastError(),"TP restore GDN");
@@ -503,33 +631,46 @@ struct Native final : Parallel, Recurrent {
         if (oracle) s[1]=s[0];
         const int gi=l-l/4;
         const int n=end-first;
-        auto* root=ranks[0]->parts.ptr;
-        extract_state<<<state_size/256,256,0,s[0]>>>(root,checkpoint,0);
-        check(cudaGetLastError(),"TP local state");
-        for (int i=1;i>=0;--i) {
-            auto* data=ranks[0]->packet.ptr;
-            extract_gdn<<<dim3(8,end),256,0,s[0]>>>(data,i,h,z,gate,beta);
-            check(cudaGetLastError(),"TP local heads");
-            if (i) {
-                auto* dest=history.ptr+gi*gdn_record;
-                if (end==8) stage(data,dest,gdn_record*sizeof(float),s);
-                else stage(data,ranks[1]->packet.ptr,end*(gdn_record/8)*sizeof(float),s);
-                data=end==8?dest:ranks[1]->packet.ptr;
-            }
-            auto& r=*ranks[i];
-            check(cudaSetDevice(devices[i]),"GDN rank");
-            if (i && end<8) {
-                record_gdn<<<128,256,0,s[i]>>>(history.ptr+gi*gdn_record,data,end);
-                check(cudaGetLastError(),"GDN record");
-            }
+        const int channels=mixer?4096:8192;
+        const int heads=channels/256;
+        const int width=channels/2;
+        const int count=mixer?state_size:2*state_size;
+        auto* remote=history.ptr+gi*(mixer?gdn_record:2*gdn_record);
+        auto* aux=remote+8*channels;
+        auto* data=ranks[0]->packet.ptr;
+        gates<<<1,256,0,s[0]>>>(data,gate,beta,heads,end);
+        check(cudaGetLastError(),"GDN gating");
+        stage(data,aux,16*heads*sizeof(float),s);
+        auto& peer_rank=*ranks[1];
+        check(cudaSetDevice(devices[1]),"GDN peer");
+        auto* raw=conv_input.ptr+gi*8*channels;
+        unpack_gdn<<<dim3(channels/256,8),256,0,s[1]>>>(peer_rank.parts.ptr,raw,aux+16*heads,channels,end);
+        check(cudaGetLastError(),"GDN projection rows");
+        gdn_conv_l2_multi(conv_state.ptr+gi*3*channels,raw,peer_rank.layer[l].conv.ptr,
+                          remote,channels,heads,eps,end,s[1]);
+        gdn_step_norm_multi(state.ptr+gi*count,remote,channels,aux,aux+8*heads,aux+16*heads,
+                            peer_rank.layer[l].norm.ptr,eps,peer_rank.shared.ptr,
+                            heads/2,heads,end,nullptr,s[1],first);
+        check(cudaSetDevice(0),"GDN root");
+        auto& root=*ranks[0];
+        if (mixer) {
+            extract_state<<<state_size/256,256,0,s[0]>>>(root.parts.ptr,checkpoint,0);
+            extract_gdn<<<dim3(8,end),256,0,s[0]>>>(data,0,h,z,gate,beta);
+            check(cudaGetLastError(),"GDN local slice");
             auto* g=data+end*4096;
-            gdn_step_norm_multi(i?state.ptr+gi*state_size:root,data,4096,g,g+16*end,g+32*end,
-                r.layer[l].norm.ptr,eps,r.shared.ptr,8,16,end,nullptr,s[i],first);
-            native_quantize_q8_1(r.shared.ptr+first*H,r.xq.ptr,n*H,1,s[i]);
-            native_mmvq(8,r.layer[l].mixer.ptr,r.xq.ptr,r.result.ptr,H,H,n,s[i]);
-            check(cudaSetDevice(0),"GDN root");
+            gdn_step_norm_multi(root.parts.ptr,data,4096,g,g+16*end,g+32*end,root.layer[l].norm.ptr,
+                                eps,root.shared.ptr,8,16,end,nullptr,s[0],first);
+        } else {
+            gdn_step_norm_multi(const_cast<float*>(checkpoint),h,8192,gate,beta,z,root.layer[l].norm.ptr,
+                                eps,root.shared.ptr,16,32,end,nullptr,s[0],first);
         }
-        finish(y,n,s,false);
+        for (int i=1;i>=0;--i) {
+            auto& r=*ranks[i];
+            check(cudaSetDevice(devices[i]),"GDN output");
+            native_quantize_q8_1(r.shared.ptr+first*width,r.xq.ptr,n*width,1,s[i]);
+            native_mmvq(8,r.layer[l].mixer.ptr,r.xq.ptr,r.result.ptr,width,H,n,s[i]);
+        }
+        collect_mixer(l,y,n,s,false);
     }
     void keep(const int* count,void* stream) override {
         Restore restore;
@@ -539,6 +680,15 @@ struct Native final : Parallel, Recurrent {
         check(cudaSetDevice(devices[1]),"GDN accepted prefix");
         for (int l=0;l<Layers;++l) if (l%4!=3) {
             const int gi=l-l/4;
+            const int c=mixer?4096:8192;
+            gdn_conv_commit(conv_state.ptr+gi*3*c,conv_input.ptr+gi*8*c,c,accepted.ptr,s[1]);
+            if (!mixer) {
+                auto* data=history.ptr+gi*2*gdn_record;
+                auto* g=data+8*8192;
+                gdn_step_norm_multi(state.ptr+gi*2*state_size,data,8192,g,g+256,g+512,
+                    ranks[1]->layer[l].norm.ptr,1.e-6f,ranks[1]->shared.ptr,16,32,8,accepted.ptr,s[1],8);
+                continue;
+            }
             auto* data=history.ptr+gi*gdn_record;
             auto* g=data+8*4096;
             gdn_step_norm_multi(state.ptr+gi*state_size,data,4096,g,g+128,g+256,
@@ -555,11 +705,12 @@ struct Native final : Parallel, Recurrent {
         QsaAttnPools p{};
         p.storage=strata::memory::KvFormat::Int8;
         p.page_table=pages.ptr;
-        const size_t start=(l/4)*2*cells*kvdim;
+        const size_t span=cells*kvdim*shape.n_head_kv;
+        const size_t start=(l/4)*2*span;
         p.k_q=kv.ptr+start;
-        p.v_q=p.k_q+cells*kvdim;
+        p.v_q=p.k_q+span;
         p.k_scale=scale.ptr+start/64;
-        p.v_scale=p.k_scale+cells*kvdim/64;
+        p.v_scale=p.k_scale+span/64;
         return p;
     }
     void append(int l,int rows,const strata::core::QsaState& st,const float* k,
@@ -571,17 +722,18 @@ struct Native final : Parallel, Recurrent {
         for(int t=0;t<rows;t+=Chunk) {
             int n=std::min(Chunk,rows-t);
             auto* packet=ranks[0]->packet.ptr;
-            pack_kv<<<n,256,0,s[0]>>>(packet,k+t*stride,v+t*stride,stride,step+t*kStepCount);
+            const int width=shape.n_head_kv*kvdim;
+            pack_kv<<<n,width,0,s[0]>>>(packet,k+t*stride,v+t*stride,stride,step+t*kStepCount,mixer);
             check(cudaGetLastError(),"KV pack");
-            stage(packet,ranks[1]->packet.ptr,n*(512+kStepCount)*sizeof(float),s);
+            stage(packet,ranks[1]->packet.ptr,n*(2*width+kStepCount)*sizeof(float),s);
             for(int i=1;i>=0;--i) {
                 check(cudaSetDevice(devices[i]),"KV append");
                 auto p=pools(l,i,st);
                 const float* data=ranks[i]->packet.ptr;
                 kv_append_q8_steps(const_cast<int8_t*>(p.k_q),const_cast<int8_t*>(p.v_q),
                     const_cast<uint16_t*>(p.k_scale),const_cast<uint16_t*>(p.v_scale),p.page_table,
-                    i?reinterpret_cast<const int*>(data+n*512):step+t*kStepCount,kStepCount,
-                    i?data:k+t*stride,i?data+256:v+t*stride,i?512:stride,n,shape,s[i],nullptr);
+                    i?reinterpret_cast<const int*>(data+n*2*width):step+t*kStepCount,kStepCount,
+                    i?data:k+t*stride,i?data+width:v+t*stride,i?2*width:stride,n,shape,s[i],nullptr);
             }
         }
     }
@@ -591,34 +743,35 @@ struct Native final : Parallel, Recurrent {
         cudaStream_t s[]={static_cast<cudaStream_t>(stream),peer.stream};
         if(oracle) s[1]=s[0];
         if (cap<=0 || cap>4096) throw std::invalid_argument("TP attention selection capacity");
-        const int block=std::min(64,Chunk*(H+2*K+1)/(3*H+cap+kStepCount));
+        const int width=shape.n_head*kvdim;
+        const int block=std::min(64,Chunk*(H+2*K+1)/(3*width+cap+kStepCount));
         for (int t=0;t<rows;t+=block) {
             int n=std::min(block,rows-t);
             for (int i=1;i>=0;--i) {
                 auto& r=*ranks[i];
                 pack_query<<<n,256,0,s[0]>>>(ranks[0]->packet.ptr,i,q+t*2*H,qg+t*4*H,
-                                            ids+t*cap,step+t*kStepCount,cap);
+                                            ids+t*cap,step+t*kStepCount,cap,mixer);
                 check(cudaGetLastError(),"TP QSA pack");
-                if (i) stage(ranks[0]->packet.ptr,r.packet.ptr,n*(3*H+cap+kStepCount)*4,s);
+                if (i) stage(ranks[0]->packet.ptr,r.packet.ptr,n*(3*width+cap+kStepCount)*4,s);
                 check(cudaSetDevice(devices[i]),"QSA rank");
                 const auto p=pools(l,i,st);
                 const float* x=r.packet.ptr;
-                const int* selected=reinterpret_cast<const int*>(x+n*3*H);
+                const int* selected=reinterpret_cast<const int*>(x+n*3*width);
                 const int* steps=selected+n*cap;
                 auto* attn=r.shared.ptr;
                 if (!prompt || !qsa_prompt_attn_batch(x,p,selected,steps,cap,shape,attn,n,s[i])) {
                     int batch=int(Chunk*K*H/qsa_decode_attn_scratch_floats(cap,shape));
                     if (batch<1) throw std::runtime_error("TP attention scratch");
                     for(int j=0;j<n;j+=batch)
-                        qsa_decode_attn_batch(x+j*H,p,selected+j*cap,steps+j*kStepCount,cap,shape,
-                                              r.parts.ptr,attn+j*H,std::min(n-j,batch),s[i]);
+                        qsa_decode_attn_batch(x+j*width,p,selected+j*cap,steps+j*kStepCount,cap,shape,
+                                              r.parts.ptr,attn+j*width,std::min(n-j,batch),s[i]);
                 }
-                native_qsa_gate_apply(attn,x+n*H,attn,n*8,kvdim,s[i]);
-                native_quantize_q8_1(attn,r.xq.ptr,n*H,1,s[i]);
-                native_mmvq(8,r.layer[l].mixer.ptr,r.xq.ptr,r.result.ptr,H,H,n,s[i]);
+                native_qsa_gate_apply(attn,x+n*width,attn,n*shape.n_head,kvdim,s[i]);
+                native_quantize_q8_1(attn,r.xq.ptr,n*width,1,s[i]);
+                native_mmvq(8,r.layer[l].mixer.ptr,r.xq.ptr,r.result.ptr,width,H,n,s[i]);
                 check(cudaSetDevice(0),"QSA root");
             }
-            finish(y+t*H,n,s,prompt);
+            collect_mixer(l,y+t*H,n,s,prompt);
         }
     }
     void candidates(const void* a,const void* b,int type,int vocab,
@@ -655,27 +808,29 @@ struct Native final : Parallel, Recurrent {
         if (oracle) s[1]=s[0];
         if (prompt) next=-1;
         if (!stride) stride=2*H;
-        for(int t=0;t<rows;t+=Chunk) {
-            const int n=std::min(rows-t,Chunk);
+        const int width=mixer?H:2*H;
+        const int block=mixer?Chunk:Chunk/2;
+        for(int t=0;t<rows;t+=block) {
+            const int n=std::min(rows-t,block);
             auto& root=*ranks[0];
             for(int i=1;i>=0;--i) {
                 if (prompt) {
-                    slice_in<<<dim3(H/256,n),256,0,s[0]>>>(l,i,
-                        static_cast<const uint16_t*>(x)+size_t(t)*stride,stride,bf16,root.packet.ptr);
+                    slice_in<<<dim3(width/256,n),256,0,s[0]>>>(l,i,
+                        static_cast<const uint16_t*>(x)+size_t(t)*stride,stride,bf16,root.packet.ptr,mixer);
                     check(cudaGetLastError(),"TP projection input");
-                    native_quantize_q8_1(root.packet.ptr,root.xq.ptr,H*n,1,s[0]);
+                    native_quantize_q8_1(root.packet.ptr,root.xq.ptr,width*n,1,s[0]);
                 } else {
                     slice_q8<<<dim3(3,n),256,0,s[0]>>>(l,i,
                         static_cast<const uint32_t*>(x)+t*H/32*18,reinterpret_cast<uint32_t*>(root.xq.ptr));
                     check(cudaGetLastError(),"TP Q8 slice");
                 }
-                if(i) stage(root.xq.ptr,ranks[i]->xq.ptr,n*H/32*36,s);
+                if(i) stage(root.xq.ptr,ranks[i]->xq.ptr,n*width/32*36,s);
                 check(cudaSetDevice(devices[i]),"mixer rank");
                 auto& r=*ranks[i];
-                native_mmvq(8,r.layer[l].mixer.ptr,r.xq.ptr,r.result.ptr,H,H,n,s[i]);
+                native_mmvq(8,r.layer[l].mixer.ptr,r.xq.ptr,r.result.ptr,width,H,n,s[i]);
                 check(cudaSetDevice(0),"mixer root");
             }
-            finish(y+t*H,n,s,prompt);
+            collect_mixer(l,y+t*H,n,s,prompt);
         }
     }
     void ffn(int l,int rows,const float* x,const int* ids,const float* weights,

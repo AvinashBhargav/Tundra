@@ -3070,7 +3070,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                 *wnm = need(v, "ssm_norm.weight", err), *wdt = need(v, "ssm_dt.bias", err),
                                 *wsa = need(v, "ssm_a", err);
                 if (!wqkv || !wg || !wout || !wa || !wb || !wc || !wnm || !wdt || !wsa) return false;
-                if (!tundra::frost::local_attention() && (!native_of(wqkv, v.name("attn_qkv.weight"), err) || !native_of(wg, v.name("attn_gate.weight"), err) ||
+                if (!tundra::frost::tp2 && (!native_of(wqkv, v.name("attn_qkv.weight"), err) || !native_of(wg, v.name("attn_gate.weight"), err) ||
                     !native_of(wout, v.name("ssm_out.weight"), err)))
                     return false;
 #ifdef STRATA_WITH_LOOP
@@ -3578,7 +3578,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                 *wqn = need(v, "attn_q_norm.weight", err), *wkn = need(v, "attn_k_norm.weight", err),
                                 *wiqn = need(v, "indexer.q_norm.weight", err), *wikn = need(v, "indexer.k_norm.weight", err);
                 if (!wik || !wq || !wk || !wv || !wo || !wiq || !wqn || !wkn || !wiqn || !wikn) return false;
-                if (!tundra::frost::local_attention() && (!native_of(wq, v.name("attn_q.weight"), err) || !native_of(wk, v.name("attn_k.weight"), err) ||
+                if (!tundra::frost::tp2 && (!native_of(wq, v.name("attn_q.weight"), err) || !native_of(wk, v.name("attn_k.weight"), err) ||
                     !native_of(wv, v.name("attn_v.weight"), err) || !native_of(wo, v.name("attn_output.weight"), err)))
                     return false;
                 auto norm_rope_on = [&](float* data, const WeightRef* norm, int rows, int cols, const int32_t* pos,
@@ -4340,7 +4340,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     }
                 }
 #endif
-                if (auto* tp=tundra::frost::active; tp && tp->mixer) {
+                if (auto* tp=tundra::frost::active) {
                     if (batch_rec_ || tree_rec_ || st.kv_mode != 0 || !st.kv_int8 || st.kv_rot || st.shared_kv)
                         throw std::runtime_error("TP attention needs linear, resident INT8 KV");
                     tp->append(l,n,st,kcur_+tb*NKV*HD,vcur_+tb*NKV*HD,NKV*HD,step_+tb*kStepCount,cs);
@@ -4448,7 +4448,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     }
                 }
                 stamp(l, 10, grp);
-                if (auto* tp=tundra::frost::active; tp && tp->mixer) {
+                if (auto* tp=tundra::frost::active) {
                     if (!qsa_sidem) idx_select(cs);
                     else if (cudaStreamWaitEvent(cs,mjoin_,0)!=cudaSuccess)
                         throw std::runtime_error("TP indexer join failed");

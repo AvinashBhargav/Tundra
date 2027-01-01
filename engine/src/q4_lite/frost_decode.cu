@@ -1,6 +1,14 @@
 // SPDX-License-Identifier: MIT
 #include "strata/kernels/iq_kernels.hpp"
 #include "frost_kernel.cuh"
+namespace tundra::frost {
+const void* decode_codebook() {
+  prepare();
+  void* p = nullptr;
+  check(cudaGetSymbolAddress(&p, bank));
+  return p;
+}
+} // namespace tundra::frost
 namespace strata::kernels {
 namespace frost = tundra::frost;
 decltype(native_expert_supported) stock_native_expert_supported;

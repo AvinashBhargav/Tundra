@@ -400,10 +400,10 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         // FROST group. Do not reserve a second full copy on the first rank.
         if (tundra::frost::tp2 && (name.ends_with(".ffn_gate_shexp.weight") ||
             name.ends_with(".ffn_up_shexp.weight") || name.ends_with(".ffn_down_shexp.weight") ||
-            (tundra::frost::local_attention() && (name.ends_with(".ssm_out.weight") ||
+            name.ends_with(".ssm_out.weight") ||
              name.ends_with(".attn_output.weight") || name.ends_with(".attn_qkv.weight") ||
              name.ends_with(".attn_gate.weight") || name.ends_with(".attn_q.weight") ||
-             name.ends_with(".attn_k.weight") || name.ends_with(".attn_v.weight"))))) return true;
+             name.ends_with(".attn_k.weight") || name.ends_with(".attn_v.weight"))) return true;
         if (layer_hi < 0 || name.rfind("blk.", 0) != 0) return false;
         const long l = std::strtol(name.c_str() + 4, nullptr, 10);
         return l < layer_lo || l >= layer_hi;
@@ -848,7 +848,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
             }
         }
         if (pending.empty()) {
-            if (!tundra::frost::local_attention()) {
+            if (!tundra::frost::tp2) {
                 err = "native dense: no supported GDN/QSA matrices in supplied shards";
                 return false;
             }

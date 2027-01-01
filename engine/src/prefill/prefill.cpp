@@ -7045,7 +7045,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                        ld_y);
                     pt.mark(kPfGdnOut, cs);
                     if (!kva_state_only) {   // KVA: the out projection feeds only the residual write and the MoE half
-                        if (auto* tp=tundra::frost::active; tp && tp->mixer)
+                        if (auto* tp=tundra::frost::active)
                             tp->project(l,T,m.y_h,ld_y,gdn_y_bf16,m.bo,m.cs,true);
                         else if (!native_proj(m.gemm, wo, m.y_h, m.bo, T, v.name("ssm_out.weight"), err, 0, ld_y, gdn_y_bf16 ? m.y_h : nullptr)) return false;
 #ifdef STRATA_WITH_LOOP
@@ -7206,7 +7206,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #endif
                     const bool host_by_dma = core::kv_host_dma_use(kv_host_dma, staged, m.stage.present());
                     const strata::kernels::KvHostPools* host_w = host_by_dma ? nullptr : &st.host;
-                    if (auto* tp=tundra::frost::active; tp && tp->mixer) {
+                    if (auto* tp=tundra::frost::active) {
                         if (st.kv_mode!=0 || !st.kv_int8 || st.kv_rot || st.shared_kv) {
                             err="TP prompt attention needs linear, resident INT8 KV";
                             return false;
@@ -7575,7 +7575,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             }
                         }
                     }
-                    if (auto* tp=tundra::frost::active; tp && tp->mixer) {
+                    if (auto* tp=tundra::frost::active) {
                         tp->attend(l,T,st,m.q,m.Qf,m.sel_ids,m.steps_dev,m.cap,m.bo,m.cs,true);
                     } else {
                     const strata::kernels::QsaAttnPools pools = staged ? pools_of(m.stage, m.ident_table, st.storage)

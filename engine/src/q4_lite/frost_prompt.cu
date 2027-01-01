@@ -1,6 +1,14 @@
 // SPDX-License-Identifier: MIT
 #include "strata/prefill/moe_fused_iq.hpp"
 #include "frost_kernel.cuh"
+namespace tundra::frost {
+const void* prompt_codebook() {
+  prepare();
+  void* p = nullptr;
+  check(cudaGetSymbolAddress(&p, bank));
+  return p;
+}
+} // namespace tundra::frost
 namespace strata::prefill::fused {
 namespace frost = tundra::frost;
 decltype(native_supported) stock_native_supported;
