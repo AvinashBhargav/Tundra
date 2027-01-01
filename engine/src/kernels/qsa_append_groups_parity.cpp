@@ -23,7 +23,7 @@ struct Slot {
     Mapped<uint16_t> hks, hvs;
     Slot(size_t qn, size_t sn) : hk(qn), hv(qn), hks(sn), hvs(sn) {
         kq = managed<int8_t>(qn); vq = managed<int8_t>(qn); ks = managed<uint16_t>(sn); vs = managed<uint16_t>(sn);
-        table = managed<int32_t>(4); table[0] = 2; table[1] = -1; table[2] = 0; table[3] = 3;
+        table = managed<int32_t>(4); table[0] = 2; table[1] = strata::memory::host_id(1); table[2] = 0; table[3] = 3;
         idx = {managed<float>(3 * 128), managed<float>(128), managed<float>(5 * 128), managed<int32_t>(1)};
     }
     k::KvHostPools host() const { k::KvHostPools p; p.k_q = hk.dev; p.v_q = hv.dev; p.k_scale = hks.dev; p.v_scale = hvs.dev; return p; }

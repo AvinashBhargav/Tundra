@@ -67,12 +67,12 @@ __global__ void kv_append_q8_kernel(int8_t* __restrict__ k_q, int8_t* __restrict
     }
     // KV streaming: the host copy (identity layout) always, the VRAM page only if the block is resident
     const long long page = (long long) table[pos / page_size];
-    if (page >= 0) {
+    if (memory::device_page(page)) {
         const long long row = (page * kv_heads + h) * page_size + (pos % page_size);
         (is_v ? v_q : k_q)[row * head_dim + g * KV_Q8_GROUP + t] = (int8_t) q;
         if (t == 0) (is_v ? v_scale : k_scale)[row * groups + g] = sbits;
     }
-    if (host.k_q != nullptr) {
+    if (host.k_q != nullptr && memory::has_backing(page, pos / page_size)) {
         const long long row = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
         (is_v ? host.v_q : host.k_q)[row * head_dim + g * KV_Q8_GROUP + t] = (int8_t) q;
         if (t == 0) (is_v ? host.v_scale : host.k_scale)[row * groups + g] = sbits;
@@ -108,12 +108,12 @@ __global__ void kv_append_q8_group_kernel(KvAppendQ8Groups groups, const int32_t
         q = q < -127 ? -127 : (q > 127 ? 127 : q);
     }
     const long long page = (long long) grp.page_table[pos / page_size];
-    if (page >= 0) {
+    if (memory::device_page(page)) {
         const long long prow = (page * kv_heads + h) * page_size + (pos % page_size);
         (is_v ? grp.v_q : grp.k_q)[prow * head_dim + g * KV_Q8_GROUP + t] = (int8_t) q;
         if (t == 0) (is_v ? grp.v_scale : grp.k_scale)[prow * ngroups + g] = sbits;
     }
-    if (grp.host.k_q != nullptr) {
+    if (grp.host.k_q != nullptr && memory::has_backing(page, pos / page_size)) {
         const long long hrow = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
         (is_v ? grp.host.v_q : grp.host.k_q)[hrow * head_dim + g * KV_Q8_GROUP + t] = (int8_t) q;
         if (t == 0) (is_v ? grp.host.v_scale : grp.host.k_scale)[hrow * ngroups + g] = sbits;
@@ -150,12 +150,12 @@ __device__ __forceinline__ void kv_append_q8_body(int8_t* __restrict__ k_q, int8
     }
     // KV streaming: the host copy (identity layout) always, the VRAM page only if the block is resident
     const long long page = (long long) table[pos / page_size];
-    if (page >= 0) {
+    if (memory::device_page(page)) {
         const long long row = (page * kv_heads + h) * page_size + (pos % page_size);
         (is_v ? v_q : k_q)[row * head_dim + g * KV_Q8_GROUP + t] = (int8_t) q;
         if (t == 0) (is_v ? v_scale : k_scale)[row * groups + g] = sbits;
     }
-    if (host.k_q != nullptr) {
+    if (host.k_q != nullptr && memory::has_backing(page, pos / page_size)) {
         const long long row = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
         (is_v ? host.v_q : host.k_q)[row * head_dim + g * KV_Q8_GROUP + t] = (int8_t) q;
         if (t == 0) (is_v ? host.v_scale : host.k_scale)[row * groups + g] = sbits;
@@ -206,6 +206,11 @@ __global__ void kv_gather_q8_kernel(const int8_t* __restrict__ k_q, const int8_t
     const int h = rem / per, q4 = rem - h * per;
     const int cell = ids[id];
     const long long page = (long long) table[cell / page_size];
+    if (!memory::device_page(page)) {
+        reinterpret_cast<ushort4*>(k_scratch)[i] = {};
+        reinterpret_cast<ushort4*>(v_scratch)[i] = {};
+        return;
+    }
     const long long row = (page * kv_heads + h) * page_size + (cell % page_size);
     const int d = q4 * 4;
     const int groups = head_dim / KV_Q8_GROUP;
@@ -256,6 +261,11 @@ __global__ void kv_gather_q8_wide_kernel(const int8_t* __restrict__ k_q, const i
     const int h = rem / per, q8 = rem - h * per;
     const int cell = ids[id];
     const long long page = (long long) table[cell / page_size];
+    if (!memory::device_page(page)) {
+        reinterpret_cast<uint4*>(k_scratch)[i] = {};
+        reinterpret_cast<uint4*>(v_scratch)[i] = {};
+        return;
+    }
     const long long row = (page * kv_heads + h) * page_size + (cell % page_size);
     const int d = q8 * 8;                    // 8 divides KV_Q8_GROUP, so all 8 values share the group's scale
     const int groups = head_dim / KV_Q8_GROUP;

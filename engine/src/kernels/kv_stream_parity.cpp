@@ -262,11 +262,12 @@ bool run(int fmt) {
         ck(cudaMemcpy(sb.data(), m.slot_block, n_slots * 4, cudaMemcpyDeviceToHost), "sb");
         int64_t resident = 0;
         for (int64_t bk = 0; bk < n_blocks; ++bk) {
-            if (pt[bk] < -1 || pt[bk] >= n_slots || (pt[bk] >= 0 && sb[pt[bk]] != bk)) {
+            if (strata::memory::device_page(pt[bk]) ? pt[bk] >= n_slots || sb[pt[bk]] != bk
+                                                    : strata::memory::host_index(pt[bk]) != bk) {
                 if (bad++ < 5) std::fprintf(stderr, "  map broken at block %lld (table %d)\n", (long long) bk, pt[bk]);
                 break;
             }
-            resident += pt[bk] >= 0;
+            resident += strata::memory::device_page(pt[bk]);
         }
         for (int64_t sl = 0; sl < n_slots; ++sl)
             if (sb[sl] >= 0 && pt[sb[sl]] != sl) { if (bad++ < 5) std::fprintf(stderr, "  slot %lld not in the table\n", (long long) sl); break; }
@@ -516,9 +517,113 @@ bool run_groups_and_edges() {
     const bool ok2 = run_case("homog-int8", fmts_homog);
     return ok1 && ok2;
 }
+// Write through the host tag, dirty the resident page, evict it and
+// resume from another stream. Also exercise the unmapped sentinel.
+bool tags(int fmt) {
+    const auto s = k::qsa_real_shapes();
+    constexpr int slots = 1024, blocks = 2 * slots + 1, cap = 2048;
+    Pools dev, host;
+    dev.alloc(slots, s, fmt, false);
+    host.alloc(blocks, s, fmt, true);
+    k::KvStreamMap m;
+    m.n_blocks = blocks;
+    m.n_slots = slots;
+    m.page_table = dalloc<int32_t>(blocks);
+    m.slot_block = dalloc<int32_t>(slots);
+    m.slot_stamp = dalloc<int32_t>(slots);
+    m.slot_ref = dalloc<int32_t>(slots);
+    m.miss_block = dalloc<int32_t>(slots);
+    m.miss_slot = dalloc<int32_t>(slots);
+    m.ctl = dalloc<int32_t>(k::kKvCtlInts);
+    auto* steps = dalloc<int32_t>(2 * k::kStepCount);
+    auto* ids = dalloc<int32_t>(2 * cap);
+    const int dims = int(s.n_head_kv * s.head_dim);
+    auto* x = dalloc<float>(dims);
+    auto* y = dalloc<float>(dims);
+    auto* ks = dalloc<uint16_t>(dims);
+    auto* vs = dalloc<uint16_t>(dims);
+    cudaStream_t consumer;
+    cudaEvent_t ready;
+    ck(cudaStreamCreateWithFlags(&consumer, cudaStreamNonBlocking), "consumer");
+    ck(cudaEventCreateWithFlags(&ready, cudaEventDisableTiming), "event");
+    k::kv_stream_reset(m, nullptr);
+    auto tag = [&](int block) {
+        int32_t page = -1;
+        ck(cudaMemcpy(&page, m.page_table + block, sizeof(page), cudaMemcpyDeviceToHost), "read tag");
+        return page;
+    };
+    auto write = [&](int t, float key) {
+        std::vector<float> data(dims, key);
+        int32_t step[4] = {t, t + 1, (t + 1) / 4, 1};
+        ck(cudaMemcpy(steps, step, sizeof(step), cudaMemcpyHostToDevice), "write step");
+        ck(cudaMemcpy(x, data.data(), dims * 4, cudaMemcpyHostToDevice), "key");
+        ck(cudaMemcpy(y, data.data(), dims * 4, cudaMemcpyHostToDevice), "value");
+        append(dev, m.page_table, steps, x, y, s, fmt, &host.p);
+        ck(cudaDeviceSynchronize(), "append");
+    };
+    auto stage = [&](int first, bool sweep) {
+        const int nq = sweep ? 2 : 1, width = sweep ? cap : 1;
+        std::vector<int32_t> selected(nq * cap), st(nq * 4);
+        for (int i = 0; i < nq * width; ++i) selected[i] = first + i;
+        for (int i = 0; i < nq; ++i) st[i * 4 + k::kStepWidth] = width;
+        ck(cudaMemcpy(ids, selected.data(), selected.size() * 4, cudaMemcpyHostToDevice), "ids");
+        ck(cudaMemcpy(steps, st.data(), st.size() * 4, cudaMemcpyHostToDevice), "step");
+        k::kv_stream_resolve(m, dev.attn(m.page_table), host.p, fmt, ids, steps, nq, cap, s, nullptr);
+        ck(cudaEventRecord(ready, nullptr), "stage");
+        ck(cudaStreamWaitEvent(consumer, ready, 0), "stage wait");
+    };
+    auto gather = [&](int t) {
+        stage(t, false);
+        if (fmt == k::kKvF16)
+            k::kv_gather(dev.p.k_pool, dev.p.v_pool, m.page_table, ids, 1, s, ks, vs, consumer);
+        else if (fmt == k::kKvQ4)
+            k::kv_gather_q4_step(dev.p.k_q4, dev.p.v_q4, m.page_table, ids, steps, 1, s, ks, vs, consumer);
+        else
+            k::kv_gather_q8_step(dev.p.k_q, dev.p.v_q, dev.p.k_scale, dev.p.v_scale,
+                                 m.page_table, ids, steps, 1, s, ks, vs, consumer);
+        ck(cudaStreamSynchronize(consumer), "resume");
+        std::vector<uint16_t> out(2 * dims);
+        ck(cudaMemcpy(out.data(), ks, dims * 2, cudaMemcpyDeviceToHost), "gather key");
+        ck(cudaMemcpy(out.data() + dims, vs, dims * 2, cudaMemcpyDeviceToHost), "gather value");
+        return out;
+    };
+    if (tag(0) != strata::memory::host_id(0)) return false;
+    write(0, 1.0f);
+    const auto first = gather(0);
+    if (!first[0] || !strata::memory::device_page(tag(0))) return false;
+    write(1, 2.0f);
+    const auto dirty = gather(1);
+    if (first == dirty) return false;
+    stage(0, true);
+    stage(slots * 4, true);
+    if (tag(0) != strata::memory::host_id(0) || gather(1) != dirty || gather(0) != first) return false;
+    const int32_t unmapped = strata::memory::kUnmappedId;
+    ck(cudaMemcpy(m.page_table + blocks - 1, &unmapped, 4, cudaMemcpyHostToDevice), "unmap");
+    write((blocks - 1) * 4, 3.0f);
+    const auto missing = gather((blocks - 1) * 4);
+    if (tag(blocks - 1) != unmapped || std::any_of(missing.begin(), missing.end(), [](auto v) { return v != 0; }))
+        return false;
+    for (auto a : host.arrays) {
+        std::vector<uint8_t> bytes(a.second / blocks);
+        ck(cudaMemcpy(bytes.data(), a.first + a.second - bytes.size(), bytes.size(), cudaMemcpyDefault), "backing");
+        if (std::any_of(bytes.begin(), bytes.end(), [](auto v) { return v != 0; })) return false;
+    }
+    ck(cudaEventDestroy(ready), "release event");
+    ck(cudaStreamDestroy(consumer), "release stream");
+    for (auto a : dev.arrays) ck(cudaFree(const_cast<uint8_t*>(a.first)), "release device");
+    for (auto a : host.arrays) ck(cudaFreeHost(const_cast<uint8_t*>(a.first)), "release backing");
+    for (auto* p : {m.page_table, m.slot_block, m.slot_stamp, m.slot_ref, m.miss_block, m.miss_slot, m.ctl, steps, ids})
+        ck(cudaFree(p), "release map");
+    for (auto* p : {x, y}) ck(cudaFree(p), "release input");
+    for (auto* p : {ks, vs}) ck(cudaFree(p), "release output");
+    std::printf("format=%d host0, dirty append, eviction, event-ordered resume, unmapped PASS\n", fmt);
+    return true;
+}
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2 && !std::strcmp(argv[1], "--tags"))
+        return tags(k::kKvF16) && tags(k::kKvInt8) && tags(k::kKvQ4) ? 0 : 1;
     std::printf("kv_stream_parity: streamed vs resident KV, bitwise\n");
     const bool a = run(k::kKvInt8), b = run(k::kKvF16), c = run(k::kKvQ4), d = run(k::kKvHybrid);
     const bool e = run_groups_and_edges();

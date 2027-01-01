@@ -4248,8 +4248,8 @@ __global__ void kv_append_kernel(const float* __restrict__ K, const float* __res
     const int64_t row_id = ((pos / page_size) * 2 + kvh) * page_size + pos % page_size;
     if (k_pool != nullptr) {
         const uint16_t h = storage==memory::KvFormat::Bf16 ? kv16::write_bf16(x) : hf(x);
-        if (page >= 0) (is_v ? v_pool : k_pool)[row * 256 + d] = h;
-        if (host.k_pool != nullptr) (is_v ? host.v_pool : host.k_pool)[row_id * 256 + d] = h;
+        if (memory::device_page(page)) (is_v ? v_pool : k_pool)[row * 256 + d] = h;
+        if (host.k_pool != nullptr && memory::has_backing(page, pos / page_size)) (is_v ? host.v_pool : host.k_pool)[row_id * 256 + d] = h;
         if (stage.k_pool != nullptr) (is_v ? stage.v_pool : stage.k_pool)[row_id * 256 + d] = h;
         return;
     }
@@ -4266,11 +4266,11 @@ __global__ void kv_append_kernel(const float* __restrict__ K, const float* __res
         if (sf > 0.0f) q = (int) (int8_t) strata::kernels::kv_fp8_from_f32(x / sf);
     } else
     if (sf > 0.0f) { q = __float2int_rn(x / sf); q = q < -127 ? -127 : (q > 127 ? 127 : q); }
-    if (page >= 0) {
+    if (memory::device_page(page)) {
         (is_v ? v_q : k_q)[row * 256 + d] = (int8_t) q;
         if (threadIdx.x == 0) (is_v ? v_scale : k_scale)[row * 4 + g] = sb;
     }
-    if (host.k_q != nullptr) {
+    if (host.k_q != nullptr && memory::has_backing(page, pos / page_size)) {
         (is_v ? host.v_q : host.k_q)[row_id * 256 + d] = (int8_t) q;
         if (threadIdx.x == 0) (is_v ? host.v_scale : host.k_scale)[row_id * 4 + g] = sb;
     }

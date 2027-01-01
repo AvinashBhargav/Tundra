@@ -96,7 +96,7 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
     const int epoch = m.ctl[0] + 1;
     if (threadIdx.x == 0) { s_nmiss = 0; s_lookups = 0; }
     __syncthreads();
-    // 1. hits take this epoch and their reference bit; a missing block is claimed exactly once (-1 -> -2)
+    // 1. hits take this epoch and their reference bit; a missing block is claimed exactly once (host tag -> loading)
     int lookups = 0;
     for (int q = 0; q < n_q; ++q) {
         const int width = steps[q * kStepCount + kStepWidth];
@@ -107,16 +107,16 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
             if (i > 0 && qi[i - 1] / page_size == b) continue;   // ids are ascending: one lookup per block
             ++lookups;
             const int sl = m.page_table[b];
-            if (sl >= 0) {
+            if (memory::device_page(sl)) {
                 m.slot_stamp[sl] = epoch;
                 m.slot_ref[sl] = 1;
-            } else if (sl == -1 && atomicCAS(&m.page_table[b], -1, -2) == -1) {
+            } else if (memory::host_index(sl) == b && atomicCAS(&m.page_table[b], sl, memory::kPageLoading) == sl) {
                 const int idx = atomicAdd(&s_nmiss, 1);
                 if (idx < (int) m.n_slots) {
                     m.miss_block[idx] = b;
                 } else {
                     // #10738: never write past miss_block[n_slots] during overflow windows
-                    m.page_table[b] = -1;
+                    m.page_table[b] = memory::host_id(b);
                 }
             }
         }
@@ -154,10 +154,10 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
     const int placed = got < cap_need ? got : cap_need;
     for (int k = threadIdx.x; k < cap_need; k += RT) {
         const int b = m.miss_block[k];
-        if (k >= placed) { m.page_table[b] = -1; continue; }   // overflow: never happens with a legal n_slots
+        if (k >= placed) { m.page_table[b] = memory::host_id(b); continue; }   // overflow: never happens with a legal n_slots
         const int sl = m.miss_slot[k];
         const int old = m.slot_block[sl];
-        if (old >= 0) m.page_table[old] = -1;
+        if (old >= 0) m.page_table[old] = memory::host_id(old);
         m.slot_block[sl] = b;
         m.slot_stamp[sl] = epoch;
         m.slot_ref[sl] = 1;
@@ -244,7 +244,7 @@ __global__ void copy_kernel(KvStreamMap m, Runs r) {
 
 __global__ void reset_kernel(KvStreamMap m) {
     const long long i0 = (long long) blockIdx.x * blockDim.x + threadIdx.x, st = (long long) gridDim.x * blockDim.x;
-    for (long long i = i0; i < m.n_blocks; i += st) m.page_table[i] = -1;
+    for (long long i = i0; i < m.n_blocks; i += st) m.page_table[i] = memory::host_id(i);
     for (long long i = i0; i < m.n_slots; i += st) {
         m.slot_block[i] = -1;
         m.slot_stamp[i] = -1;
@@ -347,18 +347,18 @@ static_assert(sizeof(KvCopyGroupsFlat<4>) <= 2048, "sm_86 4KB kernel param limit
 __device__ __forceinline__ void probe_block_fast(KvStreamMap& m, int b, int epoch, int& s_nmiss) {
     if (b < 0 || b >= (int) m.n_blocks) return;
     const int sl = m.page_table[b];
-    if (sl >= 0) {
+    if (memory::device_page(sl)) {
         if (m.slot_stamp[sl] != epoch) {
             m.slot_stamp[sl] = epoch;
             m.slot_ref[sl] = 1;
         }
-    } else if (sl == -1 && atomicCAS(&m.page_table[b], -1, -2) == -1) {
+    } else if (memory::host_index(sl) == b && atomicCAS(&m.page_table[b], sl, memory::kPageLoading) == sl) {
         const int idx = atomicAdd(&s_nmiss, 1);
         if (idx < (int) m.n_slots) {
             m.miss_block[idx] = b;
         } else {
             // #10738: never write past miss_block[n_slots] during overflow windows
-            m.page_table[b] = -1;
+            m.page_table[b] = memory::host_id(b);
         }
     }
 }
@@ -540,10 +540,10 @@ __device__ __forceinline__ void resolve_body_fast(KvStreamMap m, const int32_t* 
     const int placed = got < cap_need ? got : cap_need;
     for (int k = threadIdx.x; k < cap_need; k += RT) {
         const int b = m.miss_block[k];
-        if (k >= placed) { m.page_table[b] = -1; continue; }
+        if (k >= placed) { m.page_table[b] = memory::host_id(b); continue; }
         const int sl = m.miss_slot[k];
         const int old = m.slot_block[sl];
-        if (old >= 0) m.page_table[old] = -1;
+        if (old >= 0) m.page_table[old] = memory::host_id(old);
         m.slot_block[sl] = b;
         m.slot_stamp[sl] = epoch;
         m.slot_ref[sl] = 1;

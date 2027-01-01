@@ -3,15 +3,15 @@
 // A streamed QSA layer keeps its AUTHORITATIVE K/V in pinned, device-mapped host memory, laid out exactly as a
 // fully resident pool with the identity page table would be. VRAM holds a pool of `n_slots` pages (one page =
 // `page_size` = 4 cells = one indexer block, all KV heads, K and V: 4,224 B in int8), and the page table becomes a
-// RESIDENCY MAP: `page_table[block]` is the slot holding that block, or -1.
+// RESIDENCY MAP: `page_table[block]` is a device slot or the tagged host block.
 //
 // Every reader (`qsa_decode_attn_*`, `kv_gather_*`) is unchanged: it goes through the page table as before. What
 // changes is that after the selection and before the attention, `kv_stream_resolve` makes every block the
 // selection names resident - on device, inside the captured graphs:
 //   1. one block of 1,024 threads walks the selected ids: a resident block gets this call's epoch and its clock
-//      reference bit, a missing block is claimed once (page_table -1 -> -2) into a miss list;
+//      reference bit, a missing block is claimed once (host ID -> loading) into a miss list;
 //   2. the same block picks one victim slot per miss with a CLOCK sweep (second chance) that never takes a slot
-//      this call uses, re-points the page table (old block -> -1, new block -> slot);
+//      this call uses, re-points the page table (old block -> host ID, new block -> slot);
 //   3. a copy kernel reads the missed blocks from the host copy (zero-copy, over PCIe) into their slots.
 // Writers (`kv_append_*`) write the host copy always, and the slot only if the block is resident, so the slots
 // never go stale and nothing needs invalidating - not after a rejected draft, not on a conversation-cache resume.
@@ -65,7 +65,7 @@ inline KvHostPools kv_hybrid_v_half(const KvHostPools& h) {
 
 /// The residency map of a streamed layer, all device memory at fixed addresses (the graphs bake them in).
 struct KvStreamMap {
-    int32_t* page_table = nullptr;  ///< (n_blocks,) block -> slot, or -1
+    int32_t* page_table = nullptr;  ///< (n_blocks,) block -> tagged location
     int32_t* slot_block = nullptr;  ///< (n_slots,) slot -> block, or -1
     int32_t* slot_stamp = nullptr;  ///< (n_slots,) the resolve epoch that last used the slot
     int32_t* slot_ref = nullptr;    ///< (n_slots,) clock reference bit
@@ -80,9 +80,11 @@ inline constexpr int kKvCtlInts = 16;   ///< [0] epoch [1] hand [2] misses [3] o
 /// Bytes of the map's arrays besides the page table (which the state already has): 5 per-slot ints + ctl.
 inline uint64_t kv_stream_map_bytes(int64_t n_slots) { return (uint64_t) n_slots * 4 * 5 + kKvCtlInts * 4; }
 
-/// Every block evicted: page table all -1, slots free, counters zero.
+/// Every block evicted: identity host tags, slots free, counters zero.
 void kv_stream_reset(const KvStreamMap& m, void* stream);
 
+/// Resolve and copy on the caller stream. A consumer on a different stream
+/// must wait on an event recorded after this call, before reading the map.
 /// Make every block named by the selections of `n_q` queries resident (ids [n_q][cap], width from
 /// steps[q * kStepCount + kStepWidth]). Capturable. `n_slots` must hold the distinct blocks of one call
 /// (n_q x (cap / page_size + 2)); a call that cannot sets ctl[3] (see `kv_stream_counters`).

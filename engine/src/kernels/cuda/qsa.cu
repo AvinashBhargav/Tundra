@@ -136,12 +136,12 @@ __global__ void kv_append_kernel(uint16_t* __restrict__ k_pool, uint16_t* __rest
     // `[page][kv_head][page_size][head_dim]`: one head's consecutive cells are contiguous inside a page.
     // KV streaming: the host copy (identity layout) always, the VRAM page only if the block is resident.
     const long long page = (long long) table[pos / page_size];
-    if (page >= 0) {
+    if (memory::device_page(page)) {
         const long long row = (page * kv_heads + h) * page_size + (pos % page_size);
         k_pool[row * head_dim + d] = store16(kcur[i], storage);
         v_pool[row * head_dim + d] = store16(vcur[i], storage);
     }
-    if (host.k_pool != nullptr) {
+    if (host.k_pool != nullptr && memory::has_backing(page, pos / page_size)) {
         const long long row = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
         host.k_pool[row * head_dim + d] = store16(kcur[i], storage);
         host.v_pool[row * head_dim + d] = store16(vcur[i], storage);
@@ -158,16 +158,16 @@ __global__ void kv_append_steps_kernel(uint16_t* __restrict__ k_pool, uint16_t* 
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= kv_heads * head_dim) return;
     const long long page = (long long) table[pos / page_size];
-    if (page < 0 && host.k_pool == nullptr) return;
+    if (!memory::device_page(page) && host.k_pool == nullptr) return;
     const int h = i / head_dim, d = i - h * head_dim;
     const uint16_t kh = store16(kcur[(size_t) tok * cur_stride + i], storage);
     const uint16_t vh = store16(vcur[(size_t) tok * cur_stride + i], storage);
-    if (page >= 0) {
+    if (memory::device_page(page)) {
         const long long row = (page * kv_heads + h) * page_size + (pos % page_size);
         k_pool[row * head_dim + d] = kh;
         v_pool[row * head_dim + d] = vh;
     }
-    if (host.k_pool != nullptr) {
+    if (host.k_pool != nullptr && memory::has_backing(page, pos / page_size)) {
         const long long row = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
         host.k_pool[row * head_dim + d] = kh;
         host.v_pool[row * head_dim + d] = vh;
@@ -449,6 +449,11 @@ __global__ void kv_gather_kernel(const uint16_t* __restrict__ k_pool, const uint
     const int h = rem / per, q = rem - h * per;
     const int cell = ids[id];
     const long long page = (long long) table[cell / page_size];
+    if (!memory::device_page(page)) {
+        reinterpret_cast<uint2*>(k_scratch)[i] = {};
+        reinterpret_cast<uint2*>(v_scratch)[i] = {};
+        return;
+    }
     const long long src = ((page * kv_heads + h) * page_size + (cell % page_size)) * (long long) per + q;
     const long long dst = (id * kv_heads + h) * (long long) per + q;
     reinterpret_cast<uint2*>(k_scratch)[dst] = reinterpret_cast<const uint2*>(k_pool)[src];
@@ -885,7 +890,7 @@ __global__ void kv_append_fp16_indirect_kernel(const QsaAttnPools* __restrict__ 
     const int i = (int) (blockIdx.x * blockDim.x + threadIdx.x);
     if (i >= kv_heads * head_dim) return;
     const long long page = (long long) p.page_table[pos / page_size];
-    if (page < 0) return;
+    if (!memory::device_page(page)) return;
     const int h = i / head_dim, d = i - h * head_dim;
     const long long row = (page * kv_heads + h) * page_size + (pos % page_size);
     const_cast<uint16_t*>(p.k_pool)[row * head_dim + d] = store16(kcur[(size_t) tok * cur_stride + i], p.storage);

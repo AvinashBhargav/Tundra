@@ -87,6 +87,7 @@
 // The RAW tail is fp32 for the same reason and because it is only `idx_block - 1` rows.
 #pragma once
 #include "strata/memory/kv_format.hpp"
+#include "strata/memory/paged_kv.hpp"
 
 #include "strata/core/geometry.hpp"
 
@@ -108,6 +109,9 @@ struct QsaShapes {
     int64_t page_size = 0;  ///< KV page granule in CELLS; 1 is a legal unpaged configuration
 };
 
+// One engine per process. Set once before any allocation or graph capture.
+inline strata::memory::PagedKvLayout qsa_page_layout{};
+
 /// The real artifact's geometry, so no caller transcribes it by hand.
 inline QsaShapes qsa_real_shapes() {
     QsaShapes s;
@@ -115,9 +119,7 @@ inline QsaShapes qsa_real_shapes() {
     const auto& g = strata::core::kCompiledGeometry;
     s.n_head = g.n_head; s.n_head_kv = g.n_head_kv; s.head_dim = g.head_dim; s.n_rot = g.n_rot;
     s.idx_n_head = g.idx_q_heads; s.idx_dim = g.idx_key_dim; s.idx_block = g.idx_block; s.idx_top_k = g.idx_top_k;
-    // one page = one indexer block (4 cells): the granule KV streaming keeps resident (kv_stream.hpp). The readers
-    // resolve a row per cell anyway, so the page size costs them nothing (measured: identical output and speed).
-    s.page_size = 4;
+    s.page_size = qsa_page_layout.cells();
     return s;
 }
 
@@ -222,8 +224,8 @@ struct QsaIndexerBuffers {
     float* dead = nullptr;
     float* pooled = nullptr;
     int32_t* block_pos = nullptr;
-    const int32_t* page_table = nullptr;  ///< STRATA_SHARED_IDX_POOL=1: logical block -> physical row in pooled
-    int64_t pooled_pages = 0;             ///< physical row capacity of pooled when page_table != nullptr
+    const int32_t* page_table = nullptr;  ///< STRATA_SHARED_IDX_POOL=1: logical page -> physical page for pooled quartets
+    int64_t pooled_pages = 0;             ///< physical KV page count, each containing page_size / 4 rows
 };
 
 /// Append one raw indexer key (IDX_DIM wide, fp32, NEVER normed and NEVER rotated - `ref/qsa.py` L201-210) and

@@ -89,7 +89,7 @@ int run_format(int fmt) {
         std::vector<int32_t> perm((size_t) n_pages);
         for (int64_t i = 0; i < n_pages; ++i) perm[(size_t) i] = (int32_t) i;
         std::shuffle(perm.begin(), perm.end(), rng);
-        for (int64_t i = 0; i < n_pages; ++i) table[(size_t) i] = (rng() % 3 == 0) ? -1 : perm[(size_t) i];
+        for (int64_t i = 0; i < n_pages; ++i) table[(size_t) i] = (rng() % 3 == 0) ? strata::memory::host_id(i) : perm[(size_t) i];
     }
     int32_t* d_table = nullptr;
     if (!ck(cudaMalloc(&d_table, table.size() * 4), "table") ||

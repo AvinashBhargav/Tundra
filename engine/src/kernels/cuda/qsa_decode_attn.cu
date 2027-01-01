@@ -274,9 +274,9 @@ __device__ __forceinline__ void attn_chunk_body(const float* STRATA_PDL_RESTRICT
         if (t < n_here) {
             const int cell = ids[c0 + t];
             const long long page = (long long) p.page_table[cell / page_size];
-            // a block the KV streaming could not make resident keeps page -1 (ctl[3]); its cells are masked
+            // a block the KV streaming could not make resident keeps its host tag (ctl[3]); its cells are masked
             // (score -FLT_MAX, weight 0) instead of being read from before the pool.
-            if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+            if (memory::device_page(page)) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
         }
         srow[t] = r;
     }
@@ -583,7 +583,7 @@ __global__ void __launch_bounds__(THREADS, 2) attn_flash_wmma_slots64_r97_kernel
             if (t < n_here) {
                 const int cell = ids[c0 + t];
                 const long long page = (long long) p.page_table[cell / page_size];
-                if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+                if (memory::device_page(page)) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
             }
             srow[t] = r;
         }
@@ -833,7 +833,7 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_q8_v3_kernel(const float* 
         if (t < n_here) {
             const int cell = ids[c0 + t];
             const long long page = (long long) p.page_table[cell / page_size];
-            if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+            if (memory::device_page(page)) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
         }
         srow[t] = r;
     }
@@ -1051,9 +1051,9 @@ __device__ __forceinline__ void attn_chunk_pre75_body(const float* STRATA_PDL_RE
         if (t < n_here) {
             const int cell = ids[c0 + t];
             const long long page = (long long) p.page_table[cell / page_size];
-            // a block the KV streaming could not make resident keeps page -1 (ctl[3]); its cells are masked
+            // a block the KV streaming could not make resident keeps its host tag (ctl[3]); its cells are masked
             // (score -FLT_MAX, weight 0) instead of being read from before the pool.
-            if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+            if (memory::device_page(page)) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
         }
         srow[t] = r;
     }
@@ -1317,7 +1317,7 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_pre75_c128_r97_kernel(
         if (t < n_here) {
             const int cell = ids[c0 + t];
             const long long page = (long long) p.page_table[cell / page_size];
-            if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+            if (memory::device_page(page)) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
         }
         srow[t] = r;
     }
@@ -1485,7 +1485,7 @@ __global__ void __launch_bounds__(128) attn_chunk_wmma_r97_kernel(
         if (tid < n_here) {
             const int cell = ids[c0_blk + tid];
             const long long page = (long long) p.page_table[cell / page_size];
-            if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+            if (memory::device_page(page)) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
         }
         srow[tid] = r;
     }
@@ -1826,7 +1826,7 @@ __global__ void __launch_bounds__(THREADS, 3) attn_flash_split_r97_kernel(
             if (t < n_here) {
                 const int cell = ids[c0 + t];
                 const long long page = (long long) p.page_table[cell / page_size];
-                if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+                if (memory::device_page(page)) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
             }
             srow[t] = r;
         }
@@ -2076,7 +2076,7 @@ __global__ void __launch_bounds__(THREADS, 2) attn_flash_wmma_split8_r97_kernel(
             if (t < n_here) {
                 const int cell = ids[c0 + t];
                 const long long page = (long long) p.page_table[cell / page_size];
-                if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+                if (memory::device_page(page)) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
             }
             srow[t] = r;
         }
@@ -2408,7 +2408,7 @@ __device__ __forceinline__ void attn_chunk_pre75_pipe_body(const float* q_, cons
         if (t < n_here) {
             const int cell = ids[c0 + t];
             const long long page = (long long) p.page_table[cell / page_size];
-            if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+            if (memory::device_page(page)) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
         }
         srow[t] = r;
     }
@@ -3156,7 +3156,7 @@ attn_chunk_i8_fp16tc_body(const float* q_, const QsaAttnPools& p, const int32_t*
             if (t < n_here) {
                 const int32_t cell = __ldg(ids + (size_t) m * cap + c0 + t);
                 const long long page = (long long) __ldg(p.page_table + cell / page_size);
-                if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+                if (memory::device_page(page)) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
             }
             s_row[t] = r;
         }
@@ -4253,7 +4253,7 @@ __global__ void __launch_bounds__(THREADS) attn_prompt_rx6700_exact_kernel(
             if (t < n_here) {
                 const int cell = ids[c0 + t];
                 const long long page = (long long) p.page_table[cell / page_size];
-                if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+                if (memory::device_page(page)) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
             }
             srow[t] = r;
         }
@@ -4473,7 +4473,7 @@ __global__ void __launch_bounds__(THREADS) attn_prompt_rx6700_fast_kernel(
             if (t < n_here) {
                 const int cell = ids[c0 + t];
                 const long long page = (long long) p.page_table[cell / page_size];
-                if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+                if (memory::device_page(page)) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
             }
             srow[t] = r;
         }
@@ -4763,7 +4763,7 @@ attn_verify_shared_tc_i8_chunk_kernel(const float* q_, QsaAttnPools p, const int
             if (t < n_here) {
                 cell = __ldg(shared_ids + c0 + t);
                 const long long page = (long long) __ldg(p.page_table + cell / page_size);
-                if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+                if (memory::device_page(page)) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
             }
             srow[t] = r;
             scell[t] = cell;
@@ -5087,7 +5087,7 @@ attn_verify_shared_chunk_kernel(const float* q_, QsaAttnPools p,
         if (t < n_here) {
             cell = __ldg(shared_ids + c0 + t);
             const long long page = (long long) __ldg(p.page_table + cell / page_size);
-            if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+            if (memory::device_page(page)) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
         }
         srow[t] = r;
         scell[t] = cell;
@@ -5381,7 +5381,7 @@ attn_cascade_prefix_chunk_kernel(const float* q_, QsaAttnPools p_shared,
         long long r = -1;
         const int cell = c0 + t;
         const long long page = (long long) __ldg(p_shared.page_table + cell / page_size);
-        if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+        if (memory::device_page(page)) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
         srow[t] = r;
     }
     __syncthreads();
@@ -5532,7 +5532,7 @@ attn_cascade_suffix_chunk_kernel(const float* q_, QsaAttnLegacySlots ps,
                                           : (d_cascade->shared_hi + (k_rem - left_len));
             }
             const long long page = (long long) __ldg(p.page_table + cell / page_size);
-            if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+            if (memory::device_page(page)) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
         }
         srow[t] = r;
     }

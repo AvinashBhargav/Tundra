@@ -112,8 +112,8 @@ __global__ void kv_append_q4_kernel(uint8_t* __restrict__ k_q4, uint8_t* __restr
     uint8_t byte;
     const uint16_t d = q4_group(x, t, byte);
     const long long page = (long long) table[pos / page_size];
-    if (page >= 0) q4_store(is_v ? v_q4 : k_q4, (page * kv_heads + h) * page_size + (pos % page_size), b, t, d, byte);
-    if (host.k_q4 != nullptr)
+    if (memory::device_page(page)) q4_store(is_v ? v_q4 : k_q4, (page * kv_heads + h) * page_size + (pos % page_size), b, t, d, byte);
+    if (host.k_q4 != nullptr && memory::has_backing(page, pos / page_size))
         q4_store(is_v ? host.v_q4 : host.k_q4, ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size), b, t,
                  d, byte);
 }
@@ -133,8 +133,8 @@ __global__ void kv_append_q4_batch_kernel(uint8_t* __restrict__ k_q4, uint8_t* _
     const uint16_t d = q4_group(x, th, byte);
     const long long page = (long long) table[pos / page_size];
     const long long row_id = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
-    if (page >= 0) q4_store(is_v ? v_q4 : k_q4, (page * kv_heads + h) * page_size + (pos % page_size), b, th, d, byte);
-    if (host.k_q4 != nullptr) q4_store(is_v ? host.v_q4 : host.k_q4, row_id, b, th, d, byte);
+    if (memory::device_page(page)) q4_store(is_v ? v_q4 : k_q4, (page * kv_heads + h) * page_size + (pos % page_size), b, th, d, byte);
+    if (host.k_q4 != nullptr && memory::has_backing(page, pos / page_size)) q4_store(is_v ? host.v_q4 : host.k_q4, row_id, b, th, d, byte);
     if (stage.k_q4 != nullptr) q4_store(is_v ? stage.v_q4 : stage.k_q4, row_id, b, th, d, byte);
 }
 
@@ -159,6 +159,10 @@ __global__ void kv_gather_q4_kernel(const uint8_t* __restrict__ k_q4, const uint
 
     const int cell = ids[id];
     const long long page = (long long) table[cell / page_size];
+    if (!memory::device_page(page)) {
+        k_scratch[blk_idx * QK4_0 + t] = v_scratch[blk_idx * QK4_0 + t] = 0;
+        return;
+    }
     const long long row = (page * kv_heads + h) * page_size + (cell % page_size);
 
     const block_q4_0* k_blk = reinterpret_cast<const block_q4_0*>(k_q4 + row * bytes_per_head) + b;
@@ -253,7 +257,7 @@ __global__ void kv_append_q4_indirect_kernel(const QsaAttnPools* __restrict__ po
     uint8_t byte;
     const uint16_t d = q4_group(x, t, byte);
     const long long page = (long long) p.page_table[pos / page_size];
-    if (page >= 0) {
+    if (memory::device_page(page)) {
         uint8_t* dst = const_cast<uint8_t*>(is_v ? p.v_q4 : p.k_q4);
         q4_store(dst, (page * kv_heads + h) * page_size + (pos % page_size), b, t, d, byte);
     }

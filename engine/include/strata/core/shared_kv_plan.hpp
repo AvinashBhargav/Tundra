@@ -5,6 +5,8 @@
 // refcount++, and lazy Copy-on-Write split detection on partial page boundaries.
 #pragma once
 
+#include "strata/memory/paged_kv.hpp"
+
 #include <algorithm>
 #include <cstdint>
 #include <string>
@@ -83,7 +85,8 @@ struct SharedKvPageCore {
         int64_t need = 0;
         for (int64_t p = p0; p <= p1; ++p) {
             const int32_t phys = host_pt[p];
-            if (phys < 0 || refcount[(size_t) phys] != 1u) ++need;
+            if (phys != memory::kUnmappedId && (!memory::device_page(phys) || phys >= total_pages)) return -1;
+            if (phys == memory::kUnmappedId || refcount[(size_t) phys] != 1u) ++need;
         }
         return need;
     }
@@ -94,7 +97,7 @@ struct SharedKvPageCore {
         int64_t owned = 0;
         for (int64_t p = 0; p < active_pages; ++p) {
             const int32_t phys = host_pt[p];
-            if (phys >= 0 && (size_t) phys < refcount.size() && refcount[(size_t) phys] == 1u) ++owned;
+            if (memory::device_page(phys) && (size_t) phys < refcount.size() && refcount[(size_t) phys] == 1u) ++owned;
         }
         return owned;
     }
@@ -105,7 +108,7 @@ struct SharedKvPageCore {
         if (first_logical_page >= active_pages) return;
         for (int64_t p = first_logical_page; p < active_pages; ++p) {
             const int32_t phys = host_pt[p];
-            if (phys >= 0) {
+            if (memory::device_page(phys) && phys < total_pages) {
                 if (refcount[(size_t) phys] > 0) {
                     --refcount[(size_t) phys];
                     if (refcount[(size_t) phys] == 0) {
@@ -114,8 +117,8 @@ struct SharedKvPageCore {
                         ++free_ops;
                     }
                 }
-                host_pt[p] = -1;
             }
+            host_pt[p] = memory::kUnmappedId;
         }
         active_pages = first_logical_page;
     }
@@ -143,7 +146,11 @@ struct SharedKvPageCore {
         int64_t need_alloc = 0;
         for (int64_t p = p0; p <= p1; ++p) {
             const int32_t phys = host_pt[p];
-            if (phys < 0 || refcount[(size_t) phys] != 1u) ++need_alloc;
+            if (phys != memory::kUnmappedId && (!memory::device_page(phys) || phys >= total_pages)) {
+                err = "shared_kv_pool: page must be resident before write";
+                return res;
+            }
+            if (phys == memory::kUnmappedId || refcount[(size_t) phys] != 1u) ++need_alloc;
         }
         if (need_alloc == 0) {
             res.ok = true;
@@ -157,14 +164,14 @@ struct SharedKvPageCore {
         }
         for (int64_t p = p0; p <= p1; ++p) {
             const int32_t old_phys = host_pt[p];
-            if (old_phys >= 0 && refcount[(size_t) old_phys] == 1u) continue;
+            if (memory::device_page(old_phys) && refcount[(size_t) old_phys] == 1u) continue;
             const int32_t new_phys = free_list.back();
             free_list.pop_back();
             refcount[(size_t) new_phys] = 1u;
             ++used_pages;
             if (used_pages > peak_used_pages) peak_used_pages = used_pages;
             ++alloc_ops;
-            if (old_phys >= 0) {
+            if (memory::device_page(old_phys)) {
                 const bool partial_head = (p == p0) && ((pos0 % page_size) != 0);
                 const bool partial_tail = (p == p1) && (((pos0 + n_tokens) % page_size) != 0);
                 if (partial_head || partial_tail) {
@@ -190,7 +197,7 @@ struct SharedKvPageCore {
             return false;
         }
         for (int64_t p = 0; p < n_pages_out; ++p) {
-            if (from_pt[p] < 0) {
+            if (!memory::device_page(from_pt[p]) || from_pt[p] >= total_pages) {
                 err = "shared_kv_pool: share_prefix encountered unmapped source page " + std::to_string(p);
                 return false;
             }
@@ -216,7 +223,7 @@ struct SharedKvPageCore {
         src_pages.resize((size_t) n_pages);
         dst_pages.resize((size_t) n_pages);
         for (int64_t p = 0; p < n_pages; ++p) {
-            if (from_pt[p] < 0) {
+            if (!memory::device_page(from_pt[p]) || from_pt[p] >= total_pages) {
                 err = "shared_kv_pool: clone_prefix encountered unmapped source page " + std::to_string(p);
                 return false;
             }
@@ -249,7 +256,7 @@ inline bool shared_kv_coalesce_runs(const int32_t* host_pt, int64_t n_pages,
     runs.clear();
     for (int64_t p = 0; p < n_pages;) {
         const int32_t phys0 = host_pt[p];
-        if (phys0 < 0) {
+        if (!memory::device_page(phys0)) {
             err = "shared_kv_pool: encountered unmapped logical page " + std::to_string(p);
             return false;
         }

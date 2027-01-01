@@ -766,7 +766,7 @@ __global__ void __launch_bounds__(256) qsa_tree_compact_kv_layers_kernel(
                 const int32_t sb = p_src / page_size, so = p_src % page_size;
                 const int32_t db = p_dst / page_size, doff = p_dst % page_size;
                 const long long pg_s = (long long) table[sb], pg_d = (long long) table[db];
-                if (pg_s >= 0 && pg_d >= 0) {
+                if (memory::device_page(pg_s) && memory::device_page(pg_d)) {
                     const long long rs = (pg_s * kv_heads + h) * page_size + so;
                     const long long rd = (pg_d * kv_heads + h) * page_size + doff;
                     for (int i = d; i < head_dim; i += 256) {
@@ -774,7 +774,7 @@ __global__ void __launch_bounds__(256) qsa_tree_compact_kv_layers_kernel(
                         vp[rd * head_dim + i] = vp[rs * head_dim + i];
                     }
                 }
-                if (hkp != nullptr) {
+                if (hkp != nullptr && memory::has_backing(pg_s, sb) && memory::has_backing(pg_d, db)) {
                     const long long hrs = ((long long) sb * kv_heads + h) * page_size + so;
                     const long long hrd = ((long long) db * kv_heads + h) * page_size + doff;
                     for (int i = d; i < head_dim; i += 256) {
@@ -802,7 +802,7 @@ __global__ void __launch_bounds__(256) qsa_tree_compact_kv_layers_kernel(
                 const int32_t sb = p_src / page_size, so = p_src % page_size;
                 const int32_t db = p_dst / page_size, doff = p_dst % page_size;
                 const long long pg_s = (long long) table[sb], pg_d = (long long) table[db];
-                if (pg_s >= 0 && pg_d >= 0) {
+                if (memory::device_page(pg_s) && memory::device_page(pg_d)) {
                     const long long rs = (pg_s * kv_heads + h) * page_size + so;
                     const long long rd = (pg_d * kv_heads + h) * page_size + doff;
                     for (int i = d; i < head_dim; i += 256) {
@@ -814,7 +814,7 @@ __global__ void __launch_bounds__(256) qsa_tree_compact_kv_layers_kernel(
                         vs[rd * groups + d] = vs[rs * groups + d];
                     }
                 }
-                if (hkq != nullptr) {
+                if (hkq != nullptr && memory::has_backing(pg_s, sb) && memory::has_backing(pg_d, db)) {
                     const long long hrs = ((long long) sb * kv_heads + h) * page_size + so;
                     const long long hrd = ((long long) db * kv_heads + h) * page_size + doff;
                     for (int i = d; i < head_dim; i += 256) {
@@ -842,7 +842,7 @@ __global__ void __launch_bounds__(256) qsa_tree_compact_kv_layers_kernel(
                 const int32_t sb = p_src / page_size, so = p_src % page_size;
                 const int32_t db = p_dst / page_size, doff = p_dst % page_size;
                 const long long pg_s = (long long) table[sb], pg_d = (long long) table[db];
-                if (pg_s >= 0 && pg_d >= 0) {
+                if (memory::device_page(pg_s) && memory::device_page(pg_d)) {
                     const long long rs = (pg_s * kv_heads + h) * page_size + so;
                     const long long rd = (pg_d * kv_heads + h) * page_size + doff;
                     for (int i = d; i < q4_bytes; i += 256) {
@@ -850,7 +850,7 @@ __global__ void __launch_bounds__(256) qsa_tree_compact_kv_layers_kernel(
                         vq4[rd * q4_bytes + i] = vq4[rs * q4_bytes + i];
                     }
                 }
-                if (hkq4 != nullptr) {
+                if (hkq4 != nullptr && memory::has_backing(pg_s, sb) && memory::has_backing(pg_d, db)) {
                     const long long hrs = ((long long) sb * kv_heads + h) * page_size + so;
                     const long long hrd = ((long long) db * kv_heads + h) * page_size + doff;
                     for (int i = d; i < q4_bytes; i += 256) {
@@ -877,7 +877,7 @@ __global__ void __launch_bounds__(256) qsa_tree_compact_kv_layers_kernel(
                 const int32_t sb = p_src / page_size, so = p_src % page_size;
                 const int32_t db = p_dst / page_size, doff = p_dst % page_size;
                 const long long pg_s = (long long) table[sb], pg_d = (long long) table[db];
-                if (pg_s >= 0 && pg_d >= 0) {
+                if (memory::device_page(pg_s) && memory::device_page(pg_d)) {
                     const long long rs = (pg_s * kv_heads + h) * page_size + so;
                     const long long rd = (pg_d * kv_heads + h) * page_size + doff;
                     for (int i = d; i < head_dim; i += 256) kq[rd * head_dim + i] = kq[rs * head_dim + i];
@@ -886,11 +886,11 @@ __global__ void __launch_bounds__(256) qsa_tree_compact_kv_layers_kernel(
                 }
                 const long long hrs = ((long long) sb * kv_heads + h) * page_size + so;
                 const long long hrd = ((long long) db * kv_heads + h) * page_size + doff;
-                if (hkq != nullptr) {
+                if (hkq != nullptr && memory::has_backing(pg_s, sb) && memory::has_backing(pg_d, db)) {
                     for (int i = d; i < head_dim; i += 256) hkq[hrd * head_dim + i] = hkq[hrs * head_dim + i];
                     if (d < groups) hks[hrd * groups + d] = hks[hrs * groups + d];
                 }
-                if (hvq4 != nullptr) {
+                if (hvq4 != nullptr && memory::has_backing(pg_s, sb) && memory::has_backing(pg_d, db)) {
                     for (int i = d; i < q4_bytes; i += 256) hvq4[hrd * q4_bytes + i] = hvq4[hrs * q4_bytes + i];
                 }
             }

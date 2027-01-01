@@ -230,7 +230,7 @@ struct QsaState {
     /// K and V go through kv_q4.hpp's Walsh-Hadamard rotation before they are stored, the queries too, the output
     /// back: always for Q4_0, for INT8 by qsa_set_kv_int8_rotate (spreads outlier channels over the scale groups)
     bool kv_rot = false;
-    int32_t* page_table = nullptr;   ///< (n_pages,) logical page -> physical page (-1: not resident, streamed)
+    int32_t* page_table = nullptr;   ///< (n_pages,) logical page -> tagged location (see memory/paged_kv.hpp)
     int64_t n_pages = 0;
     int64_t max_cells = 0;
 

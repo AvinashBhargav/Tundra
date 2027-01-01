@@ -80,7 +80,7 @@ int main() {
     uint16_t *skp1 = dalloc<uint16_t>(q8n), *svp1 = dalloc<uint16_t>(q8n), *skp2 = dalloc<uint16_t>(q8n), *svp2 = dalloc<uint16_t>(q8n);
     auto hkp1 = halloc<uint16_t>(q8n), hvp1 = halloc<uint16_t>(q8n), hkp2 = halloc<uint16_t>(q8n), hvp2 = halloc<uint16_t>(q8n);
     std::vector<int32_t> part_table(pages);
-    for (int i = 0; i < pages; ++i) part_table[i] = (i % 2 == 0) ? (i * 5 + 3) % pages : -1;
+    for (int i = 0; i < pages; ++i) part_table[i] = (i % 2 == 0) ? (i * 5 + 3) % pages : strata::memory::host_id(i);
     int32_t* d_part_table = dalloc<int32_t>(pages);
     ck(cudaMemcpy(d_part_table, part_table.data(), pages * 4, cudaMemcpyHostToDevice), "part_table");
     k::KvHostPools host1{}, host2{};

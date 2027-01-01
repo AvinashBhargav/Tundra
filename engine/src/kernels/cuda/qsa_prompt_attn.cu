@@ -228,7 +228,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
         if (c >= min(CH, n - c0)) return -1;
         const int cell = ids[c0 + c];
         const long long page = (long long) p.page_table[cell / page_size];
-        return page >= 0 ? (page * n_kv_heads + kvh) * page_size + (cell % page_size) : -1;
+        return memory::device_page(page) ? (page * n_kv_heads + kvh) * page_size + (cell % page_size) : -1;
     };
     auto fetch = [&](int c0) {
         if constexpr (PREFETCH) {
@@ -265,7 +265,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
             if (t < nh) {
                 const int cell = ids[c0 + t];
                 const long long page = (long long) p.page_table[cell / page_size];
-                if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+                if (memory::device_page(page)) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
             }
             S.row[t] = r;
         }
@@ -661,7 +661,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_i8_kernel(const float* __
     auto row_of = [&](int cell) -> long long {
         if (cell < 0) return -1;
         const long long page = (long long) __ldg(p.page_table + cell / page_size);
-        return page >= 0 ? (page * n_kv_heads + kvh) * page_size + (cell % page_size) : -1;
+        return memory::device_page(page) ? (page * n_kv_heads + kvh) * page_size + (cell % page_size) : -1;
     };
 #if !STRATA_PA_SM80
     // Turing (no cp.async): the warp's next pieces wait in registers and are stored into their stage after this
@@ -925,7 +925,7 @@ __global__ void __launch_bounds__(THREADS) decode_attn_i8_split_kernel(const flo
     auto row_of = [&](int cell) -> long long {
         if (cell < 0) return -1;
         const long long page = (long long) __ldg(p.page_table + cell / page_size);
-        return page >= 0 ? (page * n_kv_heads + kvh) * page_size + (cell % page_size) : -1;
+        return memory::device_page(page) ? (page * n_kv_heads + kvh) * page_size + (cell % page_size) : -1;
     };
     auto issue = [&](long long r, int st, float& ksr, float& vsr) {
 #pragma unroll
@@ -1374,7 +1374,7 @@ __global__ void __launch_bounds__(THREADS, 3) prompt_attn_i8v3_kernel(const floa
     auto row_of = [&](int cell) -> long long {
         if (cell < 0) return -1;
         const long long page = (long long) __ldg(p.page_table + cell / page_size);
-        return page >= 0 ? (page * n_kv_heads + kvh) * page_size + (cell % page_size) : -1;
+        return memory::device_page(page) ? (page * n_kv_heads + kvh) * page_size + (cell % page_size) : -1;
     };
     // this warp's 64-dim slice of K (kv = 0) or V (1) of the chunk whose rows the lanes hold, and the cells' scales
     auto issue = [&](long long r, int kv) {
@@ -1711,7 +1711,7 @@ __global__ void __launch_bounds__(THREADS, 3) staged_attention(const float* __re
     auto row_of = [&](int cell) -> int {
         if (cell < 0) return -1;
         const int page = (int) __ldg(p.page_table + cell / page_size);
-        return page >= 0 ? (page * n_kv_heads + kvh) * page_size + (cell % page_size) : -1;
+        return memory::device_page(page) ? (page * n_kv_heads + kvh) * page_size + (cell % page_size) : -1;
     };
     // this warp's 64-dim slice of K (kv = 0) or V (1) of the chunk whose rows the lanes hold, and the cells' scales
     auto issue = [&](int r, int kv) {
@@ -2078,7 +2078,7 @@ prompt_attn_i8v3_k8v4_kernel(const float* __restrict__ q, QsaAttnPools p, const 
     auto row_of = [&](int cell) -> long long {
         if (cell < 0) return -1;
         const long long page = (long long) __ldg(p.page_table + cell / page_size);
-        return page >= 0 ? (page * n_kv_heads + kvh) * page_size + (cell % page_size) : -1;
+        return memory::device_page(page) ? (page * n_kv_heads + kvh) * page_size + (cell % page_size) : -1;
     };
     auto issue_k = [&](long long r) {
 #pragma unroll
@@ -2456,7 +2456,7 @@ __global__ void __launch_bounds__(THREADS, 4) prompt_attn_i8v3_tr_kernel(
             const int pg_idx = pow2_pg ? (cell >> pg_shift) : (int) ((unsigned) cell / (unsigned) page_size);
             const int pg_off = pow2_pg ? (cell & pg_mask) : (int) ((unsigned) cell % (unsigned) page_size);
             const int page = __ldg(p.page_table + pg_idx);
-            return page >= 0 ? (int32_t) ((page * n_kv_heads + kvh) * page_size + pg_off) : -1;
+            return memory::device_page(page) ? (int32_t) ((page * n_kv_heads + kvh) * page_size + pg_off) : -1;
         };
         auto issue_kv = [&](int32_t r, int kv, uint16_t& sc_pend) {
             const int8_t* pool = kv == 0 ? p.k_q : p.v_q;
@@ -2805,7 +2805,7 @@ __global__ void __launch_bounds__(THREADS, MIN_BLK) prompt_attn_i8v3_p2_kernel(
     auto row_of = [&](int cell) -> long long {
         if (cell < 0) return -1;
         const long long page = (long long) __ldg(p.page_table + cell / page_size);
-        return page >= 0 ? (page * n_kv_heads + kvh) * page_size + (cell % page_size) : -1;
+        return memory::device_page(page) ? (page * n_kv_heads + kvh) * page_size + (cell % page_size) : -1;
     };
     auto issue = [&](long long r, int kv) {
         const int8_t* pool = kv == 0 ? p.k_q : p.v_q;
@@ -3314,7 +3314,7 @@ prompt_attn_fp16_v3_kernel(const float* __restrict__ q, QsaAttnPools p, const in
                                     const int pg_idx = pow2_pg ? (cell >> pg_shift) : (int) ((unsigned) cell / (unsigned) page_size);
                                     const int pg_off = pow2_pg ? (cell & pg_mask) : (int) ((unsigned) cell % (unsigned) page_size);
                                     const long long page = (long long) __ldg(p.page_table + pg_idx);
-                                    if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + pg_off;
+                                    if (memory::device_page(page)) r = (page * n_kv_heads + kvh) * page_size + pg_off;
                                 }
                             }
                             row_id[i] = r;
@@ -3666,7 +3666,7 @@ prompt_attn_i8v3_p2t_kernel(const float* __restrict__ q, QsaAttnPools p, const i
             const int pg_idx = pow2_pg ? (cell >> pg_shift) : (int) ((unsigned) cell / (unsigned) page_size);
             const int pg_off = pow2_pg ? (cell & pg_mask) : (int) ((unsigned) cell % (unsigned) page_size);
             const long long page = (long long) __ldg(p.page_table + pg_idx);
-            return page >= 0 ? (page * n_kv_heads + kvh) * page_size + pg_off : -1;
+            return memory::device_page(page) ? (page * n_kv_heads + kvh) * page_size + pg_off : -1;
         };
         const uint32_t k_base = (uint32_t) __cvta_generic_to_shared(&S.kv[warp][0][0][0]);
         const uint32_t v_base = (uint32_t) __cvta_generic_to_shared(&S.kv[warp][1][0][0]);
@@ -3995,7 +3995,7 @@ decode_attn_i8_split_p2t_kernel(const float* __restrict__ q, QsaAttnPools p, con
             const int pg_idx = pow2_pg ? (cell >> pg_shift) : (int) ((unsigned) cell / (unsigned) page_size);
             const int pg_off = pow2_pg ? (cell & pg_mask) : (int) ((unsigned) cell % (unsigned) page_size);
             const long long page = (long long) __ldg(p.page_table + pg_idx);
-            return page >= 0 ? (page * n_kv_heads + kvh) * page_size + pg_off : -1;
+            return memory::device_page(page) ? (page * n_kv_heads + kvh) * page_size + pg_off : -1;
         };
         const uint32_t k_base = (uint32_t) __cvta_generic_to_shared(&S.kv[warp][0][0][0]);
         const uint32_t v_base = (uint32_t) __cvta_generic_to_shared(&S.kv[warp][1][0][0]);
@@ -4250,7 +4250,7 @@ decode_attn_i8_split_ozaki_g8_kernel(const float* __restrict__ q, QsaAttnPools p
             const int pg_idx = pow2_pg ? (cell >> pg_shift) : (int) ((unsigned) cell / (unsigned) page_size);
             const int pg_off = pow2_pg ? (cell & pg_mask) : (int) ((unsigned) cell % (unsigned) page_size);
             const long long page = (long long) __ldg(p.page_table + pg_idx);
-            return page >= 0 ? (page * n_kv_heads + kvh) * page_size + pg_off : -1;
+            return memory::device_page(page) ? (page * n_kv_heads + kvh) * page_size + pg_off : -1;
         };
         const uint32_t k_base = (uint32_t) __cvta_generic_to_shared(&S.kv[warp][0][0][0]);
         const uint32_t v_base = (uint32_t) __cvta_generic_to_shared(&S.kv[warp][1][0][0]);
@@ -4594,7 +4594,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_v70_kernel(const float* _
         if (t < min(CH, n)) {
             const int cell = ids[t];
             const long long page = (long long) p.page_table[cell / page_size];
-            if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+            if (memory::device_page(page)) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
         }
         S.row[0][t] = r;
     }
@@ -4841,7 +4841,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_v70_kernel(const float* _
             if (idx < n) {
                 const int cell = ids[idx];
                 const long long page = (long long) p.page_table[cell / page_size];
-                if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+                if (memory::device_page(page)) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
             }
             S.row[rbuf ^ 1][t] = r;
         }
@@ -5098,7 +5098,7 @@ __device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ 
             const int pg_idx = ps_pow2 ? (cell >> ps_shift) : (cell / page_size);
             const int pg_off = ps_pow2 ? (cell & ps_mask)   : (cell % page_size);
             const long long page = (long long) __ldg(p.page_table + pg_idx);
-            if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + pg_off;
+            if (memory::device_page(page)) r = (page * n_kv_heads + kvh) * page_size + pg_off;
         }
         return r;
     };
@@ -5588,7 +5588,7 @@ prompt_attn_wmma_q2_r9700_kernel(const float* __restrict__ q, QsaAttnPools p,
             const int pg_idx = ps_pow2 ? (cell >> ps_shift) : (cell / page_size);
             const int pg_off = ps_pow2 ? (cell & ps_mask)   : (cell % page_size);
             const long long page = (long long) __ldg(p.page_table + pg_idx);
-            if (page >= 0) row = (page * n_kv_heads + kvh) * page_size + pg_off;
+            if (memory::device_page(page)) row = (page * n_kv_heads + kvh) * page_size + pg_off;
         }
         d.row = row;
         d.v[0] = d.v[1] = d.v[2] = d.v[3] = make_uint4(0, 0, 0, 0);
@@ -5891,7 +5891,7 @@ prompt_attn_wmma_iu8_r9700_kernel(const float* __restrict__ q, QsaAttnPools p,
             const int pg_idx = ps_pow2 ? (cell >> ps_shift) : (cell / page_size);
             const int pg_off = ps_pow2 ? (cell & ps_mask)   : (cell % page_size);
             const long long page = (long long) __ldg(p.page_table + pg_idx);
-            if (page >= 0) row = (page * n_kv_heads + kvh) * page_size + pg_off;
+            if (memory::device_page(page)) row = (page * n_kv_heads + kvh) * page_size + pg_off;
         }
 
         // Fetch V (4 x uint4 = 64 bytes/cell) + vsc
@@ -6474,7 +6474,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_wmma_halo_kv_kernel(const
         if (c0 + lane < n) {
             const int cell = __ldg(ids + c0 + lane);
             const long long page = (long long) __ldg(p.page_table + cell / page_size);
-            if (page >= 0) row = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+            if (memory::device_page(page)) row = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
         }
         if (warp == 0) S.valid[lane] = row >= 0;
 
