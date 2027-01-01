@@ -142,7 +142,7 @@ struct LocalPrompt {
         gemm.bf16(p.bf,w.alpha,ab,n,hv,H,2*hv);
         gemm.bf16(p.bf,w.beta,ab+hv,n,hv,H,2*hv);
         pp::gdn_local_prompt(x.memory.ptr+gi*x.stride(),qkv,z,layer.conv.ptr,layer.norm.ptr,
-                             ab,w.dt,w.a,gate,beta,h,qkv,y,hv,n,s);
+                             ab,w.dt,w.a,gate,beta,h,qkv,y,hv,n,r.parts.ptr,Chunk*K*H*sizeof(float),s);
         project(c/2,y);
     }
     void attention(const QsaAttnPools& pools,const QsaShapes& shape,int cells) {
@@ -196,7 +196,8 @@ struct LocalPrompt {
         auto* y=reinterpret_cast<uint16_t*>(shared+n*H);
         room(y+n*F);
         gemm.bf16(p.bf,w.router,logits,n,E,H);
-        router_top10(logits,n,E,K,ids,prob,s);
+        if(!router_top10_variant(logits,n,E,K,ids,prob,s,1))
+            throw std::runtime_error("TP prompt routing failed");
         gemm.bf16(p.bf,w.scalar,scalar,n,1,H);
         gemm.native(p.half,8,layer.gate.ptr,gate,n,F,H);
         gemm.native(p.half,8,layer.up.ptr,up,n,F,H);

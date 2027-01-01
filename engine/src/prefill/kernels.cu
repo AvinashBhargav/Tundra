@@ -6062,9 +6062,47 @@ void f32_to_r16(const float* src, uint16_t* dst, int64_t n, void* stream) {
     check("f32_to_r16");
 }
 #if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+// Reuse the idle decode expert output arena on each rank. The preparation
+// and scan use one local key for every two values, in tiled head order.
+template<int V>
+bool gdn_local_tc(float* state, const float* h, const float* gate, const float* beta, float* y,
+                  int rows, void* scratch, size_t bytes, cudaStream_t s) {
+    constexpr int K = V / 2, Width = V * 256, Tiles = 4;
+    constexpr int Batch = 16384 / V;  // at most 512 value-head chunks
+    constexpr int Heads = (Batch / GCH) * V;
+    constexpr size_t image = Heads * 2 * GCH * GCH;
+    constexpr size_t vectors = Heads / 2 * 4 * GCH * S;
+    constexpr size_t needed = (2 * image + vectors) * sizeof(uint16_t) +
+                              Heads * (sizeof(float) + GCH * sizeof(float4));
+    if (rows < 256 || !scratch || bytes < needed || std::getenv("TUNDRA_TP_SERIAL_SCAN")) return false;
+    int dev = 0, major = 0, smem = 0;
+    constexpr int required = int(kTcScan8cSmem<Tiles, 3>);
+    if (cudaGetDevice(&dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess || major < 8 ||
+        cudaDeviceGetAttribute(&smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess ||
+        smem < required) return false;
+    auto scan = gdn_tc_scan_8c_kernel<Tiles, 3, K, V, Width>;
+    if (cudaFuncSetAttribute(scan, cudaFuncAttributeMaxDynamicSharedMemorySize, required) != cudaSuccess) {
+        cudaGetLastError();
+        return false;
+    }
+    auto* ti = static_cast<uint16_t*>(scratch);
+    auto* pi = ti + image;
+    auto* kq = pi + image;
+    auto* sc = reinterpret_cast<float4*>(kq + vectors);
+    auto* te = reinterpret_cast<float*>(sc + Heads * GCH);
+    for (int first = 0; first < rows; first += Batch) {
+        int nch = (std::min(rows - first, Batch) + GCH - 1) / GCH;
+        gdn_tc_prep_kernel<3, K, V, Width><<<dim3(nch, K), 256, kTcPrepSmem, s>>>(
+            h, gate, beta, ti, te, sc, kq, pi, first, rows);
+        gdn_tc_scan_8c_kernel<Tiles, 3, K, V, Width><<<V * Tiles, 128, required, s>>>(
+            state, h, ti, te, sc, kq, pi, y, first, nch, rows);
+    }
+    return true;
+}
 void gdn_local_prompt(float* state, const float* qkv, const float* z, const float* conv, const float* norm,
                       const float* ab, const float* dt, const float* a, float* gate, float* beta, float* h,
-                      float* y, uint16_t* output, int heads, int rows, void* stream) {
+                      float* y, uint16_t* output, int heads, int rows, void* scratch, size_t bytes, void* stream) {
     auto run = [&]<int V>() {
         constexpr int KHeads = V/2, Channels = V*256;
         auto s = static_cast<cudaStream_t>(stream);
@@ -6073,7 +6111,8 @@ void gdn_local_prompt(float* state, const float* qkv, const float* z, const floa
         gdn_conv_l2_reg_kernel<Channels,KHeads><<<dim3(Channels/S,(rows+CONV_L2_TILE-1)/CONV_L2_TILE),S,0,s>>>(
             history,qkv,conv,h,rows,1.e-6f);
         gdn_conv_hist_kernel<<<Channels/S,S,0,s>>>(history,qkv,rows,Channels);
-        gdn_local_scan<V><<<V*NCB,dim3(CB,RG),0,s>>>(state,h,gate,beta,y,rows);
+        if (!gdn_local_tc<V>(state,h,gate,beta,y,rows,scratch,bytes,s))
+            gdn_local_scan<V><<<V*NCB,dim3(CB,RG),0,s>>>(state,h,gate,beta,y,rows);
         gdn_out_norm_kernel<V><<<dim3(rows,V),S,0,s>>>(z,norm,1.e-6f,y,output,V*S);
         check("local GDN prompt");
     };

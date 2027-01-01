@@ -126,8 +126,6 @@
                         df2_tap_rows(x.mix.ptr,win.taps[l],win.tap_stride,H,1,n,st);
 #endif
                     int width=x.channels/2;
-                    native_mmvq(8,r.layer[l].projection.ptr,r.xq.ptr,r.parts.ptr,H,
-                                qsa?width*9/4:3*width,n,st);
                     if(qsa) {
                         x.attention(l,win,r,pools(l,i,session->qsa_states[l/4]),shape,cells,st);
                         native_quantize_q8_1(r.shared.ptr,r.xq.ptr,n*width,1,st);

@@ -40,7 +40,7 @@
 
 namespace strata::prefill {
 void gdn_local_prompt(float*,const float*,const float*,const float*,const float*,const float*,const float*,
-                      const float*,float*,float*,float*,float*,uint16_t*,int,int,void*);
+                      const float*,float*,float*,float*,float*,uint16_t*,int,int,void*,size_t,void*);
 }
 namespace tundra::frost {
 const void* decode_codebook();
@@ -193,19 +193,24 @@ struct Rank {
         hq.alloc(Chunk*F/32*36);
         routes.alloc(1);
     }
+    cudaStream_t branch(cudaStream_t main) {
+        check(cudaEventRecord(aux.ready,main),"local input");
+        check(cudaStreamWaitEvent(aux.stream,aux.ready,0),"local start");
+        return aux.stream;
+    }
+    void finish() { check(cudaEventRecord(aux.done,aux.stream),"local finish"); }
+    void join(cudaStream_t main) { check(cudaStreamWaitEvent(main,aux.done,0),"local join"); }
     void start_shared(int l,int n,cudaStream_t main) {
         // This branch only reads xq. Its activations occupy the start of gu,
         // disjoint from the concurrent routed experts' scratch.
-        check(cudaEventRecord(aux.ready,main),"shared input");
-        auto s=aux.stream;
-        check(cudaStreamWaitEvent(s,aux.ready,0),"shared start");
+        auto s=branch(main);
         const auto& w=layer[l];
         native_mmvq(8,w.gate.ptr,xq.ptr,gu.ptr,H,F,n,s);
         native_mmvq(8,w.up.ptr,xq.ptr,gu.ptr+n*F,H,F,n,s);
         native_swiglu_quantize_q8_1(gu.ptr,gu.ptr+n*F,hq.ptr,F*n,1,s);
         native_mmvq(8,w.down.ptr,hq.ptr,shared.ptr,F,H,n,s);
 
-        check(cudaEventRecord(aux.done,s),"shared finish");
+        finish();
     }
     void routed(int l,int n,const int* ids,const float* prob,const float* scalar,cudaStream_t s) {
         const auto& w=layer[l];
@@ -215,7 +220,7 @@ struct Rank {
         check(cudaGetLastError(),"TP route");
         native_expert_grouped(a,m->ptr,m->start,&m->count,m->dst,m->tok,n*K,n*K,
                               xq.ptr,gu.ptr+2*n*F,parts.ptr,s);
-        check(cudaStreamWaitEvent(s,aux.done,0),"shared join");
+        join(s);
         native_moe_combine_multi_hits_gated(parts.ptr,prob,shared.ptr,scalar,result.ptr,H,K,n,s);
     }
 };

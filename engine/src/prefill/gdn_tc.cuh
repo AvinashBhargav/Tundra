@@ -369,7 +369,7 @@ __device__ __forceinline__ void gtc_update_state(float (&s)[16][4], const float 
 // P differ from gdn_chunk_prep_kernel's by that.
 constexpr size_t kTcPrepSmem = (size_t) 4 * GCH * GTC_KP * 2 + 2 * GCH * GTP * 4;   // the images, then k_t.k_i and q_t.k_i
 static_assert(VPK * GCH * GTP * 4 <= 4 * GCH * GTC_KP * 2, "gdn_tc_prep_kernel: A fits where the images were");
-template <bool FUSE_QK, int NP_PREP = 3>
+template <bool FUSE_QK, int NP_PREP = 3, int Keys = HK, int Values = HV, int Channels = C>
 __device__ __forceinline__ void gdn_tc_prep_body(float* gsm, const float* __restrict__ h,
                                                  const float* __restrict__ gate, const float* __restrict__ beta,
                                                  uint16_t* __restrict__ ti, float* __restrict__ te,
@@ -377,6 +377,8 @@ __device__ __forceinline__ void gdn_tc_prep_body(float* gsm, const float* __rest
                                                  uint16_t* __restrict__ pi, int64_t t0, int64_t T,
                                                  const float* __restrict__ qkv, const float* __restrict__ conv_w,
                                                  const float* __restrict__ hist, float l2eps) {
+    constexpr int HK = Keys, HV = Values, C = Channels;
+    static_assert(Values == VPK * Keys);
     uint16_t* im = reinterpret_cast<uint16_t*>(gsm);   // [4][GCH][GTC_KP]  k hi, k lo, q hi, q lo (x 2^8)
     float* skk = gsm + 4 * GCH * GTC_KP / 2;           // [GCH][GTP]  k_t.k_i
     float* sqk = skk + GCH * GTP;                      // [GCH][GTP]  q_t.k_i
@@ -578,14 +580,14 @@ __device__ __forceinline__ void gdn_tc_prep_body(float* gsm, const float* __rest
     if (i == 0) te[(int64_t) ch * HV + vh] = gtc_pow2(-et);
 }
 
-template <int NP_PREP = 3>
+template <int NP_PREP = 3, int Keys = HK, int Values = HV, int Channels = C>
 __global__ void __launch_bounds__(256) gdn_tc_prep_kernel(const float* __restrict__ h, const float* __restrict__ gate,
                                                           const float* __restrict__ beta, uint16_t* __restrict__ ti,
                                                           float* __restrict__ te, float4* __restrict__ sc,
                                                           uint16_t* __restrict__ kq, uint16_t* __restrict__ pi,
                                                           int64_t t0, int64_t T) {
     extern __shared__ __align__(16) float gsm[];
-    gdn_tc_prep_body<false, NP_PREP>(gsm, h, gate, beta, ti, te, sc, kq, pi, t0, T, nullptr, nullptr, nullptr, 1e-6f);
+    gdn_tc_prep_body<false, NP_PREP, Keys, Values, Channels>(gsm, h, gate, beta, ti, te, sc, kq, pi, t0, T, nullptr, nullptr, nullptr, 1e-6f);
 }
 
 template <int NP_PREP = 3>
@@ -956,11 +958,13 @@ __device__ __forceinline__ void gtc_update_state_8c(float (&s)[8][4], const floa
     }
 }
 
-template <int NTL = 4, int NP = 3>
+template <int NTL = 4, int NP = 3, int Keys = HK, int Values = HV, int Channels = C>
 __global__ void __launch_bounds__((GTC_CW8 / NTL) * 32, (NP == 1 && NTL >= 8) ? 2 : 1)
 gdn_tc_scan_8c_kernel(float* __restrict__ state, const float* __restrict__ h, const uint16_t* __restrict__ tig_,
                       const float* __restrict__ teg, const float4* __restrict__ scg, const uint16_t* __restrict__ kqg,
                       const uint16_t* __restrict__ pig, float* __restrict__ oc_out, int64_t t0, int nch, int64_t T) {
+    constexpr int HK = Keys, HV = Values, C = Channels;
+    static_assert(Values == VPK * Keys);
     static_assert(GTC_CW8 % NTL == 0, "gdn_tc_scan_8c_kernel: tiles of whole warps");
     constexpr int NW = GTC_CW8 / NTL;
     static_assert(NW >= 2 && (NW % 2) == 0, "gdn_tc_scan_8c_kernel: paired warps for 16-column scale parity");

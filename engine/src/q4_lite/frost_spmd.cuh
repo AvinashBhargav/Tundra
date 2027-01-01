@@ -225,9 +225,13 @@ struct Local {
         float* gate=ab.ptr+gi*MaxT*hv;
         float* beta=gate+30*MaxT*hv;
         const auto& w=weights[l];
+        // The two scalar gates read the HC result independently of QKV/Z.
+        gdn_ab_multi(mix.ptr,w.alpha,w.beta,w.dt,w.a,gate,beta,H,hv,n,r.branch(s));
+        r.finish();
+        native_mmvq(8,r.layer[l].projection.ptr,r.xq.ptr,r.parts.ptr,H,3*c/2,n,s);
         unpack_gdn<<<dim3(c/256,n),256,0,s>>>(r.parts.ptr,input,scratch.ptr,c,n);
-        gdn_conv_ab_multi(state+c*64,input,r.layer[l].conv.ptr,activated,c,hv,epsilon,n,0,false,
-                          mix.ptr,w.alpha,w.beta,w.dt,w.a,gate,beta,H,hv,s);
+        gdn_conv_l2_multi(state+c*64,input,r.layer[l].conv.ptr,activated,c,hv,epsilon,n,s);
+        r.join(s);
         gdn_step_norm_multi(state,activated,c,gate,beta,scratch.ptr,r.layer[l].norm.ptr,
                             epsilon,r.shared.ptr,hv/2,hv,n,nullptr,s,0,r.xq.ptr);
     }
@@ -249,23 +253,28 @@ struct Local {
         float* ik=(rank?keys.ptr:win.keys)+qi*win.max_rows*128;
         float* saved=(rank?tails.ptr:win.tails)+qi*Tail;
         const auto* steps=rank?step.ptr:win.steps;
+        // The replicated indexer needs only the HC output and step metadata.
+        auto ix=r.branch(s);
+        native_mmvq(8,r.layer[l].projection.ptr,r.xq.ptr,r.parts.ptr,H,width*9/4,n,s);
         qsa_unpack<<<dim3(nh,n),256,0,s>>>(r.parts.ptr,qg,q,k,v,width);
-        auto norm=[&](float* x,const float* gamma,int heads,int dim,int offset) {
-            native_qsa_rms_norm_rope(x,dim,gamma,x,n*heads,dim,shape.n_rot,epsilon,rope_scaling(),pos.ptr+offset,s);
+        auto norm=[&](float* x,const float* gamma,int heads,int dim,int offset,cudaStream_t st) {
+            native_qsa_rms_norm_rope(x,dim,gamma,x,n*heads,dim,shape.n_rot,epsilon,rope_scaling(),pos.ptr+offset,st);
         };
-        norm(k,w.kn,nh/8,256,n*nh);
+        norm(k,w.kn,nh/8,256,n*nh,s);
         kv_append_q8_steps(const_cast<int8_t*>(pools.k_q),const_cast<int8_t*>(pools.v_q),
             const_cast<uint16_t*>(pools.k_scale),const_cast<uint16_t*>(pools.v_scale),pools.page_table,
             steps,kStepCount,k,v,kv,n,shape,s,nullptr);
-        norm(q,w.qn,nh,256,0);
-        bf16_gemv_fp32_mmvf_multi(mix.ptr,H,w.ik,ik,128,H,128,n,s);
-        copy_from_mapped(saved,rank?tail.ptr+qi*Tail:index[qi].tail,Tail,s);
+        norm(q,w.qn,nh,256,0,s);
+        bf16_gemv_fp32_mmvf_multi(mix.ptr,H,w.ik,ik,128,H,128,n,ix);
+        copy_from_mapped(saved,rank?tail.ptr+qi*Tail:index[qi].tail,Tail,ix);
         native_qsa_indexer_append_steps(ik,steps+kStepPos,kStepCount,n,0,w.ikn,epsilon,
-                                        index[qi],shape,cells,rope_scaling(),s);
-        bf16_gemv_fp32_mmvf_multi(mix.ptr,H,w.iq,iq,512,H,512,n,s);
-        norm(iq,w.iqn,4,128,n*(nh+nh/8));
-        qsa_block_scores(index[qi].pooled,index[qi].dead,iq,steps,n,blocks,shape,score.ptr,s);
-        qsa_block_topk(score.ptr,steps,n,blocks,cap,shape,selected.ptr,s);
+                                        index[qi],shape,cells,rope_scaling(),ix);
+        bf16_gemv_fp32_mmvf_multi(mix.ptr,H,w.iq,iq,512,H,512,n,ix);
+        norm(iq,w.iqn,4,128,n*(nh+nh/8),ix);
+        qsa_block_scores(index[qi].pooled,index[qi].dead,iq,steps,n,blocks,shape,score.ptr,ix);
+        qsa_block_topk(score.ptr,steps,n,blocks,cap,shape,selected.ptr,ix);
+        r.finish();
+        r.join(s);
         qsa_decode_attn_batch(q,pools,selected.ptr,steps,cap,shape,attn.ptr,r.shared.ptr,n,s);
         native_qsa_gate_apply(r.shared.ptr,qg,r.shared.ptr,n*nh,256,s);
     }
