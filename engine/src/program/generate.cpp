@@ -102,6 +102,7 @@
 #include "strata/core/slot_gdn_vmm.hpp"
 #include "strata/core/slot_kv_vmm.hpp"
 #include "strata/core/co_read.hpp"
+#include "strata/core/shared_kv_budget.hpp"
 #include "strata/program/slot_slim.hpp"
 #include "strata/core/layout.hpp"
 #include "strata/core/session.hpp"
@@ -8142,6 +8143,8 @@ int main(int argc, char** argv) {
         if (o.kv_resident <= 0 && strata::core::rtx30_q4_feature_exact("STRATA_RTX30_Q4_SHARED_KV", true)) {
             set_rtx30_dflt("STRATA_SHARED_KV_POOL", "1");
             set_rtx30_dflt("STRATA_PREFIX_COW", "1");
+            // Serving graphs materialize the logits. Keep explicit argmax experiments available.
+            set_rtx30_dflt("STRATA_VHEAD_BITPLANE", "0");
         }
         if (o.no_prefill_borrow && strata::core::rtx30_q4_feature_exact("STRATA_RTX30_Q4_GREEN_SERVE", true)) {
             const auto card = strata::core::rtx30_q4_card_info(primary_device);
@@ -10080,6 +10083,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: layer split: CUDA%d holds its weights; %.2f GiB free (its session "
                                  "follows)\n", st.dev, (double) fb / 1073741824.0);
         }
+    strata::core::SharedKvBudget shared_budget;
     // Universal Automatic VRAM->RAM KV Spill & Multi-Slot (C8/C16/C32) Hot-MoE-Expert Protection (zero env vars).
     // Opt-out via STRATA_KV_AUTO_RESIDENT=0; legacy STRATA_KV_EXPERT_BALANCE=1 also honored.
     {
@@ -10239,6 +10243,15 @@ int main(int argc, char** argv) {
         }
         ki.avg_expert_blob = avg_b;
         ki.experts_all_bytes = exp_total;
+        if (skv_pool_active && ki.single_gpu && ki.batch >= 2 && ki.asked_kv_resident <= 0) {
+            const auto experts = ki.auto_cache ? exp_total :
+                std::min(exp_total, (uint64_t) std::max<int64_t>(o.expert_cache, 0) * max_b);
+            // device_free_bytes already excludes the dense projections. Price the
+            // remaining loader allocations, scratch headroom and two frozen states.
+            shared_budget.pending = fixed_b + experts + (512ull << 20);
+            shared_budget.granularity = qs.page_size;
+            shared_budget.page = ki.n_qsa_layers * ki.kv_bytes_per_cell_per_layer * qs.page_size;
+        }
 
         // Host pinned RAM safety gate (Linux cgroup v1/v2, Windows commit & WDDM DXGI, Linux AMDGPU ttm.pages_limit).
         strata::core::detail::HostMemory hm{};
@@ -10429,21 +10442,27 @@ int main(int argc, char** argv) {
             int64_t shared_kv_cells = 0;
             if (shared_kv_want) {
                 const int64_t env_cells = strata::core::shared_kv_pool_cells_env();
-                if (env_cells > 0) {
-                    shared_kv_cells = std::max<int64_t>(env_cells, o.max_context);
-                } else if (kqp_cuda_24gb_skv && !strata::core::shared_kv_pool_enabled()) {
-                    // On <=26 GiB CUDA GPUs at --batch >= 32, cap the auto floor at 20,480 cells (vs batch*512=32,768)
-                    // so 10,240/10,240 Q4_K_S experts remain 100% VRAM-resident with zero CPU spill on 24 GB 4090/3090.
-                    const int64_t kqp_skv_floor = (o.batch >= 32) ? 20480 : ((int64_t) o.batch * 512);
-                    shared_kv_cells = std::max<int64_t>(o.max_context, kqp_skv_floor);
+                if (shared_budget.page) {
+                    strata::core::SharedKvSessionConfig layout{};
+                    layout.arena = std::make_shared<strata::core::SharedKvArena>();
+                    layout.arena->idx_pooled_enabled = strata::core::shared_kv_paged_index(g);
+                    auto budget = shared_budget;
+                    if (layout.arena->idx_pooled_enabled)
+                        budget.page += g.n_qsa_layers() * g.idx_key_dim * sizeof(float);
+                    budget.pending += strata::core::session_bytes(g, o.max_context, K, 0, hi0, &layout);
+                    strata::core::QsaState rope_owner{};
+                    layout.share_rope_from = &rope_owner;
+                    layout.borrow_scratch = true;
+                    const auto slim = strata::core::session_bytes(g, o.max_context, K, 0, hi0, &layout);
+                    budget.pending += (o.batch + 2ull) * slim;
+                    shared_kv_cells = budget.cells(o.max_context, o.batch, strata::core::device_free_bytes(), env_cells);
                 } else {
-                    const int64_t mult = strata::core::prefix_cow_enabled() ? 2 : std::min<int64_t>(o.batch + 1, 4);
-                    shared_kv_cells = std::min<int64_t>((int64_t) (o.batch + 1) * o.max_context, o.max_context * mult);
-                    if (strata::core::kqp_amd_batch() && o.batch >= 16) {
-                        const int64_t kqp_min_cells = (int64_t) o.batch * 512;
-                        shared_kv_cells = std::min<int64_t>((int64_t) (o.batch + 1) * o.max_context,
-                                                            std::max<int64_t>(shared_kv_cells, kqp_min_cells));
-                    }
+                    // Split and integrated devices need their own rank-local budgets.
+                    const int64_t floor = kqp_cuda_24gb_skv && o.batch >= 32 ? 20480 :
+                        (strata::core::kqp_amd_batch() || kqp_cuda_24gb_skv ? (int64_t) o.batch * 512 : 0);
+                    const int64_t copies = strata::core::prefix_cow_enabled() ? 2 : std::min(o.batch + 1, 4);
+                    shared_kv_cells = env_cells > 0 ? std::max<int64_t>(env_cells, o.max_context) :
+                        std::max<int64_t>(floor, copies * o.max_context);
                 }
                 const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
                 const int64_t hi0_eff = hi0 < 0 ? g.n_layers : hi0;
@@ -10455,6 +10474,11 @@ int main(int argc, char** argv) {
                 if (!a0) {
                     std::fprintf(stderr, "strata generate: WARNING: STRATA_SHARED_KV_POOL=1 disabled (%s)\n", skv_err.c_str());
                 } else {
+                    std::fprintf(stderr, "strata generate: shared KV requested=%lld physical=%lld cells "
+                                         "page=%lld shared_idx=%d pool=%.3f MiB override=%lld\n",
+                                 (long long) o.batch * o.max_context, (long long) (a0->total_pages * a0->page_size),
+                                 (long long) a0->page_size, (int) a0->idx_pooled_enabled,
+                                 (double) a0->device_bytes / 1048576.0, (long long) env_cells);
                     shared_kv_arenas.push_back(std::move(a0));
                     for (size_t si = 0; si < stages.size(); ++si) {
                         const int64_t q_lo = stages[si]->lb / I, q_hi = stages[si]->le / I;

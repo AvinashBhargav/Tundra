@@ -1,6 +1,6 @@
 // include/strata/core/shared_idx_pool_contract.hpp - B2 Pooled CoW idx_pooled inside SharedKvArena.
 //
-// Strictly opt-in (default OFF):
+// Default for compatible native shared arenas. Set STRATA_SHARED_IDX_POOL=0 to opt out.
 //   STRATA_SHARED_IDX_POOL=1   Store FP32 QSA indexer pooled keys (`idx_pooled`, 512 B/block) inside
 //                              SharedKvArena as a 1:1 CoW-refcounted plane alongside K/V pages
 //                              (exact bijection: idx_block == page_size == 4). Requires
@@ -45,7 +45,8 @@ inline bool shared_idx_pool_enabled() {
     return false;
 #else
     static const bool on = [] {
-        return parse_bool_env(std::getenv("STRATA_SHARED_IDX_POOL"));
+        const auto* setting = std::getenv("STRATA_SHARED_IDX_POOL");
+        return !setting || parse_bool_env(setting);
     }();
     return on;
 #endif

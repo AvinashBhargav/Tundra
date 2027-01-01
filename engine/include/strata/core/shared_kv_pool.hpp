@@ -134,6 +134,8 @@ struct SharedKvSessionConfig {
     const SessionState* scratch_owner = nullptr;
 };
 
+bool shared_kv_paged_index(const ModelGeometry& g);
+
 /// Allocate a SharedKvArena on `device` for `n_qsa_layers` layers holding `total_cells` pooled cells.
 /// `enable_idx_pool`: allows STRATA_SHARED_IDX_POOL=1 to carve pooled CoW idx_pooled inside this arena
 /// (pass false for arenas that have no QSA indexer, e.g. MTP drafter).

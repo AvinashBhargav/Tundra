@@ -4065,7 +4065,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         // were previously unscored. Leaves st.idx_tail and st.idx_pooled untouched.
                         int32_t* const st_sel = step_tree_attn_ + tb * kStepCount;
                         qsa_tree_fill_sel_steps(step_ + tb * kStepCount, st_sel, d_tree_anc_, n, s, ns);
-                        if (sel_long_) {
+                        if (st.idx_pooled_shared) {
+                            qsa_block_scores_paged(selector_op_, st.idx_pooled, st.idx_dead, st.page_table,
+                                                   qidx_ + tb * IQ * ID, st_sel, n, max_blocks_, s,
+                                                   scores_ + (size_t) tb * max_blocks_, ns);
+                        } else if (sel_long_) {
                             qsa_block_scores_long(st.idx_pooled, st.idx_dead, qidx_ + tb * IQ * ID, st_sel, n,
                                                   max_blocks_, s, scores_ + (size_t) tb * max_blocks_, ns, -1);
                         } else {

@@ -1,5 +1,6 @@
 // src/core/shared_kv_pool_test.cpp - SharedKvPageCore refcounting, CoW boundary split & atomic OOM rollback (CPU).
 #include "strata/core/shared_kv_plan.hpp"
+#include "strata/core/shared_kv_budget.hpp"
 #include "strata/core/batch_rows.hpp"
 #include "strata/core/co_read.hpp"
 
@@ -37,6 +38,11 @@ int main() {
                   "pending, sync or late GPU error overrides OOM without skipping any stage or retrying");
         }
     }
+    const SharedKvBudget budget{100, 47360, 4};
+    check(budget.cells(8192, 8, 1ull << 30, 0) == 65536, "budget fits eight independent 8K contexts");
+    check(budget.cells(8192, 8, 100 + 47360 * 4100, 0) == 16400, "physical pool honors free bytes");
+    check(budget.cells(8192, 8, 10, 0) == 8192, "low VRAM does not wrap");
+    check(budget.cells(8192, 8, 10, 16384) == 16384, "manual cell count wins");
     SharedKvPageCore pool;
     pool.init(32, 4);  // 32 pages = 128 cells
     check(pool.total_pages == 32 && pool.used_pages == 0 && pool.free_list.size() == 32,

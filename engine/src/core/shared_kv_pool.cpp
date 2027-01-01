@@ -2,6 +2,7 @@
 #include "strata/core/shared_kv_pool.hpp"
 
 #include "strata/core/device.hpp"
+#include "strata/kernels/e12_decode_contract.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/session.hpp"
 #include "strata/core/shared_idx_pool_contract.hpp"
@@ -158,6 +159,19 @@ SharedKvBinding::~SharedKvBinding() {
     }
 }
 
+bool shared_kv_paged_index(const ModelGeometry& g) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
+    const auto s = qsa_shapes(g);
+    return shared_idx_pool::shared_idx_pool_enabled() &&
+           !strata::kernels::e12_decode::e12_decode_enabled() &&
+           strata::kernels::native_qsa_indexer_enabled() &&
+           shared_idx_pool::shared_idx_pool_eligible(s.idx_block, s.page_size, s.idx_dim, 1);
+#else
+    (void) g;
+    return false;
+#endif
+}
+
 std::shared_ptr<SharedKvArena> shared_kv_create_arena(const ModelGeometry& g, int64_t n_qsa_layers, int64_t qsa_ord0,
                                                       int64_t total_cells, int kv_format, bool kv_rot, int device,
                                                       std::string& err, bool enable_idx_pool) {
@@ -209,15 +223,7 @@ std::shared_ptr<SharedKvArena> shared_kv_create_arena(const ModelGeometry& g, in
     for (int a = 0; a < arena->n_arrays; ++a)
         per_layer_bytes += align256((uint64_t) total_pages * (uint64_t) arena->array_page_bytes[a]);
 
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
-    const bool want_idx = enable_idx_pool &&
-                          shared_idx_pool::shared_idx_pool_enabled() &&
-                          strata::kernels::native_qsa_indexer_enabled() &&
-                          shared_idx_pool::shared_idx_pool_eligible(s.idx_block, s.page_size, s.idx_dim, total_pages);
-#else
-    (void) enable_idx_pool;
-    const bool want_idx = false;
-#endif
+    const bool want_idx = enable_idx_pool && shared_kv_paged_index(g);
     if (want_idx) {
         arena->idx_pooled_enabled = true;
         arena->idx_page_bytes = (size_t) s.idx_dim * sizeof(float);

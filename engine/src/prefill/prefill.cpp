@@ -5333,7 +5333,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         }
     }
     ScopedIdxStage paged_idx_stage{nullptr, 0, m.cs};
-    if (strata::core::shared_idx_pool::shared_idx_pool_enabled() &&
+    if (ss.shared_kv && ss.shared_kv->arena && ss.shared_kv->arena->idx_pooled_enabled &&
         g.n_qsa_layers() > 0 && ss.qsa_states != nullptr && ss.qsa_alloc > 0) {
         int64_t max_shared_rows = 0;
         for (int64_t j = 0; j < ss.qsa_alloc; ++j) {

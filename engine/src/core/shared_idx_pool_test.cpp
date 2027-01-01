@@ -155,7 +155,7 @@ void test_env_eligibility_and_vram_table() {
     check(!shared_idx_pool_enabled(), "non-CUDA guard forces shared_idx_pool_enabled() == false");
 #else
     if (std::getenv("STRATA_SHARED_IDX_POOL") == nullptr) {
-        check(!shared_idx_pool_enabled(), "unset STRATA_SHARED_IDX_POOL defaults OFF");
+        check(shared_idx_pool_enabled(), "eligible shared index defaults on");
     }
 #endif
 
