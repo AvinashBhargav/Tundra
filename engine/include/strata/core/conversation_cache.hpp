@@ -57,6 +57,35 @@ struct ConversationImageKey {
     bool operator==(const ConversationImageKey&) const = default;
 };
 
+namespace conversation_detail {
+// For eviction accounting only. Never use a fingerprint to authorize a restore.
+// O(1)-bounded prefix fingerprint (<= 128 token probes regardless of prompt length) covering head,
+// strided interior, and exact tail of [0..len), so continuations match while siblings sharing a shorter
+// system prompt diverge at the tail.
+inline uint64_t token_prefix_hash(const std::vector<int32_t>& ids, size_t len,
+                                  const std::vector<ConversationImageKey>& imgs) noexcept {
+    uint64_t h = UINT64_C(14695981039346656037) ^ static_cast<uint64_t>(len);
+    auto mix = [&](uint64_t v) noexcept { h ^= v; h *= UINT64_C(1099511628211); };
+    const size_t head = len < size_t{32} ? len : size_t{32};
+    for (size_t i = 0; i < head; ++i) mix(static_cast<uint64_t>(static_cast<uint32_t>(ids[i])));
+    const size_t tail_start = len > size_t{64} ? (len - size_t{64}) : head;
+    if (tail_start > head) {
+        const size_t span = tail_start - head;
+        const size_t step = span > size_t{32} ? (span / size_t{32}) : size_t{1};
+        for (size_t i = head, probes = 0; i < tail_start && probes < size_t{32}; i += step, ++probes)
+            mix(static_cast<uint64_t>(static_cast<uint32_t>(ids[i])));
+    }
+    for (size_t i = tail_start; i < len; ++i) mix(static_cast<uint64_t>(static_cast<uint32_t>(ids[i])));
+    size_t img_probes = 0;
+    for (const auto& im : imgs) {
+        if (im.start >= static_cast<int64_t>(len)) continue;
+        mix(static_cast<uint64_t>(im.start) ^ im.hash);
+        if (++img_probes >= size_t{16}) break;
+    }
+    return h;
+}
+}  // namespace conversation_detail
+
 struct ConversationCheckpoint {
     std::vector<int32_t> ids;
     std::vector<ConversationImageKey> imgs;
@@ -736,7 +765,7 @@ public:
             hint.loop_key = loop_key;
 #endif
             hint.live_len = ids.size();
-            hint.live_hash = token_prefix_hash(ids, hint.live_len, images);
+            hint.live_hash = conversation_detail::token_prefix_hash(ids, hint.live_len, images);
             hint.hits = sup_hits;
             taken_ring_[taken_head_] = hint;
             taken_head_ = (taken_head_ + 1u) % taken_ring_.size();
@@ -887,32 +916,6 @@ private:
         uint32_t hits = 0;
     };
 
-    // O(1)-bounded prefix fingerprint (<= 128 token probes regardless of prompt length) covering head,
-    // strided interior, and exact tail of [0..len), so continuations match while siblings sharing a shorter
-    // system prompt diverge at the tail.
-    static uint64_t token_prefix_hash(const std::vector<int32_t>& ids, size_t len,
-                                      const std::vector<ConversationImageKey>& imgs) noexcept {
-        uint64_t h = UINT64_C(14695981039346656037) ^ static_cast<uint64_t>(len);
-        auto mix = [&](uint64_t v) noexcept { h ^= v; h *= UINT64_C(1099511628211); };
-        const size_t head = len < size_t{32} ? len : size_t{32};
-        for (size_t i = 0; i < head; ++i) mix(static_cast<uint64_t>(static_cast<uint32_t>(ids[i])));
-        const size_t tail_start = len > size_t{64} ? (len - size_t{64}) : head;
-        if (tail_start > head) {
-            const size_t span = tail_start - head;
-            const size_t step = span > size_t{32} ? (span / size_t{32}) : size_t{1};
-            for (size_t i = head, probes = 0; i < tail_start && probes < size_t{32}; i += step, ++probes)
-                mix(static_cast<uint64_t>(static_cast<uint32_t>(ids[i])));
-        }
-        for (size_t i = tail_start; i < len; ++i) mix(static_cast<uint64_t>(static_cast<uint32_t>(ids[i])));
-        size_t img_probes = 0;
-        for (const auto& im : imgs) {
-            if (im.start >= static_cast<int64_t>(len)) continue;
-            mix(static_cast<uint64_t>(im.start) ^ im.hash);
-            if (++img_probes >= size_t{16}) break;
-        }
-        return h;
-    }
-
     void record_taken(const SavedConversation& out) noexcept {
         if (out.live.ids.empty()) return;
         TakenHint hint;
@@ -922,7 +925,7 @@ private:
         hint.loop_key = out.loop_key;
 #endif
         hint.live_len = out.live.ids.size();
-        hint.live_hash = token_prefix_hash(out.live.ids, hint.live_len, out.live.imgs);
+        hint.live_hash = conversation_detail::token_prefix_hash(out.live.ids, hint.live_len, out.live.imgs);
         // Only record a deepest checkpoint when the chain has >= 2 checkpoints so a single shared root
         // checkpoint cannot falsely grant reuse credit to an unrelated sibling conversation.
         if (out.checkpoints.size() >= 2) {
@@ -931,7 +934,7 @@ private:
                 if (!deepest || c.ids.size() > deepest->ids.size()) deepest = &c;
             if (deepest && !deepest->ids.empty()) {
                 hint.deep_len = deepest->ids.size();
-                hint.deep_hash = token_prefix_hash(deepest->ids, hint.deep_len, deepest->imgs);
+                hint.deep_hash = conversation_detail::token_prefix_hash(deepest->ids, hint.deep_len, deepest->imgs);
             }
         }
         hint.hits = out.gdsf_hits;
@@ -949,9 +952,9 @@ private:
                 if (h.loop_key != entry.loop_key) continue;
 #endif
                 bool match = (entry.live.ids.size() >= h.live_len &&
-                              token_prefix_hash(entry.live.ids, h.live_len, entry.live.imgs) == h.live_hash);
+                              conversation_detail::token_prefix_hash(entry.live.ids, h.live_len, entry.live.imgs) == h.live_hash);
                 if (!match && h.deep_len > 0 && entry.live.ids.size() >= h.deep_len) {
-                    match = (token_prefix_hash(entry.live.ids, h.deep_len, entry.live.imgs) == h.deep_hash);
+                    match = (conversation_detail::token_prefix_hash(entry.live.ids, h.deep_len, entry.live.imgs) == h.deep_hash);
                 }
                 if (match) {
                     reused = true;

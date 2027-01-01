@@ -3,6 +3,8 @@
 #include "strata/core/shared_kv_budget.hpp"
 #include "strata/core/batch_rows.hpp"
 #include "strata/core/co_read.hpp"
+#include "strata/core/conversation_cache.hpp"
+#include "strata/core/prefix_checkpoint.hpp"
 
 #include <cstdio>
 #include <string>
@@ -37,6 +39,58 @@ int main() {
             check(!safe && !shared_kv_is_pool_oom_error(reason) && events == std::vector<int>({-1, 0, 1, 2, -1}),
                   "pending, sync or late GPU error overrides OOM without skipping any stage or retrying");
         }
+    }
+    {
+        std::vector<int64_t> ids(272, 42);
+        for (int r = 0; r < 4; ++r) {
+            auto sibling = ids;
+            sibling[256 + r] = 1;
+            check(prefix_cut(ids, sibling, 4, 272) == 256, "cold siblings round down to the last complete page");
+        }
+        check(prefix_cut(ids, ids, 4, 272) == 268, "no final logits stored: leave one token to evaluate");
+        check(prefix_cut(ids, ids, 4, 255) == 0, "do not coalesce short prefixes");
+        PrefixNode node;
+        node.tokens.assign(256, 42);
+        node.profile = {&ids, 0, 0, 128};
+        const auto stale = node.epoch.invalidate();
+        const auto saved = node.epoch.invalidate();
+        auto frozen = ids;
+        ids[33] = 99; // the mutable slot was recycled after the staging copy
+        check(!node.epoch.publish(saved, false) && !node.epoch.publish(stale, true) &&
+              !node.matches(node.profile, frozen, 256), "unfinished DMA and stale completion cannot publish");
+        check(node.epoch.publish(saved, true) && node.matches(node.profile, frozen, 256) &&
+              !node.matches(node.profile, node.tokens, 256), "fenced snapshot survives mutable slot reuse");
+        const auto fingerprint = [](const std::vector<int64_t>& x) {
+            return conversation_detail::token_prefix_hash(std::vector<int32_t>(x.begin(), x.end()), 256, {});
+        };
+        check(fingerprint(ids) == fingerprint(frozen) && !node.matches(node.profile, ids, 256),
+              "exact tokens reject an interior collision in the eviction fingerprint");
+        check(!node.matches({&ids, 1, 0, 128}, frozen, 256) && !node.matches({&ids, 0, 1, 128}, frozen, 256) &&
+              !node.matches({&ids, 0, 0, 256}, frozen, 256) && !node.matches({&frozen, 0, 0, 128}, frozen, 256) &&
+              !node.matches(node.profile, frozen, 255), "adapter, steering, chunk, model and page limits are binding");
+    }
+    {
+        SharedKvPageCore core;
+        core.init(8, 4);
+        int32_t source[4]{-1,-1,-1,-1}, target[4]{-1,-1,-1,-1};
+        int64_t pages = 0, active = 0;
+        std::string error;
+        check(core.prepare_write(source, 4, pages, 0, 16, error).ok, "allocate a leader path");
+        for (int cells : {16, 8, 0}) {
+            auto cached = std::make_shared<PrefixPath>(core);
+            check(cached->retain(source, pages, 16, error), "freeze four complete pages");
+            auto pin = cached;
+            cached.reset();
+            check(!pin->adopt(target, 1, active, 16, error) && !active, "short destination rolls back the lookup");
+            if (cells) check(pin->adopt(target, 4, active, cells, error), "adopt the chosen path once");
+            pin.reset();
+            bool exact = active == cells / 4;
+            for (int j = 0; j < 4; ++j) exact &= core.refcount[source[j]] == 1 + (j < active);
+            check(exact, "full, truncated or cancelled lookup releases every unused page pin");
+            core.release_from(target, active, 0);
+        }
+        core.release_from(source, pages, 0);
+        check(core.free_pages() == 8, "all refcounts balance after cancellation and eviction");
     }
     const SharedKvBudget budget{100, 47360, 4};
     check(budget.cells(8192, 8, 1ull << 30, 0) == 65536, "budget fits eight independent 8K contexts");

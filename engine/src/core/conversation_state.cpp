@@ -1,4 +1,5 @@
 #include "strata/core/conversation_snapshot.hpp"
+#include "strata/core/prefix_checkpoint.hpp"
 #include "strata/core/env_flag.hpp"
 #include "strata/kernels/native_qsa_indexer.hpp"
 #include "conversation_checked.hpp"
@@ -177,6 +178,169 @@ bool conversation_session_sizes(const ModelGeometry& g, const SessionState& ss, 
     // z.gdn is n_gdn whole rows; the session holds gdn_alloc of them (all of them for the default full range)
     z.gdn = n_gdn > 0 ? z.gdn / (size_t) n_gdn * (size_t) ss.gdn_alloc : 0;
     return true;
+}
+
+namespace {
+class QsaPrefixCache final : public FamilyCacheAdapter {
+    const ModelGeometry& geometry;
+    std::shared_ptr<SharedKvArena> arena;
+    struct Slot {
+        PrefixNode node;
+        uint8_t* state = nullptr;
+        uint64_t used = 0;
+    };
+    std::array<Slot, 2> slots;
+    uint64_t clock = 0;
+    size_t stride = 0;
+    cudaEvent_t ready = nullptr;
+    cudaStream_t stream = nullptr;
+
+    void drop(Slot& slot) {
+        slot.node.epoch.invalidate();
+        slot.node.path.reset();
+        slot.node.tokens.clear();
+        slot.used = 0;
+    }
+    Slot& oldest() { return slots[0].used <= slots[1].used ? slots[0] : slots[1]; }
+    static size_t bytes(const SessionState& ss, const ConversationStateSizes& z) {
+        return z.gdn + (ss.ple_hist ? z.ple : 0) + owned_qsa(ss) * (z.tail + z.dead + z.block_pos);
+    }
+
+    // One immutable buffer per slot. The page upload and the complete recurrent
+    // tuple share the same fence, including when the producer used another stream.
+    bool transfer(Slot& slot, SessionState& ss, bool save, std::string& error) {
+        ConversationStateSizes z;
+        if (!ss.shared_kv || ss.shared_kv->arena != arena ||
+            !checkpoint_targets(ss, geometry, slot.node.tokens.size(), z, error) || bytes(ss, z) != stride)
+            return fail(error, "incompatible prefix layout");
+        if (!sync(error) || !prepare_deferred(save ? &ss : nullptr, save ? nullptr : &ss, error)) return false;
+        cudaError_t status = cudaSuccess;
+        size_t offset = 0;
+        auto move = [&](void* live, size_t n) {
+            if (!n || status != cudaSuccess) return;
+            void* frozen = slot.state + offset;
+            status = cudaMemcpyAsync(save ? frozen : live, save ? live : frozen, n, cudaMemcpyDeviceToDevice, stream);
+            offset += n;
+        };
+        if (!save) {
+            auto& b = *ss.shared_kv;
+            status = cudaMemcpyAsync(b.dev_page_table, b.host_page_table, b.active_pages * sizeof(int32_t),
+                                     cudaMemcpyHostToDevice, stream);
+        }
+        move(ss.gdn_state, z.gdn);
+        if (ss.ple_hist) move(ss.ple_hist, z.ple);
+        for (size_t j = 0; j < owned_qsa(ss); ++j) {
+            const auto& layer = owned(ss, j);
+            move(layer.idx_tail, z.tail);
+            move(layer.idx_dead, z.dead);
+            move(layer.idx_block_pos, z.block_pos);
+        }
+        if (status == cudaSuccess) status = cudaEventRecord(ready, stream);
+        if (status == cudaSuccess) status = cudaEventSynchronize(ready);
+        if (status != cudaSuccess) {
+            (void) cudaStreamSynchronize(stream);
+            return fail(error, cudaGetErrorString(status));
+        }
+        return true;
+    }
+
+public:
+    QsaPrefixCache(const ModelGeometry& g, SessionState& ss) : geometry(g), arena(ss.shared_kv->arena) {}
+    ~QsaPrefixCache() override {
+        evict(INT64_MAX);
+        if (ready) (void) cudaEventDestroy(ready);
+        if (slots[0].state) (void) cudaFree(slots[0].state);
+    }
+    bool allocate(SessionState& ss, uint64_t reserve) {
+        ConversationStateSizes z;
+        std::string error;
+        size_t available = 0, total = 0;
+        if (!checkpoint_targets(ss, geometry, 0, z, error)) return false;
+        stride = bytes(ss, z);
+        const size_t aligned = (stride + 255) & ~size_t{255};
+        if (!stride || cudaMemGetInfo(&available, &total) != cudaSuccess || available < reserve + 2 * aligned ||
+            conversation_detail::private_stream(stream) != cudaSuccess ||
+            cudaEventCreateWithFlags(&ready, cudaEventDisableTiming) != cudaSuccess ||
+            cudaMalloc(&slots[0].state, 2 * aligned) != cudaSuccess) return false;
+        slots[1].state = slots[0].state + aligned;
+        std::fprintf(stderr, "strata serve: hot prefix cache slots=2 state_bytes=%zu allocated=%zu page=%lld\n",
+                     stride, 2 * aligned, (long long) page_size());
+        return true;
+    }
+    int64_t page_size() const override { return arena->page_size; }
+    bool freeze(SessionState& ss, const PrefixProfile& key, const std::vector<int64_t>& ids,
+                int64_t end, std::string& error) override {
+        if (end < 2 || end >= (int64_t) ids.size() || !ss.shared_kv || ss.shared_kv->arena != arena)
+            return fail(error, "invalid prefix source");
+        auto& s = oldest();
+        drop(s);
+        const auto ticket = s.node.epoch.generation;
+        s.node.tokens.assign(ids.begin(), ids.begin() + end);
+        s.node.profile = key;
+        s.node.previous = {(int32_t) ids[end - 2], (int32_t) ids[end - 1]};
+        auto& b = *ss.shared_kv;
+        {
+            std::lock_guard<std::mutex> lock(arena->mu);
+            s.node.path = std::make_shared<PrefixPath>(arena->core);
+            if (!s.node.path->retain(b.host_page_table, b.active_pages, end, error)) {
+                drop(s);
+                return fail(error, "incomplete prefix pages");
+            }
+        }
+        if (!s.node.epoch.publish(ticket, transfer(s, ss, true, error))) {
+            drop(s);
+            return false;
+        }
+        s.used = ++clock;
+        return true;
+    }
+    int64_t attach(SessionState& ss, const PrefixProfile& key, const std::vector<int64_t>& prompt,
+                   int64_t after, int64_t limit, std::string& error) override {
+        Slot* hit = nullptr;
+        std::shared_ptr<PrefixPath> pin;
+        for (auto& s : slots) {
+            auto candidate = s.node.path;
+            if (candidate && (int64_t) s.node.tokens.size() > after &&
+                s.node.matches(key, prompt, std::min(limit, candidate->count * page_size()))) {
+                pin = std::move(candidate);
+                after = s.node.tokens.size();
+                hit = &s;
+            }
+        }
+        if (!hit) return 0;
+        if (!ss.shared_kv || ss.shared_kv->arena != arena) return -1;
+        auto& b = *ss.shared_kv;
+        {
+            std::lock_guard<std::mutex> lock(arena->mu);
+            if (!pin->adopt(b.host_page_table, b.max_pages, b.active_pages, after, error)) return -1;
+        }
+        if (!transfer(*hit, ss, false, error)) {
+            shared_kv_release_from(b, 0);
+            return -1;
+        }
+        std::copy(hit->node.previous.begin(), hit->node.previous.end(), ss.ple_prev);
+        hit->used = ++clock;
+        return after;
+    }
+    void evict(int64_t required_free) override {
+        std::lock_guard<std::mutex> lock(arena->mu);
+        for (size_t i = 0; i < slots.size() && arena->core.free_pages() < required_free; ++i) {
+            auto& s = !slots[0].used ? slots[1] : !slots[1].used ? slots[0] : oldest();
+            drop(s);
+        }
+    }
+};
+}  // namespace
+
+std::unique_ptr<FamilyCacheAdapter> make_qsa_prefix_cache(SessionState& ss, const ModelGeometry& g, uint64_t reserve) {
+    if (!ss.shared_kv || !ss.shared_kv->arena || !ss.shared_kv->arena->idx_pooled_enabled) return {};
+    auto cache = std::make_unique<QsaPrefixCache>(g, ss);
+    if (!cache->allocate(ss, reserve)) {
+        (void) cudaGetLastError();
+        std::fprintf(stderr, "strata serve: insufficient headroom for hot prefix cache\n");
+        return {};
+    }
+    return cache;
 }
 
 bool conversation_checkpoint_validate(const ConversationCheckpoint& c, const SessionState& ss,
