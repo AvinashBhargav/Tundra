@@ -2,6 +2,7 @@
 // Host unit tests for the fixed-VA 6-domain BatchStepDesc ABI, overflow-safe
 // descriptor bounds, split/scratch sizing, and wide kernel descriptor layouts.
 #include "strata/kernels/batch_step_desc.hpp"
+#include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/route_plan_wide.hpp"
 
 #include <climits>
@@ -613,6 +614,15 @@ void test_batch_step_desc_validation() {
     EXPECT(sk::batch_step_desc_validate_structure(bad, 32, 2051) == sk::kBatchErrBounds);
 }
 
+void test_kv_append_desc_layout() {
+    sk::KvAppendDesc d{};
+    EXPECT(sizeof(d) == 112);
+    EXPECT(alignof(sk::KvAppendDesc) == 16);
+    EXPECT(sk::kKvAppendWideMaxDescs == 512);
+    EXPECT(d.flags == sk::kKvAppendFlagValid);
+    EXPECT((d.flags & sk::kKvAppendFlagAllowSkip) == 0u);
+}
+
 }  // namespace
 
 int main() {
@@ -621,6 +631,7 @@ int main() {
     test_slot_sidecar_pool_desc();
     test_paged_kv_layer_desc();
     test_batch_step_desc_validation();
+    test_kv_append_desc_layout();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "batch_step_desc_host_test: %d failure(s)\n", g_failures);

@@ -12,10 +12,12 @@
 // the FP16 pools: codes `[page][kv_head][page_size][head_dim]`, scales `[page][kv_head][page_size][head_dim/64]`.
 #pragma once
 
+#include "strata/kernels/batch_step_desc.hpp"
 #include "strata/kernels/kv_stream.hpp"
 #include "strata/kernels/qsa.hpp"
 
 #include <cstdint>
+#include <type_traits>
 
 namespace strata::kernels {
 
@@ -71,5 +73,70 @@ struct QsaAttnPools;  // qsa_decode_attn.hpp
 void kv_append_q8_indirect(const QsaAttnPools* pools_d, const int32_t* steps, int step_stride,
                            const float* kcur, const float* vcur, int cur_stride, int n_tokens,
                            const QsaShapes& s, void* stream);
+
+// Wide device-array KV append descriptor supporting M <= 512 mixed rows,
+// both P=4 and P=16 page sizes, optional host-backed streaming, and
+// CUDA-Graph-safe bounds + sticky dev_err validation.
+inline constexpr int kKvAppendWideMaxDescs = kBatchWideMaxRows;
+
+// Finite representable FP16-scale contract for checked wide KV append:
+// every active K/V input must be finite and have scale = |x| / qmax below FP16 overflow
+// (max finite FP16 scale is 65504.0f -> 8,319,008.0f for INT8, 29,345,792.0f for FP8).
+inline constexpr float kKvQ8MaxFiniteScaleF16 = 65504.0f;
+inline constexpr float kKvQ8MaxFiniteInputI8  = 65504.0f * 127.0f;
+
+enum KvAppendDescFlags : uint32_t {
+    kKvAppendFlagNone          = 0u,
+    kKvAppendFlagValid         = 1u << 0,  // Active row (0 = padded bucket row, skip cleanly)
+    kKvAppendFlagUseStepPtr    = 1u << 1,  // Read logical pos from step_dev[kStepPos]
+    kKvAppendFlagRequireDevice = 1u << 2,  // Require resident VRAM device page (reject host-only/loading/unmapped)
+    kKvAppendFlagWriteHost     = 1u << 3,  // Mirror to host backing when has_backing(page, lp)
+    kKvAppendFlagAllowSkip     = 1u << 4,  // Explicit opt-in: allow skipping unmapped/non-resident cells with no backing
+};
+
+struct alignas(16) KvAppendDesc {
+    int8_t* k_q = nullptr;
+    int8_t* v_q = nullptr;
+    uint16_t* k_scale = nullptr;
+    uint16_t* v_scale = nullptr;
+    const int32_t* page_table = nullptr;
+    const int32_t* step_dev = nullptr;
+    int8_t* host_k_q = nullptr;
+    int8_t* host_v_q = nullptr;
+    uint16_t* host_k_scale = nullptr;
+    uint16_t* host_v_scale = nullptr;
+    int32_t pos = 0;
+    int32_t cur_row = 0;
+    int32_t page_table_len = 0;
+    int32_t num_phys_pages = 0;
+    int32_t host_num_pages = 0;
+    uint32_t flags = kKvAppendFlagValid;
+    uint64_t reserved = 0ull;
+};
+static_assert(sizeof(KvAppendDesc) == 112);
+static_assert(alignof(KvAppendDesc) == 16);
+static_assert(std::is_trivially_copyable_v<KvAppendDesc>);
+static_assert(std::is_standard_layout_v<KvAppendDesc>);
+
+/// Checked wide device-array INT8/FP8 KV append over `d_descs[0..num_descs-1]` (1 <= num_descs <= 512).
+/// Bit-identical quantization and stores to `kv_append_q8_step` / `kv_append_q8_groups` on finite representable
+/// inputs across P=4 and P=16.
+/// Requires a non-null device status word `dev_err` (fails closed without launching writers if null).
+/// A stream-ordered single-CTA preflight validator enforces write eligibility, exclusive single-writer physical
+/// destination ownership (including enabled host mirrors), and finite FP16-representable inputs before any
+/// consumer CTA writes. Returns false on invalid host arguments or CUDA launch failure.
+bool kv_append_q8_wide(const KvAppendDesc* d_descs, int num_descs,
+                       const float* kcur, const float* vcur, int cur_stride, int max_cur_rows,
+                       const QsaShapes& s, void* stream,
+                       uint32_t* dev_err, uint32_t* host_err = nullptr);
+
+/// Fixed-VA 6-domain indirect INT8/FP8 KV append driven by `PagedKvLayerDesc` and `BatchStepDesc`.
+/// Supports bucketed decode/verify graphs (t_bucket in {1, 2, 4, 8, 16, 32}) with zero recapture on slot changes.
+/// Requires non-null `d_step->dev_err` (fails closed on null). Preflight enforces disjoint run-span ownership,
+/// strictly ordered logical positions per run, resident VRAM write eligibility, exclusive physical cell ownership,
+/// and finite FP16-representable inputs before any store. Returns false on invalid host arguments or launch error.
+bool kv_append_q8_step_desc(const PagedKvLayerDesc& layer, const BatchStepDesc* d_step, int t_bucket,
+                            const float* kcur, const float* vcur, int cur_stride, int max_cur_rows,
+                            void* stream);
 
 }  // namespace strata::kernels
