@@ -232,7 +232,7 @@ struct LocalPrompt {
                                           shape,scores,scratch,bytes,s,active);
             if(!scored && (old_sel || !qsa_block_scores_tc(idx.pooled,idx.dead,iq+t*512,steps,
                                                             b,x.blocks,shape,scores,s,active)))
-                qsa_block_scores(idx.pooled,idx.dead,iq+t*512,steps,b,x.blocks,shape,scores,s,active);
+                qsa_block_scores(*p.selector,idx.pooled,idx.dead,iq+t*512,steps,b,x.blocks,shape,scores,s,active);
             if(!scored || !qsa_block_topk_two_pass(scores,steps,b,tile,x.blocks,x.cap,shape,
                                                     ids+t*x.cap,scratch,bytes,s))
                 qsa_block_topk(*p.selector,scores,steps,b,x.blocks,x.cap,shape,ids+t*x.cap,s,active);

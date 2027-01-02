@@ -6426,15 +6426,21 @@ bool Verifier::record_solo_graph(int T, bool is_tree, bool force_full_logits, cu
     std::string rerr;
     tree_rec_ = is_tree;
     force_full_logits_rec_ = force_full_logits;
+    auto* group = tundra::frost::stage_for(lb_);
+    bool ok = false;
+    try {
 #if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
-    const bool ok = record_window(T, cs_, rerr, moe_plan);
+        ok = record_window(T, cs_, rerr, moe_plan);
 #else
-    const bool ok = record_window(T, cs_, rerr);
+        ok = record_window(T, cs_, rerr);
 #endif
+        if (ok && group) group->end_head(cs_);
+    } catch (const std::exception& e) {
+        ok = false;
+        rerr = e.what();
+    }
     force_full_logits_rec_ = false;
     tree_rec_ = false;
-    auto* group = tundra::frost::stage_for(lb_);
-    if (ok && group) group->end_head(cs_);
     const cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
     if (group && (!ok || ce != cudaSuccess)) group->abort_capture();
     if (!ok) {

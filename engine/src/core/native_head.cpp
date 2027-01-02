@@ -662,7 +662,10 @@ NativeEmbed::~NativeEmbed() {
         cudaFree(replica_);
     }
     if (host_) cudaFreeHost(host_);
-    else if (dev_) cudaFree(const_cast<void*>(dev_));   // the VRAM fallback below
+    else if (dev_) {
+        ScopedDev on(owner_device_);
+        cudaFree(const_cast<void*>(dev_));
+    }
 }
 
 bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, int64_t n_vocab, std::string& err) {
@@ -716,15 +719,21 @@ bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, i
                             err = "native embedding: TP table is not on rank 0";
                             return false;
                         }
+                        owner_device_ = owner;
                         if (tundra::frost::hybrid) {
                             // The final stage runs the draft graph on its own
                             // leader. Upload once from the same GGUF mapping.
                             replica_device_ = 2;
                             ScopedDev on(replica_device_);
-                            if (cudaMalloc(&replica_, bytes_) != cudaSuccess ||
+                            size_t replica_free = 0;
+                            if (cudaMemGetInfo(&replica_free, &total_b) != cudaSuccess ||
+                                replica_free <= bytes_ + (uint64_t{512} << 20) ||
+                                cudaMalloc(&replica_, bytes_) != cudaSuccess ||
                                 cudaMemcpy(replica_,gguf.tensor_data(*t),bytes_,cudaMemcpyHostToDevice) != cudaSuccess ||
                                 cudaPointerGetAttributes(&attr,replica_) != cudaSuccess ||
                                 attr.type != cudaMemoryTypeDevice || attr.device != replica_device_) {
+                                if (replica_) cudaFree(replica_);
+                                replica_ = nullptr;
                                 ScopedDev reset(owner);
                                 cudaFree(d);
                                 err = "native embedding: cannot place the draft table on the final stage";
@@ -818,7 +827,7 @@ bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, i
 const void* NativeEmbed::local_table() const {
     if (!replica_) return dev_;
     int device = -1;
-    if (cudaGetDevice(&device) != cudaSuccess || (device != 0 && !has_replica(device)))
+    if (cudaGetDevice(&device) != cudaSuccess || (device != owner_device_ && !has_replica(device)))
         throw std::runtime_error("native embedding: no local weight table");
     return has_replica(device) ? replica_ : dev_;
 }

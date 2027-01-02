@@ -70,6 +70,13 @@ if(STRATA_BUILD_TESTS)
   add_executable(tundra_mgpu_transport_test "${_engine}/tests/modular/mgpu_transport_test.cu")
   target_link_libraries(tundra_mgpu_transport_test PRIVATE tundra_parallel)
   _parallel_cuda(tundra_mgpu_transport_test)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_compile_definitions(tundra_mgpu_transport_test PRIVATE TUNDRA_TEST_WRAP_PEER)
+    target_link_options(tundra_mgpu_transport_test PRIVATE "LINKER:--wrap=cudaDeviceCanAccessPeer")
+    add_test(NAME mgpu_transport_no_peer COMMAND tundra_mgpu_transport_test 2 5 --no-peer)
+    set_tests_properties(mgpu_transport_no_peer PROPERTIES SKIP_RETURN_CODE 77 LABELS "modular;gpu;cuda;sm86"
+                         RESOURCE_LOCK parallel_gpus TIMEOUT 180)
+  endif()
   foreach(n 2 4)
     add_test(NAME mgpu_transport_${n} COMMAND tundra_mgpu_transport_test ${n})
     set_tests_properties(mgpu_transport_${n} PROPERTIES SKIP_RETURN_CODE 77 LABELS "modular;gpu;cuda;sm86"

@@ -124,6 +124,7 @@ private:
     void* host_ = nullptr;
     const void* local_table() const;
     void* replica_ = nullptr;
+    int owner_device_ = -1;
     int replica_device_ = -1;
     const void* dev_ = nullptr;
     uint64_t bytes_ = 0;

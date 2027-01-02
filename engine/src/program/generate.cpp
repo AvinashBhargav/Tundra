@@ -4393,6 +4393,26 @@ static bool g_deterministic = false;
 // tier on); with the tier frozen (--adapt-every 100000 --adapt-swaps 0) those runs were bit-equal.
 static bool g_repeatable = false;
 
+// The placement probe and native entry must see the same logical devices.
+void tundra_qwen4_pin_gpus(const char* list) {
+    // The caller's own environment is overridden, so say so (a stale CUDA_VISIBLE_DEVICES from a launcher
+    // would otherwise silently lose to the flag).
+    const char* envname = "CUDA_VISIBLE_DEVICES";
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
+    envname = "HIP_VISIBLE_DEVICES";   // the AMD runtime ignores CUDA_VISIBLE_DEVICES (serve/server.py sets this one)
+#endif
+    const char* prev = ::strata::program::RuntimeConfig::value(envname);
+    if (prev && prev[0] && std::string(prev) != list)
+        std::fprintf(stderr, "warning: --gpu %s overrides %s=%s from the environment\n", list, envname, prev);
+#if defined(_WIN32)
+    _putenv_s("CUDA_DEVICE_ORDER", "PCI_BUS_ID");
+    _putenv_s(envname, list);
+#else
+    setenv("CUDA_DEVICE_ORDER", "PCI_BUS_ID", 1);
+    setenv(envname, list, 1);
+#endif
+}
+
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
 static int engine_main(int argc, char** argv) {   // main() is at the end of this file (#3431)
 #else
@@ -4540,22 +4560,7 @@ int main(int argc, char** argv) {
     // anything else.  The value itself is consumed again by the option loop below.
     for (int i = 1; i + 1 < argc; ++i) {
         if (std::string(argv[i]) != "--gpu") continue;
-        // The caller's own environment is overridden, so say so (a stale CUDA_VISIBLE_DEVICES from a launcher
-        // would otherwise silently lose to the flag).
-        const char* envname = "CUDA_VISIBLE_DEVICES";
-#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
-        envname = "HIP_VISIBLE_DEVICES";   // the AMD runtime ignores CUDA_VISIBLE_DEVICES (serve/server.py sets this one)
-#endif
-        const char* prev = ::strata::program::RuntimeConfig::value(envname);
-        if (prev && prev[0] && std::string(prev) != argv[i + 1])
-            std::fprintf(stderr, "warning: --gpu %s overrides %s=%s from the environment\n", argv[i + 1], envname, prev);
-#if defined(_WIN32)
-        _putenv_s("CUDA_DEVICE_ORDER", "PCI_BUS_ID");
-        _putenv_s(envname, argv[i + 1]);
-#else
-        setenv("CUDA_DEVICE_ORDER", "PCI_BUS_ID", 1);
-        setenv(envname, argv[i + 1], 1);
-#endif
+        tundra_qwen4_pin_gpus(argv[i + 1]);
         break;
     }
     {   // STRATA_REPEATABLE=1: see g_repeatable above.  Nothing here runs without it.
@@ -6113,6 +6118,12 @@ int main(int argc, char** argv) {
         const int n = v != nullptr ? std::atoi(v) : 0;
         return n > 0 ? n : 0;
     }();
+#ifdef TUNDRA_FROST_RUNNER
+    if (tundra::frost::tp2 && primary_device != 0) {
+        std::fprintf(stderr, "FROST TP2 requires STRATA_PRIMARY_DEVICE=0\n");
+        return 2;
+    }
+#endif
     strata::core::set_primary_device(primary_device);
     if (strata::core::rdna23_enabled()) {
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
@@ -6515,7 +6526,9 @@ int main(int argc, char** argv) {
         if (cudaSetDevice(saved) != cudaSuccess) return 2;
         const bool compact = o.vram_reserve_given || ranks == 1 || !tundra::frost::local_attention();
         const int cap = tundra::frost::prompt_rows(free_mib, compact, tundra::frost::hybrid);
-        o.prefill_chunk = std::min<int64_t>(o.prefill_chunk, cap);
+        // A single pair keeps the compact default. Larger tiles are opt-in.
+        o.prefill_chunk = o.prefill_auto && !tundra::frost::hybrid
+                            ? 2048 : std::min<int64_t>(o.prefill_chunk, cap);
         o.prefill_auto = false;
         std::fprintf(stderr, "FROST prompt capacity=%lld min_free_mib=%lld reserve=%d\n",
                      (long long)o.prefill_chunk,(long long)free_mib,int(o.vram_reserve_given));
@@ -13291,7 +13304,11 @@ int main(int argc, char** argv) {
                          o.batch >= 2 ? ", use fewer chats (--batch)" : "",
                          reserve_tip.c_str());
         }
-    } else if (multi_gpu && o.expert_cache > 0) {
+    } else if (multi_gpu && o.expert_cache > 0
+#ifdef TUNDRA_FROST_RUNNER
+               && !tundra::frost::tp2
+#endif
+    ) {
         // an explicit cache size leaves room for the prompt path's buffers and the reserve, or the first prompt
         // fails with "device buffers ... do not fit" (with borrowing - the default with a profile - the path lends
         // slots instead and `prefill_mib` is 0, so only the reserve is checked)

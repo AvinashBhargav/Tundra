@@ -147,19 +147,25 @@ Probe probe(int ranks, const int* devices, TransportConfig config) {
                      config.policy == BackendPolicy::HostStagedDma;
     Probe result{};
     result.spin = config.allow_spin_kernels && config.policy != BackendPolicy::HostStagedDma;
+    bool mapped = true;
     for (int i = 0; i < ranks; ++i) {
         for (int j = 0; j < i; ++j)
             if (devices[i] == devices[j]) throw std::invalid_argument("duplicate GPU");
         cudaDeviceProp prop{};
         check(cudaGetDeviceProperties(&prop,devices[i]),"transport device");
-        if (prop.kernelExecTimeoutEnabled || !prop.unifiedAddressing || (off && !prop.canMapHostMemory))
-            result.spin = false;
+        if (!prop.canMapHostMemory) mapped = false;
+        if (prop.kernelExecTimeoutEnabled || !prop.unifiedAddressing) result.spin = false;
 #ifdef _WIN32
         if (!prop.tccDriver) result.spin = false;
 #endif
     }
     if (auto* p = std::getenv("TUNDRA_MGPU_NO_SPIN"); p && std::atoi(p)) result.spin = false;
-    if (off) return result;
+    // A missing peer link still permits a host inbox on capable devices.
+    const auto host_link = [&] {
+        result.spin = result.spin && mapped;
+        return result;
+    };
+    if (off) return host_link();
     // Always verify the mapping in this process, including already-enabled links.
     struct Scratch {
         int device{};
@@ -203,8 +209,7 @@ Probe probe(int ranks, const int* devices, TransportConfig config) {
     for (int i=0;i<ranks;++i) for (int j=0;j<ranks;++j) if (i!=j) {
         if (!direction(i,j)) {
             (void)cudaGetLastError();
-            result.spin = false;
-            return result;
+            return host_link();
         }
         ++result.verified;
     }

@@ -9,6 +9,17 @@
 using namespace tundra::mgpu;
 using strata::tp::check;
 
+#ifdef TUNDRA_TEST_WRAP_PEER
+// Exercise the driver's negative capability answer, not the force-host shortcut.
+static bool no_peer = false;
+extern "C" cudaError_t __real_cudaDeviceCanAccessPeer(int*, int, int);
+extern "C" cudaError_t __wrap_cudaDeviceCanAccessPeer(int* can, int a, int b) {
+    if (!no_peer) return __real_cudaDeviceCanAccessPeer(can, a, b);
+    *can = 0;
+    return cudaSuccess;
+}
+#endif
+
 __host__ __device__ static float sample(int i,int r,int epoch) {
     if(i%7==0) return r==0?1.f:r==2?1.f/256:0.f;
     return float(((i*117+r*17+epoch*19)%1871)-900)/8192;
@@ -31,6 +42,11 @@ static void test(int ranks,bool off,bool strict,bool no_spin,int loops) {
     std::printf("ranks=%d strict=%d off=%d spin=%d peer=%d verified=%d peer_calls=%d\n",
                 ranks,strict,off,links.spin,links.peer,links.verified,links.peer_calls);
     if(off && (links.peer_calls || links.peer)) throw std::runtime_error("forced host probed peer");
+#ifdef TUNDRA_TEST_WRAP_PEER
+    if (no_peer && (links.peer || links.peer_calls != 1 || !links.spin ||
+                    tr.select(2048, SizeClass::SmallDecode) != Algorithm::Mapped))
+        throw std::runtime_error("no-peer decode requires mapped spin");
+#endif
     if(!off && std::getenv("TUNDRA_TEST_REQUIRE_PEER") && !links.peer)
         throw std::runtime_error("incomplete peer mesh");
     if(no_spin && links.spin) throw std::runtime_error("watchdog");
@@ -142,6 +158,21 @@ int main(int argc,char** argv) {
     int have=0,ranks=argc>1?std::atoi(argv[1]):2;
     if(cudaGetDeviceCount(&have)!=cudaSuccess || have<ranks) return 77;
     try {
+#ifdef TUNDRA_TEST_WRAP_PEER
+        if (argc == 4 && !std::strcmp(argv[3], "--no-peer")) {
+            if (auto* v = std::getenv("TUNDRA_MGPU_NO_SPIN"); v && std::atoi(v)) return 77;
+            for (int i = 0; i < 2; ++i) {
+                cudaDeviceProp prop{};
+                check(cudaGetDeviceProperties(&prop, i), "mapped host capability");
+                if (prop.kernelExecTimeoutEnabled || !prop.unifiedAddressing || !prop.canMapHostMemory) return 77;
+            }
+            unsetenv("TUNDRA_MGPU_FORCE_HOST");
+            unsetenv("TUNDRA_TEST_REQUIRE_PEER");
+            no_peer = true;
+            test(2, false, false, false, 5);
+            return 0;
+        }
+#endif
         for(bool off:{true,false}) for(bool strict:{false,true}) {
             test(ranks,off,strict,false,argc>2?std::atoi(argv[2]):1003);
             test(ranks,off,strict,true,3);
