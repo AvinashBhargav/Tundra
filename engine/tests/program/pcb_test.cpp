@@ -17,7 +17,14 @@ int main() {
     curve.observe(2, 0);
     require(curve.offered[1] == 3 && curve.accepted[1] == 1 && curve.at_risk[1] == 2);
     require(curve.survival(0) == .75 && curve.survival(1) == .375 && curve.survival(2) == .375);
-    require(curve.survival(3) == 0 && curve.useful() > 2 && curve.useful() < 3);
+    require(curve.survival(3) == 0 && curve.useful(7) == 2.5 && curve.useful(0) == 1);
+    CurveK warm;
+    for (int i = 0; i < 100; ++i) warm.observe(7, 7);
+    DraftCost pair;
+    pair.observe(false, 5);
+    pair.observe(true, 20);
+    require(warm.useful(7) == 8 && warm.useful(3) == 4);
+    require(pair.gain(warm.useful(3)) == 1 && pair.gain(warm.useful(7)) == 2);
     DraftCost cost;
     for (int i = 0; i < DraftCost::calibrate + DraftCost::plain_probe; ++i) {
         const bool draft = cost.choose(1);
@@ -51,6 +58,10 @@ int main() {
     auto& slow = ch.slots[1];
     slow.open(1);
     require(slow.update(1, -63));
+    require(slow.extra_rows(4) == 0);
+    require(slow.update(1, -1) && slow.extra_rows(4) < 0);
+    require(slow.update(1, 3) && slow.extra_rows(4) == 2);
+    require(slow.update(1, -2));
     Reservation one;
     require(!one.take(slow, 5));
     auto& peer = ch.slots[0];

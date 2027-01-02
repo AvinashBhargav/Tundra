@@ -23688,8 +23688,7 @@ int main(int argc, char** argv) {
         // STRATA_BATCH_DF2_MAXX=N: at most N draft rows a slot and window (default kDrafts)
         const double df2_conf = [&] { const char* e = ::strata::program::RuntimeConfig::value("STRATA_BATCH_DF2_CONF"); return e != nullptr && e[0] != '\0' ? std::atof(e) : (o.draft_conf_set ? o.draft_conf : (strata::core::r9700_q4_active() ? 0.0 : 0.35)); }();
         std::array<pcb::DraftCost, 5> draft_cost{};
-        int df2_cap = [] { const char* e = ::strata::program::RuntimeConfig::value("STRATA_BATCH_DF2_MAXX"); return e != nullptr && e[0] != '\0' ? std::max(0, std::atoi(e)) : 99; }();
-        if (adaptive_df2) df2_cap = std::min(4, df2_cap);
+        const int df2_limit = [] { const char* e = ::strata::program::RuntimeConfig::value("STRATA_BATCH_DF2_MAXX"); return e != nullptr && e[0] != '\0' ? std::max(0, std::atoi(e)) : 99; }();
         const bool batch_df2_defer = [] { const char* e = ::strata::program::RuntimeConfig::value("STRATA_BATCH_DF2_DEFER"); return !(e != nullptr && e[0] == '0'); }();
         // STRATA_DF2_MAX_ACTIVE_SLOTS=<N> / STRATA_DF2_BATCH_AUTO=1 (opt-in, #8956): back off batch DFlash2 drafting
         // cleanly when active slots exceed threshold (default 4 for GGUF native experts), keeping B=1..N at full DF2
@@ -25264,6 +25263,7 @@ int main(int argc, char** argv) {
             }();
             int nact_all = 0;
             for (size_t i = 0; i < bs.size(); ++i) if (bs[i].active) ++nact_all;
+            const int df2_cap = adaptive_df2 && nact_all > 1 ? std::min(4, df2_limit) : df2_limit;
             bool df2_backoff = false;
             bool measure_draft = false;
             if (adaptive_df2 && batch_df2) win_cap = std::min(win_cap, 16);
@@ -25319,15 +25319,26 @@ int main(int argc, char** argv) {
                     if (bs[b].active) act_ids[nact++] = (int) b;
                 nact_all = nact;
                 df2_backoff = strata::program::batch_groups::df2_batch_backoff(nact, batch_df2_max_active);
+                const int spare = std::max(0, win_cap - nact);
+                const int configured = (o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec) - 1;
+                auto draft_budget = [&](int k) {
+                    const int b = act_ids[k];
+                    const auto& q = bs[b];
+                    const int cap = channels ? std::max(0, channels->slots[b].extra_rows(df2_cap)) : df2_cap;
+                    return q.df2_skipped ? 0 : strata::program::batch_groups::df2_extra_rows(
+                        spare, nact, k, (int) strata::core::Dflash2Drafter::kDrafts, configured,
+                        strata::core::slot_cap(q.max_new, q.hold) - q.produced - 1,
+                        (int64_t) o.max_context - q.p - 2, cap);
+                };
                 if (adaptive_df2 && nact > 1 && nact <= 4 && !df2_backoff && !skv_no_drafts) {
                     double mean_useful = 0;
-                    for (int k = 0; k < nact; ++k) mean_useful += bs[act_ids[k]].curve.useful() / nact;
+                    for (int k = 0; k < nact; ++k)
+                        mean_useful += bs[act_ids[k]].curve.useful(draft_budget(k)) / nact;
                     measure_draft = draft_cost[nact].choose(mean_useful);
                 }
                 if (df2_backoff) {
                     ++bt_df2_backoff_windows;
                 } else if (!skv_no_drafts && (!adaptive_df2 || nact <= 1 || measure_draft)) {
-                const int spare = std::max(0, win_cap - nact);
                 for (int k = 0; k < nact && nact > 0; ++k) {
                     const int b = act_ids[k];
                     BSlot& q = bs[(size_t) b];
@@ -25348,11 +25359,7 @@ int main(int argc, char** argv) {
                         sfx_tok = pr.tok;
                     }
                     // 2) Compute DFlash2 draft budget for comparison (0 if this slot skipped taps during earlier backoff)
-                    const int configured = (o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec) - 1;
-                    const int df2_max = q.df2_skipped ? 0 : strata::program::batch_groups::df2_extra_rows(
-                        spare, nact, k, (int) strata::core::Dflash2Drafter::kDrafts, configured,
-                        strata::core::slot_cap(q.max_new, q.hold) - q.produced - 1,
-                        (int64_t) o.max_context - q.p - 2, df2_cap);
+                    const int df2_max = draft_budget(k);
                     int df2_want = df2_max;
 #if defined(STRATA_HAVE_DFLASH2)
                     if (q.draft_ready && df2_max > 0) {
@@ -25543,7 +25550,7 @@ int main(int argc, char** argv) {
                         }
                     }
                 }
-                return extra;
+                return channels ? channels->slots[b].extra_rows(extra) : extra;
             };
 #ifdef STRATA_RTX30_CUDA
             static const bool rtx30_fair_on =
@@ -25558,12 +25565,14 @@ int main(int argc, char** argv) {
                 demands.reserve(bs.size());
                 for (size_t b = 0; b < bs.size(); ++b) {
                     const BSlot& q = bs[b];
-                    if (!q.active || (channels && !channels->slots[b].available())) continue;
+                    if (!q.active) continue;
                     const auto last_tp = (q.rtx30_last_pick > q.t0) ? q.rtx30_last_pick : q.t0;
                     const double last_ms = std::chrono::duration<double, std::milli>(last_tp.time_since_epoch()).count();
-                    const int want = skv_no_drafts ? 0
+                    int want = skv_no_drafts ? 0
                         : batch_df2 ? (b < (size_t) (sizeof df2_extra / sizeof df2_extra[0]) ? df2_extra[b] : 0)
                         : (batch_mtp && q.draft_ready) ? 1 : 0;
+                    if (channels) want = channels->slots[b].extra_rows(want);
+                    if (want < 0) continue;
                     demands.push_back({(int) b, true, last_ms, want});
                 }
                 const auto wplan = strata::core::plan_rtx30_writer_window(
@@ -25571,8 +25580,9 @@ int main(int argc, char** argv) {
                 for (const auto& pk : wplan.picks) {
                     const int b = pk.slot;
                     const int extra = pk.extra_rows;
-                    bs[(size_t) b].rtx30_last_pick = now_tp;
+                    const int previous = A;
                     if (!stage_slot(b, extra)) return false;
+                    if (A > previous) bs[(size_t) b].rtx30_last_pick = now_tp;
                 }
             } else {
 #endif  // STRATA_RTX30_CUDA
@@ -25586,7 +25596,7 @@ int main(int argc, char** argv) {
                 for (size_t b = 0; b < bs.size(); ++b) {
                     if (!bs[b].active) continue;
                     slot_req[b] = 1 + slot_extra((int) b);
-                    active_mask[b] = !channels || channels->slots[b].available() >= slot_req[b];
+                    active_mask[b] = slot_req[b] > 0;
                 }
                 const auto plan = strata::program::batch_window_planner::plan_epoch_window(
                     active_mask, slot_req, (int) bs.size(), win_cap, saved_next_slot);
@@ -25627,6 +25637,7 @@ int main(int argc, char** argv) {
                     const int b = slot_order.empty() ? (int) ((start_slot + offset) % bs.size()) : slot_order[offset];
                     if (!bs[(size_t) b].active) continue;
                     const int extra = slot_extra(b);
+                    if (extra < 0) continue;
                     if (S + 1 + extra > win_cap) break;
                     if (!stage_slot(b, extra)) return false;
                 }

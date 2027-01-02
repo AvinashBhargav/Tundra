@@ -46,10 +46,10 @@ struct CurveK {
         return p;
     }
 
-    double useful() const {
+    double useful(int max_proposals) const {
         double total = 1;
-        for (int j = 0; j < depth && offered[j]; ++j)
-            total += survival(j) * double(offered[j]) / rounds;
+        for (int j = 0; j < std::min(depth, max_proposals) && offered[j]; ++j)
+            total += survival(j);
         return total;
     }
 };
@@ -121,6 +121,8 @@ public:
     double retire_ms() const { return (now_us() - cancelled_at.load()) / 1e3; }
     uint32_t generation() const { return uint32_t(state.load() >> 32); }
     int available() const { return int(state.load() & 255); }
+    // A negative result means there is no credit even for the anchor.
+    int extra_rows(int want) const { return std::min(want, available() - 1); }
     bool cancelled() const { return (state.load() & closed) != 0; }
     bool update(uint32_t gen, int delta) {
         uint64_t old = state.load();
