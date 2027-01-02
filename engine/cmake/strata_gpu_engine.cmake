@@ -114,6 +114,10 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/ngram.cpp
                           src/ngram/ple_reader.cpp
                           src/platform/direct_file.cpp)
+  if(STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906 AND STRATA_GEOMETRY STREQUAL "q4_lite")
+    target_sources(strata_kernels PRIVATE src/kernels/cuda/route_plan_wide.cu)
+    set_target_properties(strata_kernels PROPERTIES STRATA_HAS_ROUTE_PLAN_WIDE ON)
+  endif()
   if(STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906 AND STRATA_GEOMETRY STREQUAL "q4_lite" AND NOT STRATA_GEOMETRY_FILE AND STRATA_WINDOW_MAX_T GREATER 8)
     target_sources(strata_kernels PRIVATE src/kernels/cuda/vhead_q6k16.cu src/kernels/cuda/route_plan16.cu
                                           src/kernels/ampere_config.cpp)
