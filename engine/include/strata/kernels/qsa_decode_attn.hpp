@@ -15,6 +15,7 @@
 #pragma once
 #include "strata/memory/kv_format.hpp"
 
+#include "strata/kernels/batch_step_desc.hpp"
 #include "strata/kernels/kv_fp8.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/window_limits.hpp"
@@ -148,5 +149,91 @@ bool qsa_decode_attn_slots_cascade(const float* q, const QsaAttnSlotPools& pools
                                    const int32_t* steps, int64_t cap, const QsaShapes& s, float* scratch,
                                    int scratch_slots, float* attn, int64_t n_q, const QsaCascadeDesc* d_cascade,
                                    void* stream);
+
+/// Supported wide attention geometry limits and mode selection.
+inline constexpr int kQsaWideChunk                = 64;
+inline constexpr int64_t kQsaWideMaxSelectedCells = 2051;     // qsa_selection_width(n, qsa_real_shapes())
+inline constexpr int64_t kQsaWideMaxCap           = 1 << 24;  // 16M cells max supported capacity
+
+enum class QsaAttnWideMode : uint32_t {
+    kQsaSparse = 0u,  // Default: enforces width <= min(logical_pos + 1, qsa_selection_width(pos + 1, s))
+    kDense     = 1u,  // Explicit full-dense mode: allows width <= min(cap, logical_pos + 1)
+};
+
+/// Overflow-safe partition sizing shared by host sizing helpers and wide launchers.
+/// Returns 0 for unsupported arguments (cap <= 0, cap > kQsaWideMaxCap, t_rows <= 0,
+/// t_rows > kBatchStepMaxRows, or force_splits < 0).
+inline constexpr int qsa_decode_attn_wide_splits_checked(int64_t cap, int t_rows,
+                                                         int force_splits = 0) noexcept {
+    if (cap <= 0 || cap > kQsaWideMaxCap || t_rows <= 0 || t_rows > kBatchStepMaxRows ||
+        force_splits < 0) {
+        return 0;
+    }
+    const int chunks = static_cast<int>(1LL + (cap - 1LL) / static_cast<int64_t>(kQsaWideChunk));
+    if (force_splits > 0) {
+        return force_splits < chunks ? force_splits : chunks;
+    }
+    // ceil(164 / (2 * t_rows)) == ceil(82 / t_rows) == 1 + 81 / t_rows for t_rows >= 1.
+    const int target = 1 + 81 / t_rows;
+    return target < chunks ? target : chunks;
+}
+
+/// Overflow-safe scratch sizing shared by host sizing helpers and wide launchers.
+/// Returns 0 when P <= 1 (single-pass writes directly to attn) or on unsupported/overflowing inputs.
+inline uint64_t qsa_decode_attn_wide_scratch_floats_checked(int64_t cap, const QsaShapes& s,
+                                                            int t_bucket,
+                                                            int force_splits = 0) noexcept {
+    if (cap <= 0 || cap > kQsaWideMaxCap || t_bucket <= 0 || t_bucket > kBatchStepMaxRows ||
+        s.n_head <= 0 || s.head_dim <= 0 || force_splits < 0) {
+        return 0ull;
+    }
+    const int p = qsa_decode_attn_wide_splits_checked(cap, t_bucket, force_splits);
+    if (p <= 1) return 0ull;
+    if (s.head_dim > 0x7fffffffLL - 2LL) return 0ull;
+    const uint64_t dim_plus_2 = static_cast<uint64_t>(s.head_dim) + 2ull;
+    const uint64_t max_floats = kBatchMaxByteExtent / sizeof(float);
+    if (!batch_mul_add_le(static_cast<uint64_t>(p), static_cast<uint64_t>(s.n_head), 0ull, max_floats)) {
+        return 0ull;
+    }
+    const uint64_t pn = static_cast<uint64_t>(p) * static_cast<uint64_t>(s.n_head);
+    if (!batch_mul_add_le(pn, dim_plus_2, 0ull, max_floats)) return 0ull;
+    const uint64_t per_row = pn * dim_plus_2;
+    if (!batch_mul_add_le(per_row, static_cast<uint64_t>(t_bucket), 0ull, max_floats)) return 0ull;
+    return per_row * static_cast<uint64_t>(t_bucket);
+}
+
+/// Contiguous-range online FlashDecoding partition count for `t_rows` queries and `cap` selected cells:
+/// chunks = 1 + (cap - 1) / 64, P = min(chunks, 1 + 81 / t_rows).
+/// At t_rows = 32 and cap = 2051 (33 canonical 64-cell tiles), P = 3 (1.51 MiB/layer working set).
+/// Optional `force_splits > 0` clamps into [1, chunks] (for example, force_splits = 1 forces single-pass).
+int qsa_decode_attn_wide_splits(int64_t cap, int t_rows, int force_splits = 0);
+
+/// Total scratch floats required across all `t_bucket` rows for `qsa_decode_attn_wide`.
+/// Returns 0 when P == 1 (the single-pass fast path writes directly to `attn` and skips merge)
+/// or when arguments are unsupported / overflow the supported byte extent.
+uint64_t qsa_decode_attn_wide_scratch_floats(int64_t cap, const QsaShapes& s,
+                                             int t_bucket, int force_splits = 0);
+
+/// Checked wide device-array online (m, l, O) Paged FlashDecoding driven by
+/// fixed-VA `PagedKvLayerDesc` and `BatchStepDesc` (`t_bucket` in 1..32).
+/// Supports INT8, FP16, and BF16 KV pools, P=4 and P=16 page tables, padded rows (valid_mask == 0),
+/// single-pass merge-skip when P == 1, and graph-safe sticky `dev_err` validation (fails closed on null).
+/// A stream-ordered single-CTA preflight validator checks disjoint run-span ownership, causal frontier
+/// (`effective_width <= logical_pos + 1`, plus `qsa_selection_width` in `kQsaSparse` mode), all active
+/// selected cell IDs (`0 <= cell <= logical_pos`), and referenced physical page bounds before any
+/// attention CTA writes to `attn` or `scratch`.
+/// When `steps` is non-null, per-row selected width is read from `steps[m * kStepCount + kStepWidth]`;
+/// when `steps` is null, per-row selected width is read from `d_step->rows[m].causal_len`.
+/// When `ids` is non-null, row `m` attends over `ids[m * ids_stride + 0 .. n_ids - 1]`;
+/// when `ids` is null, row `m` attends over dense cells `[0 .. n_ids - 1]`.
+/// Setting `force_simt = true` selects the general SIMT online kernel even on SM80+ Tensor Core builds.
+bool qsa_decode_attn_wide(const float* q, const PagedKvLayerDesc& layer,
+                          const BatchStepDesc* d_step, int t_bucket,
+                          const int32_t* ids, int64_t ids_stride,
+                          const int32_t* steps, int64_t cap,
+                          const QsaShapes& s, float* scratch, float* attn,
+                          void* stream, int force_splits = 0,
+                          QsaAttnWideMode mode = QsaAttnWideMode::kQsaSparse,
+                          bool force_simt = false);
 
 }  // namespace strata::kernels

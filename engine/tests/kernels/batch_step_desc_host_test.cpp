@@ -3,6 +3,7 @@
 // descriptor bounds, split/scratch sizing, and wide kernel descriptor layouts.
 #include "strata/kernels/batch_step_desc.hpp"
 #include "strata/kernels/kv_q8.hpp"
+#include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/kernels/route_plan_wide.hpp"
 
 #include <climits>
@@ -623,6 +624,51 @@ void test_kv_append_desc_layout() {
     EXPECT((d.flags & sk::kKvAppendFlagAllowSkip) == 0u);
 }
 
+void test_attn_wide_sizing_ubsan() {
+    sk::QsaShapes qs{};
+    qs.n_head = 16;
+    qs.n_head_kv = 2;
+    qs.head_dim = 256;
+    qs.page_size = 4;
+    qs.idx_top_k = 2048;
+    qs.idx_block = 4;
+
+    // Extreme arguments must return 0 cleanly with zero signed overflow under UBSan.
+    EXPECT(sk::qsa_decode_attn_wide_splits_checked(INT64_MAX, 1) == 0);
+    EXPECT(sk::qsa_decode_attn_wide_splits_checked(1, INT_MAX) == 0);
+    EXPECT(sk::qsa_decode_attn_wide_splits_checked(INT64_MIN, 1) == 0);
+    EXPECT(sk::qsa_decode_attn_wide_splits_checked(1, INT_MIN) == 0);
+    EXPECT(sk::qsa_decode_attn_wide_splits_checked(0, 1) == 0);
+    EXPECT(sk::qsa_decode_attn_wide_splits_checked(64, 0) == 0);
+    EXPECT(sk::qsa_decode_attn_wide_splits_checked(64, 33) == 0);
+    EXPECT(sk::qsa_decode_attn_wide_splits_checked(64, 1, -1) == 0);
+    EXPECT(sk::qsa_decode_attn_wide_splits_checked(sk::kQsaWideMaxCap + 1, 1) == 0);
+
+    // Largest supported capacity.
+    EXPECT(sk::qsa_decode_attn_wide_splits_checked(sk::kQsaWideMaxCap, 1) == 82);
+    EXPECT(sk::qsa_decode_attn_wide_splits_checked(sk::kQsaWideMaxCap, 32) == 3);
+    EXPECT(sk::qsa_decode_attn_wide_scratch_floats_checked(sk::kQsaWideMaxCap, qs, 32) ==
+           3ull * 16ull * 258ull * 32ull);
+
+    // Exact production bucket values and eager maximum.
+    EXPECT(sk::qsa_decode_attn_wide_splits_checked(2051, 32) == 3);
+    EXPECT(sk::qsa_decode_attn_wide_scratch_floats_checked(2051, qs, 32) * sizeof(float) == 1585152ull);
+    EXPECT(sk::qsa_decode_attn_wide_splits_checked(2051, 27) == 4);
+    EXPECT(sk::qsa_decode_attn_wide_scratch_floats_checked(2051, qs, 27) * sizeof(float) == 1783296ull);
+    EXPECT(sk::qsa_decode_attn_wide_splits_checked(64, 32) == 1);
+    EXPECT(sk::qsa_decode_attn_wide_scratch_floats_checked(64, qs, 32) == 0ull);
+    EXPECT(sk::qsa_decode_attn_wide_splits_checked(2051, 32, 1) == 1);
+    EXPECT(sk::qsa_decode_attn_wide_scratch_floats_checked(2051, qs, 32, 1) == 0ull);
+
+    // Extreme scratch shape overflow returns 0 safely.
+    sk::QsaShapes huge = qs;
+    huge.n_head = INT32_MAX;
+    huge.head_dim = INT32_MAX;
+    EXPECT(sk::qsa_decode_attn_wide_scratch_floats_checked(2051, huge, 32) == 0ull);
+    EXPECT(sk::qsa_decode_attn_wide_scratch_floats_checked(INT64_MAX, qs, 1) == 0ull);
+    EXPECT(sk::qsa_decode_attn_wide_scratch_floats_checked(1, qs, INT_MAX) == 0ull);
+}
+
 }  // namespace
 
 int main() {
@@ -632,6 +678,7 @@ int main() {
     test_paged_kv_layer_desc();
     test_batch_step_desc_validation();
     test_kv_append_desc_layout();
+    test_attn_wide_sizing_ubsan();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "batch_step_desc_host_test: %d failure(s)\n", g_failures);
