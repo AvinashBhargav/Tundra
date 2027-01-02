@@ -23870,6 +23870,9 @@ int main(int argc, char** argv) {
         int64_t bt_miss0 = 0, bt_hits0 = 0, bt_pcie0 = 0;
         int64_t bt_windows = 0, bt_rows = 0, bt_tokens = 0, bt_accepted = 0;   // bt_accepted: --batch-mtp proposals taken
         int64_t bt_offered = 0;
+        // An interval can span several owners of the same slot. Keep its
+        // counters separate from the current request's goodput estimate.
+        std::vector<pcb::CurveK> bt_curves(batch_df2 ? bs.size() : 0);
         int64_t pipe_rows = 0;   // the pipelined groups' rows, never reset (bt_rows restarts when the slots go idle)
         // per stage (0 = CUDA0's verifier): the GPU-reach wait and pool time when the timed windows began; and the routed
         // (token, expert) entries the CPU and the PCIe share had served by then (bt_hits0 holds the VRAM entries)
@@ -26255,8 +26258,12 @@ int main(int argc, char** argv) {
             ++co_windows;
             int64_t step_off = 0, step_acc = 0;
             for (int a = 0; a < A; ++a) {
-                if (batch_df2 && (measure_draft || !adaptive_df2 || nact_all == 1))
-                    bs[active[a]].curve.observe(nrow[a] - 1, keep[active[a]] - 1);
+                if (batch_df2) {
+                    const int slot = active[a];
+                    bt_curves[slot].observe(nrow[a] - 1, keep[slot] - 1);
+                    if (measure_draft || !adaptive_df2 || nact_all == 1)
+                        bs[slot].curve.observe(nrow[a] - 1, keep[slot] - 1);
+                }
                 bt_rows += keep[active[a]];
                 bt_accepted += keep[active[a]] - 1;
                 if (nrow[a] > 1) {
@@ -26837,13 +26844,14 @@ int main(int argc, char** argv) {
                 }
 #if defined(STRATA_HAVE_DFLASH2)
                 if (batch_df2) {
-                    for (size_t i = 0; i < bs.size(); ++i) {
-                        const auto& c = bs[i].curve;
+                    for (size_t i = 0; i < bt_curves.size(); ++i) {
+                        const auto& c = bt_curves[i];
                         for (int j = 0; j < pcb::CurveK::depth && c.offered[j]; ++j)
                             std::fprintf(stderr, "strata batch: CurveK slot=%zu depth=%d offered=%llu accepted=%llu at_risk=%llu survival=%.4f%%\n",
                                          i, j + 1, (unsigned long long)c.offered[j], (unsigned long long)c.accepted[j],
                                          (unsigned long long)c.at_risk[j], 100 * c.survival(j));
                     }
+                    std::fill(bt_curves.begin(), bt_curves.end(), pcb::CurveK{});
                     for (size_t b = 2; b < draft_cost.size(); ++b) {
                         const auto& c = draft_cost[b];
                         if (c.drafted) std::fprintf(stderr, "strata batch: DFlash2 B=%zu plain=%llu round=%llu plain_ms=%.3f round_ms=%.3f\n",
