@@ -177,6 +177,10 @@ def run(a):
 
     try:
         result = keys(a) if a.command == "keys" else usage_cmd.usage(a)
+    except ModuleNotFoundError as exc:
+        if exc.name != "serve":
+            raise
+        raise ValueError(f"{a.command} requires the full terminal package with server modules") from None
     except sqlite3.IntegrityError:
         raise ValueError("duplicate key or invalid record") from None
     except (sqlite3.Error, OSError) as exc:

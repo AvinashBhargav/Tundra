@@ -5,13 +5,13 @@ left (ConnectionError) is still re-raised, and an answer already begun is not re
     python -m serve.test_internal_error_500
 """
 import unittest
-from types import SimpleNamespace
 
 import serve.server as server
 
 
 def handler(raise_this, answer_started=False):
-    svc = SimpleNamespace(begin_request=lambda path, req: None, drop_embeddings=lambda: None, reserve_inference=lambda: True, release_inference=lambda: None)
+    tok = server.ByteTokenizer()
+    svc = server.Service(server.MockEngine(tok, ""), tok, None)
     H = server.make_handler(svc)
     h = H.__new__(H)
     h.path = "/v1/chat/completions"

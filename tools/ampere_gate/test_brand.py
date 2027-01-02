@@ -221,19 +221,11 @@ def test_http_brand():
     from threading import Thread
     from types import SimpleNamespace
 
-    svc = SimpleNamespace(
-        api_key=[],
-        host_names={"127.0.0.1"},
-        allowed_hosts=[],
-        cors_origins=[],
-        model="text",
-        images=SimpleNamespace(model="image"),
-        aliases=["alias"],
-        loaded=lambda: True,
-        reported_ctx=lambda: 4096,
-        output_cap=lambda: 128,
-        has_vision=lambda: True,
-    )
+    tok = server.ByteTokenizer()
+    svc = server.Service(server.MockEngine(tok, "", max_context=4096), tok, None, model_name="text", vision=object())
+    svc.config_output_cap = 128
+    svc.images = SimpleNamespace(model="image")
+    svc.aliases = ["alias"]
     with HTTPServer(("127.0.0.1", 0), server.make_handler(svc)) as httpd:
         thread = Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.01})
         thread.start()
@@ -339,9 +331,17 @@ def test_terminal_bundle(tmp_path):
     shutil.copy2(ROOT / "terminal/strata.py", tmp_path / "strata.py")
     brand.stage_package(tmp_path, [launcher])
     env = dict(os.environ, STRATA_PYTHON="/missing")
+    env.pop("PYTHONPATH", None)
     env[brand.ENV_PREFIX + "PYTHON"] = sys.executable
-    output = subprocess.check_output([tmp_path / "bin" / (brand.CLI_PROG + suffix), "--version"], env=env, text=True)
+    command = tmp_path / "bin" / (brand.CLI_PROG + suffix)
+    output = subprocess.check_output([command, "--version"], env=env, text=True)
     assert output.startswith(brand.CLI_PROG + " ")
+    for args in ([], ["keys"], ["usage"]):
+        help_text = subprocess.check_output([command, *args, "--help"], env=env, text=True)
+        assert " ".join([brand.CLI_PROG, *args]) in help_text
+    for args in (["keys", "list"], ["usage", "summary"]):
+        result = subprocess.run([command, *args, "--output", "json"], env=env, text=True, capture_output=True)
+        assert result.returncode == 2 and "full terminal package" in json.loads(result.stdout)["error"]["message"]
     assert brand.package_name("1", "linux") == brand.CLI_PROG + "-terminal-1-linux"
     assert (tmp_path / "bin" / launcher).exists()
     assert (tmp_path / "strata_control/brand.json").read_bytes() == (ROOT / "brand/brand.json").read_bytes()

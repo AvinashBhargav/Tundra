@@ -100,11 +100,11 @@ def parser(shared=None) -> argparse.ArgumentParser:
     sp = ap.add_subparsers(dest="command", required=True)
     serve = sp.add_parser("serve", help=f"start the {brand.APP_NAME} inference server in the foreground",
                           **(shared.parser_options() if shared else {}))
-    from serve import auth_config
+    from strata_control import auth_options
     from strata_cli import keys_cmd, usage_cmd
     keys_cmd.register(sp)
     usage_cmd.register(sp)
-    auth_config.add_options(serve)
+    auth_options.add_options(serve)
     serve.add_argument("--api-key")
     serve.add_argument("--no-api-key", action="store_true")
     serve.add_argument("--profile", "--config", dest="config", required=True, metavar="CONFIG.json")

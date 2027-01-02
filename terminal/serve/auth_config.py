@@ -3,15 +3,7 @@
 import os
 from pathlib import Path
 
-
-def add_options(parser):
-    import argparse
-
-    parser.add_argument("--auth", action="store_true", help="require managed API keys")
-    parser.add_argument("--auth-dir", help="enable managed keys in this private directory")
-    parser.add_argument("--admin-ui", action=argparse.BooleanOptionalAction, default=None)
-    parser.add_argument("--admin-remote", action="store_true", help="allow remote administration over plain HTTP")
-    parser.add_argument("--no-metering", action="store_true")
+from strata_control.auth_options import add_options as add_options
 
 
 def directory(options, config=None, override=None):

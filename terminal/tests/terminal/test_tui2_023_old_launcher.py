@@ -42,10 +42,10 @@ class OldLauncherIsToldTheTruth(unittest.TestCase):
 
     def test_the_current_updaters_test_start_and_a_normal_start_are_not_touched(self):
         tree = self.staged_tree()
-        for env in ({"STRATA_NO_ACQUIRE": "1", "STRATA_HANDOVER": "1"}, {}):
+        for env, detail in (({"STRATA_NO_ACQUIRE": "1", "STRATA_HANDOVER": "1"}, "build"), ({}, "python")):
             done = self.run_version(tree, **env)
             self.assertEqual(done.returncode, 0, done.stderr)
-            self.assertTrue(done.stdout.startswith(f"{brand.CLI_PROG} {strata_cli.PRODUCT_VERSION} (build "), done.stdout)   # (0.2.13.1 after the Control-only hotfix)
+            self.assertTrue(done.stdout.startswith(f"{brand.CLI_PROG} {strata_cli.PRODUCT_VERSION} ({detail} "), done.stdout)
         elsewhere = self.staged_tree(parent="terminal")                       # not the updater's staging folder
         self.assertEqual(self.run_version(elsewhere, STRATA_NO_ACQUIRE="1").returncode, 0)
 
