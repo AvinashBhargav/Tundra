@@ -19,9 +19,9 @@ int main() {
     require(curve.survival(0) == .75 && curve.survival(1) == .375 && curve.survival(2) == .375);
     require(curve.survival(3) == 0 && curve.useful() > 2 && curve.useful() < 3);
     DraftCost cost;
-    for (int i = 0; i < 32; ++i) {
+    for (int i = 0; i < DraftCost::calibrate + DraftCost::plain_probe; ++i) {
         const bool draft = cost.choose(1);
-        require(draft == (i < 16));
+        require(draft == (i < DraftCost::calibrate));
         cost.observe(draft, draft ? 20 : 10);
     }
     require(!cost.choose(2.1) && cost.choose(2.2));

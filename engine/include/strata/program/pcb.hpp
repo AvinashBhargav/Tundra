@@ -55,6 +55,8 @@ struct CurveK {
 
 struct DraftCost {
     double plain_ms = 0, round_ms = 0;
+    static constexpr int calibrate = 64;
+    static constexpr int plain_probe = 16;
     uint64_t plain = 0, drafted = 0;
     void observe(bool draft, double ms) {
         auto& cost = draft ? round_ms : plain_ms;
@@ -67,10 +69,12 @@ struct DraftCost {
     bool choose(double mean_useful) const {
         // Calibrate both paths, then take occasional measurements of the
         // alternate path so that changes in cost can reverse the decision.
-        if (drafted < 16) return true;
-        if (plain < 16) return false;
-        const bool enabled = gain(mean_useful) > 1.05;
-        return (plain + drafted) % 128 ? enabled : !enabled;
+        if (drafted < calibrate) return true;
+        if (plain < plain_probe) return false;
+        const auto phase = (plain + drafted) % 128;
+        // A lone probe after many plain rows mostly measures tap catch-up.
+        // Charge it, then sample consecutive rounds on the synchronized ring.
+        return gain(mean_useful) > 1.05 ? phase != 127 : phase < 8;
     }
 };
 

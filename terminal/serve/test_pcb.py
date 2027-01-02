@@ -10,6 +10,19 @@ from serve import pcb, server
 
 @unittest.skipIf(os.name == "nt", "Unix socketpair")
 class Transport(unittest.TestCase):
+    def test_policy_flags_only_reach_batch_engines(self):
+        cfg = dict(args=[], parallel=1, exact_batch_parity=True, df2_max_batch=3, pcb=True,
+                   max_num_batched_tokens=64)
+        args = server.engine_args(cfg, announce=False)
+        self.assertTrue(set(args).isdisjoint(("--pcb", "--exact-batch-parity", "--df2-max-batch",
+                                              "--max-num-batched-tokens")))
+        cfg["args"] = ["--batch", "3"]
+        args = server.engine_args(cfg, announce=False)
+        self.assertIn("--pcb", args)
+        self.assertIn("--exact-batch-parity", args)
+        self.assertEqual(args[args.index("--df2-max-batch") + 1], "3")
+        self.assertEqual(args[args.index("--max-num-batched-tokens") + 1], "64")
+
     def test_generation_and_credit(self):
         sent = []
         q = pcb.SlotQueue(0, sent.append)
