@@ -17,12 +17,47 @@ The FP8 ngram table is cached in host memory. Budget 165 GiB of system RAM.
 """
 
 import argparse
+import hashlib
+import importlib.util
 import json
 from pathlib import Path
+import sys
 import time
 import types
 import torch as t
 import torch.nn.functional as F
+
+hf = None
+MODEL_IS_AGNES = False
+
+
+def _load_model_module(model_dir: Path, raw_cfg: dict):
+    global hf, MODEL_IS_AGNES
+    model_type = str(raw_cfg.get("model_type") or "")
+    text_type = str(raw_cfg.get("text_config", {}).get("model_type") or "")
+    if model_type == "agnes_moe" or text_type == "agnes_moe_text":
+        MODEL_IS_AGNES = True
+        root = model_dir.resolve()
+        pkg_name = "_agnes_hf_pkg"
+        pkg = types.ModuleType(pkg_name)
+        pkg.__path__ = [str(root)]
+        pkg.__package__ = pkg_name
+        sys.modules[pkg_name] = pkg
+        for mod_name in ("configuration_agnes_moe", "modeling_agnes_moe"):
+            py_path = root / f"{mod_name}.py"
+            full_name = f"{pkg_name}.{mod_name}"
+            spec = importlib.util.spec_from_file_location(full_name, py_path)
+            if spec is None or spec.loader is None:
+                raise ImportError(f"Cannot load {py_path}")
+            mod = importlib.util.module_from_spec(spec)
+            mod.__package__ = pkg_name
+            sys.modules[full_name] = mod
+            spec.loader.exec_module(mod)
+        hf = sys.modules[f"{pkg_name}.modeling_agnes_moe"]
+        return
+    MODEL_IS_AGNES = False
+    from transformers.models.qwen4_moe import modeling_qwen4_moe as mod
+    hf = mod
 
 
 def seq(r):
@@ -45,20 +80,31 @@ class Table(t.nn.Module):
     def __init__(self):
         super().__init__()
         p = "layers.1.ple.ple_embedding.ngram_embedding."
-        self.scale = load(p + "weight_scale").item()
+        n_shards = int(getattr(cfg, "split_ngram_parts", 128) or 128)
+        self.has_scale = (prefix + p + "weight_scale") in idx
         self.weight = t.empty(0)
-        self.data = t.cat(
-            [load(p + f"shard_{i}.weight").view(t.uint8) for i in range(128)]
-        )
+        if self.has_scale:
+            self.scale = load(p + "weight_scale").item()
+            self.data = t.cat(
+                [load(p + f"shard_{i}.weight").view(t.uint8) for i in range(n_shards)]
+            )
+        else:
+            self.scale = 1.0
+            self.data = t.cat(
+                [load(p + f"shard_{i}.weight") for i in range(n_shards)]
+            )
         self.pre = {}
 
     def forward(self, x):
         a = x.cpu().contiguous()
         key = a.numpy().tobytes()
         if key not in self.pre:
-            self.pre[key] = (
-                self.data[a].cuda().view(t.float8_e4m3fn).float() * self.scale
-            ).bfloat16()
+            if self.has_scale:
+                self.pre[key] = (
+                    self.data[a].cuda().view(t.float8_e4m3fn).float() * self.scale
+                ).bfloat16()
+            else:
+                self.pre[key] = self.data[a].cuda().bfloat16()
         return self.pre[key]
 
 
@@ -71,6 +117,10 @@ def collect(l):
         and ".experts." not in k
         and "ngram_embedding." not in k
     }
+    if (prefix + p + "mlp.experts.gate_up_proj") in idx:
+        d["mlp.experts.gate_up_proj"] = load(p + "mlp.experts.gate_up_proj")
+        d["mlp.experts.down_proj"] = load(p + "mlp.experts.down_proj")
+        return d
     for proj, n, k in [("gate", 512, 2048), ("up", 512, 2048), ("down", 2048, 512)]:
         key = p + "mlp.experts."
         for suf in ["weight", "weight_scale_inv"]:
@@ -83,6 +133,10 @@ def collect(l):
 
 def dequant(cpu):
     d = {k: x.cuda() for k, x in cpu.items() if "." in k}
+    if "mlp.experts.gate_up_proj" in d and "mlp.experts.down_proj" in d:
+        d["mlp.experts.gate_up_proj"] = d["mlp.experts.gate_up_proj"].bfloat16()
+        d["mlp.experts.down_proj"] = d["mlp.experts.down_proj"].bfloat16()
+        return d
 
     def proj(s):
         x = cpu[s + "weight"].cuda().view(t.float8_e4m3fn)
@@ -98,7 +152,8 @@ def dequant(cpu):
 
 def layer(l, d):
     with t.device("meta"):
-        m = hf.Qwen4MoeTextDecoderLayer(cfg, l)
+        cls = hf.AgnesMoeTextDecoderLayer if MODEL_IS_AGNES else hf.Qwen4MoeTextDecoderLayer
+        m = cls(cfg, l)
     if l == 1:
         m.ple.ple_embedding.ngram_embedding = table
     m.load_state_dict(d, assign=True, strict=True)
@@ -206,14 +261,69 @@ def prepare(batch):
     )
 
 
-def moments(x, rho, ids):
+def _tensor_digest(ten: t.Tensor) -> str:
+    raw = ten.contiguous().view(t.uint8).numpy().tobytes()
+    return hashlib.sha256(raw).hexdigest()
+
+
+def detect_layer_alias(n_layers: int) -> list[int]:
+    """Detect verified byte-identical tied layers so shared blocks aggregate stats across all passes."""
+    quick: dict[str, list[int]] = {}
+    full_cache: dict[int, str] = {}
+    canon = list(range(n_layers))
+
+    def layer_keys(l_idx: int) -> list[str]:
+        p = f"{prefix}layers.{l_idx}."
+        return sorted(
+            k for k in idx
+            if k.startswith(p) and "ngram_embedding." not in k
+        )
+
+    def full_digest(l_idx: int) -> str:
+        h = hashlib.sha256()
+        p = f"{prefix}layers.{l_idx}."
+        for k in layer_keys(l_idx):
+            ten = get(k)
+            h.update(f"{k[len(p):]}|{ten.dtype}|{tuple(ten.shape)}\n".encode("utf-8"))
+            h.update(ten.contiguous().view(t.uint8).numpy().tobytes())
+        return h.hexdigest()
+
+    for l_idx in range(n_layers):
+        gate_key = f"{prefix}layers.{l_idx}.mlp.gate.weight"
+        if gate_key not in idx or l_idx == 1:
+            continue
+        qd = _tensor_digest(get(gate_key))
+        cands = quick.get(qd)
+        if cands:
+            fd_l = full_digest(l_idx)
+            matched = -1
+            for c_idx in cands:
+                if c_idx not in full_cache:
+                    full_cache[c_idx] = full_digest(c_idx)
+                if full_cache[c_idx] == fd_l:
+                    matched = c_idx
+                    break
+            if matched >= 0:
+                canon[l_idx] = matched
+                continue
+            full_cache[l_idx] = fd_l
+            cands.append(l_idx)
+        else:
+            quick[qd] = [l_idx]
+    return canon
+
+
+def moments(x, rho, ids, device=None):
     dim = x.size(1)
-    u = t.zeros((6, 256, dim), dtype=t.float32, device=x.device)
+    dev = x.device if device is None else device
+    u = t.zeros((6, 256, dim), dtype=t.float32, device=dev)
     for a, p, q in zip(x.split(32768), rho.split(32768), ids.split(32768)):
-        v = a.float()
+        v = a.to(dev, non_blocking=True).float() if a.device != dev else a.float()
+        pc = p.to(dev, non_blocking=True) if p.device != dev else p
+        qc = q.to(dev, non_blocking=True) if q.device != dev else q
         for j, f in enumerate([v, v.abs(), v.square()]):
-            u[j].index_add_(0, q, f)
-            u[j + 3].index_add_(0, q, p * f)
+            u[j].index_add_(0, qc, f)
+            u[j + 3].index_add_(0, qc, pc * f)
     return u
 
 
@@ -221,27 +331,34 @@ def gram(x, rho, scale, n, quantize, projected=None):
     # Expert order is stable, no padding across expert boundaries.
     H = []
     C = []
+    dev = scale.device
     inputs = projected.split(n) if projected is not None else [None] * len(n)
     for v, p, s, q in zip(x.split(n), rho.split(n), scale, inputs):
         # The correction target is the original reference even with noisy GU.
-        raw = v.float() / s
-        a = quantize(raw if q is None else q / s).float()
+        vc = v.to(dev, non_blocking=True) if v.device != dev else v
+        pc = p.to(dev, non_blocking=True) if p.device != dev else p
+        qc = None if q is None else (q.to(dev, non_blocking=True) if q.device != dev else q)
+        raw = vc.float() / s
+        a = quantize(raw if qc is None else qc / s).float()
         D = a.size(1)
-        u = (a * p).view(-1, D // 8, 8).transpose(0, 1).transpose(1, 2)
+        u = (a * pc).view(-1, D // 8, 8).transpose(0, 1).transpose(1, 2)
         H.append(u @ a.view(-1, D // 8, 8).transpose(0, 1))
         C.append(u @ (raw - a).view(-1, D // 8, 8).transpose(0, 1))
     return t.stack(H), t.stack(C)
 
 
-def summarize(x, ids, p, n, down, margin, down_act_mode="cuda_k64_fp32", projected=None):
-    u = moments(x, p, ids)
-    a = t.tensor(n, device=x.device).float()[:, None]
-    sm = t.zeros((256, 2), device=x.device).index_add_(0, ids, t.cat([p, p * p], 1))
+def summarize(x, ids, p, n, down, margin, down_act_mode="cuda_k64_fp32", projected=None, device=None):
+    dev = x.device if device is None else device
+    u = moments(x, p, ids, device=dev)
+    a = t.tensor(n, device=dev).float()[:, None]
+    ids_c = ids.to(dev, non_blocking=True) if ids.device != dev else ids
+    p_c = p.to(dev, non_blocking=True) if p.device != dev else p
+    sm = t.zeros((256, 2), device=dev).index_add_(0, ids_c, t.cat([p_c, p_c * p_c], 1))
     eff = sm[:, :1] ** 2 / sm[:, 1:].clamp_min(1.0e-20)
     x0 = (u[:3] + 256 * (u[:3].sum(1, True) / len(x))) / (a + 256)
     eb = eff / (eff + 64)
     v = u[3:] / sm[:, :1].clamp_min(1e-18)
-    pooled = u[3:].sum(1, True) / p.sum()
+    pooled = u[3:].sum(1, True) / p_c.sum()
     weighted = eb * v + (1 - eb) * pooled
     # Two-level shrinkage, including n0=256 for a rare expert.
     w = (weighted * a + 256 * pooled) / (a + 256)
@@ -287,7 +404,8 @@ def summarize(x, ids, p, n, down, margin, down_act_mode="cuda_k64_fp32", project
 def sensitivities(ctx):
     """Replay the unquantized network on the same tokens and in the same order."""
     states = list(ctx)
-    for l in range(40):
+    n_layers = int(cfg.num_hidden_layers)
+    for l in range(n_layers):
         net = layer(l, dequant(collect(l)))
         net.mlp.experts.buf = None
         net.mlp.experts.forward = types.MethodType(routed, net.mlp.experts)
@@ -295,7 +413,8 @@ def sensitivities(ctx):
             states[j] = (net(x, **kw), kw)
         del net.mlp.experts.forward, net
         clock("margin", l)
-    mixer = hf.Qwen4MoeTextGatedResidual(cfg, use_combine=False)
+    mixer_cls = hf.AgnesMoeTextGatedResidual if MODEL_IS_AGNES else hf.Qwen4MoeTextGatedResidual
+    mixer = mixer_cls(cfg, use_combine=False)
     mixer.load_state_dict(
         {k: load("hyper_connection_mixer." + k).cuda() for k in mixer.state_dict()},
         assign=True,
@@ -314,7 +433,8 @@ def sensitivities(ctx):
 def main():
     global table, rot, emb, idx, files, prefix, cfg, hf
     parser = argparse.ArgumentParser(description=__doc__)
-    for key in ("fp8", "corpus", "stats"):
+    parser.add_argument("--fp8", "--hf", dest="fp8", type=Path, required=True)
+    for key in ("corpus", "stats"):
         parser.add_argument("--" + key, type=Path, required=True)
     parser.add_argument(
         "--margin", action="store_true", help="Collect margin-weighted FROST4 statistics"
@@ -322,12 +442,16 @@ def main():
     parser.add_argument("--down-act-mode", choices=("cuda_k64_fp32", "legacy_k32"),
                         default="cuda_k64_fp32", help="Down activation format for GPTAQ")
     parser.add_argument("--gu-activations", type=Path, help="Recorded quantized gate/up projections")
+    parser.add_argument(
+        "--no-dedup-layers",
+        action="store_true",
+        help="Disable aggregating calibration stats across byte-identical tied layers",
+    )
     args = parser.parse_args()
     cuda_down = not args.margin and args.down_act_mode == "cuda_k64_fp32"
     if args.gu_activations and not cuda_down:
         parser.error("--gu-activations requires cuda_k64_fp32 without --margin")
     from safetensors import safe_open
-    from transformers.models.qwen4_moe import modeling_qwen4_moe as hf
 
     inp = json.loads(args.corpus.read_text())
     if (
@@ -338,9 +462,10 @@ def main():
         parser.error("Use nonempty sequences of equal length up to 384 tokens")
     if t.cuda.device_count() != 1:
         parser.error("Select one visible device")
-    cfg = hf.Qwen4MoeTextConfig(
-        **json.loads((args.fp8 / "config.json").read_text())["text_config"]
-    )
+    raw_cfg = json.loads((args.fp8 / "config.json").read_text())
+    _load_model_module(args.fp8, raw_cfg)
+    cfg_cls = hf.AgnesMoeTextConfig if MODEL_IS_AGNES else hf.Qwen4MoeTextConfig
+    cfg = cfg_cls(**raw_cfg["text_config"])
     cfg._attn_implementation = "eager"
     cfg._experts_implementation = "eager"
     prefix = "model.language_model."
@@ -355,12 +480,38 @@ def main():
     t.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
     t.backends.cuda.matmul.allow_tf32 = False
     emb = load("embed_tokens.weight")
-    rot = hf.Qwen4MoeTextRotaryEmbedding(config=cfg).cuda()
+    rot_cls = hf.AgnesMoeTextRotaryEmbedding if MODEL_IS_AGNES else hf.Qwen4MoeTextRotaryEmbedding
+    rot = rot_cls(config=cfg).cuda()
     table = Table()
     ctx = [prepare(inp[i : i + 16]) for i in range(0, len(inp), 16)]
     importance = sensitivities(ctx) if args.margin else None
     out = []
-    for l in range(40):
+    n_layers = int(cfg.num_hidden_layers)
+    canon = list(range(n_layers)) if args.no_dedup_layers else detect_layer_alias(n_layers)
+    groups: dict[int, list[int]] = {}
+    for l_i, c_i in enumerate(canon):
+        groups.setdefault(c_i, []).append(l_i)
+    has_alias = any(len(g_list) > 1 for g_list in groups.values())
+    if has_alias:
+        clock(
+            "alias",
+            f"{len(groups)}/{n_layers} unique layers;",
+            {c: g_list for c, g_list in groups.items() if len(g_list) > 1},
+        )
+        (args.stats / "alias_map.json").write_text(
+            json.dumps(
+                {
+                    "layer_weight_map": canon,
+                    "shared_groups": {str(c): g_list for c, g_list in groups.items() if len(g_list) > 1},
+                },
+                indent=2,
+            )
+            + "\n"
+        )
+    shared_acc: dict[int, list[tuple[t.Tensor, t.Tensor, t.Tensor, t.Tensor, t.Tensor | None]]] = {}
+    for l in range(n_layers):
+        c = canon[l]
+        grp = groups[c]
         d = dequant(collect(l))
         net = layer(l, d)
         e = net.mlp.experts
@@ -372,33 +523,72 @@ def main():
             ctx[j] = (net(x, **kw), kw)
         del e.forward
         ids = t.cat([a[2] for a in e.buf])
-        order = ids.argsort(stable=True)
-        ids = ids[order].long()
-        n = t.bincount(ids, minlength=256).tolist()
-        prob = t.cat([a[3] for a in e.buf])[order].float()
+        prob = t.cat([a[3] for a in e.buf]).float()
         if importance is not None:
             # Gather in routed token order before the global expert sort.
-            sharp = t.cat([importance[j][a[4]] for j, a in enumerate(e.buf)])[order, None]
+            sharp = t.cat([importance[j][a[4]] for j, a in enumerate(e.buf)])[:, None]
             p = t.exp2(1.5 * t.log2(prob.clamp_min(1e-8)) + t.log2(sharp))
         else:
             p = prob.square()
-        rec = {"method": "margin" if args.margin else "gptaq"}
-        if not args.margin:
-            rec["down_act_mode"] = args.down_act_mode
-            rec["recorded_gu"] = bool(args.gu_activations)
-        for i, name in enumerate(["down", "gu"]):
-            # Concatenate and reorder one matrix at a time.
-            big = t.cat([a[1 - i] for a in e.buf])[order]
-            projected = t.cat([a[5] for a in e.buf])[order] if cuda_down and i == 0 else None
-            rec[name] = summarize(big, ids, p, n, i == 0, args.margin, args.down_act_mode, projected)
-            del big, projected
-        del e.buf, e, net, d
+
+        if len(grp) > 1:
+            # Shared physical layer: stage this pass's routed activations in host RAM and
+            # summarize once across all passes when the final logical layer completes.
+            gx_cpu = t.cat([a[0] for a in e.buf]).cpu()
+            hh_cpu = t.cat([a[1] for a in e.buf]).cpu()
+            ids_cpu = ids.cpu()
+            p_cpu = p.cpu()
+            proj_cpu = t.cat([a[5] for a in e.buf]).cpu() if cuda_down else None
+            del e.buf, e, net, d, ids, prob, p
+            t.cuda.empty_cache()
+            shared_acc.setdefault(c, []).append((gx_cpu, hh_cpu, ids_cpu, p_cpu, proj_cpu))
+            if l != grp[-1]:
+                clock("accum", l, "->", c, f"pass {len(shared_acc[c])}/{len(grp)}")
+                continue
+            acc = shared_acc.pop(c)
+            ids_all = t.cat([item[2] for item in acc])
+            order = ids_all.argsort(stable=True)
+            ids_sorted = ids_all[order].long()
+            n = t.bincount(ids_sorted, minlength=256).tolist()
+            p_sorted = t.cat([item[3] for item in acc])[order]
+            rec = {"method": "margin" if args.margin else "gptaq", "merged_layers": grp}
+            if not args.margin:
+                rec["down_act_mode"] = args.down_act_mode
+                rec["recorded_gu"] = bool(args.gu_activations)
+            for i, name in enumerate(["down", "gu"]):
+                big = t.cat([item[1 - i] for item in acc])[order]
+                projected = t.cat([item[4] for item in acc])[order] if cuda_down and i == 0 else None
+                rec[name] = summarize(
+                    big, ids_sorted, p_sorted, n, i == 0, args.margin,
+                    args.down_act_mode, projected, device=t.device("cuda"),
+                )
+                del big, projected
+            del acc, ids_all, order, ids_sorted, p_sorted
+            save_layer = c
+        else:
+            order = ids.argsort(stable=True)
+            ids = ids[order].long()
+            n = t.bincount(ids, minlength=256).tolist()
+            p = p[order]
+            rec = {"method": "margin" if args.margin else "gptaq"}
+            if not args.margin:
+                rec["down_act_mode"] = args.down_act_mode
+                rec["recorded_gu"] = bool(args.gu_activations)
+            for i, name in enumerate(["down", "gu"]):
+                # Concatenate and reorder one matrix at a time.
+                big = t.cat([a[1 - i] for a in e.buf])[order]
+                projected = t.cat([a[5] for a in e.buf])[order] if cuda_down and i == 0 else None
+                rec[name] = summarize(big, ids, p, n, i == 0, args.margin, args.down_act_mode, projected)
+                del big, projected
+            del e.buf, e, net, d
+            save_layer = l
         rec["n"] = n
-        t.save(rec, args.stats / f"stat{l}.pt")
+        t.save(rec, args.stats / f"stat{save_layer}.pt")
         a = rec["down"]["scale"]
         out.append(
             dict(
-                layer=l,
+                layer=save_layer,
+                merged_layers=grp,
                 counts=n,
                 n_eff=rec["gu"]["eff"].flatten().tolist(),
                 alpha=[float(a.min()), float(a.mean()), float(a.max())],
@@ -410,7 +600,7 @@ def main():
         (args.stats / "coverage.json").write_text(json.dumps(out))
         clock(
             "stats",
-            l,
+            save_layer,
             min(n),
             max(n),
             out[-1]["coverage"],

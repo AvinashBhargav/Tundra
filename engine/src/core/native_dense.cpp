@@ -1,5 +1,6 @@
 #include "../q4_lite/frost_parallel.hpp"
 #include "strata/core/native_dense.hpp"
+#include "strata/core/layer_alias.hpp"
 #ifdef STRATA_RTX30_CUDA
 #include "tundra/comm/projection.hpp"
 #include "strata/kernels/verify_kernels.hpp"
@@ -50,6 +51,46 @@ bool in_range(const std::string& name) {
     if (g_layer_lb < 0 || name.rfind("blk.", 0) != 0) return true;
     const int l = std::atoi(name.c_str() + 4);
     return l >= g_layer_lb && l < g_layer_le;
+}
+bool read_gguf_layer_info(const std::vector<std::string>& shards, LayerAlias& out, int64_t& trunk_limit, std::string& err) {
+    out = LayerAlias{};
+    trunk_limit = -1;
+    bool have_alias = false;
+    for (const auto& path : shards) {
+        strata::GgufFile gguf(path);
+        if (trunk_limit < 0) {
+            const auto* bc = gguf.get("qwen4exp.block_count");
+            const auto* nm = gguf.get("qwen4exp.nextn_predict_layers");
+            if (bc != nullptr && nm != nullptr && nm->u > 0 && bc->u > nm->u) {
+                trunk_limit = (int64_t) (bc->u - nm->u);
+            }
+        }
+        if (!have_alias) {
+            const auto* v = gguf.get("qwen4exp.layer_weight_map");
+            if (v != nullptr) {
+                if (v->type != strata::MetaType::ARRAY || v->items.empty() || v->items.size() != v->count) {
+                    err = "native dense: malformed qwen4exp.layer_weight_map metadata";
+                    return false;
+                }
+                std::vector<int32_t> map;
+                map.reserve(v->items.size());
+                for (const auto& it : v->items) map.push_back((int32_t) it.u);
+                if (!LayerAlias::from_map(map, (int64_t) map.size(), out, err)) return false;
+                have_alias = true;
+            }
+        }
+    }
+    return true;
+}
+bool is_in_file_mtp(const std::string& name, int64_t trunk_limit) {
+    if (trunk_limit <= 0 || name.rfind("blk.", 0) != 0) return false;
+    return std::strtoll(name.c_str() + 4, nullptr, 10) >= trunk_limit;
+}
+bool in_range_alias(const std::string& name, const LayerAlias& alias) {
+    if (g_layer_lb < 0 || name.rfind("blk.", 0) != 0) return true;
+    const int64_t l = std::strtoll(name.c_str() + 4, nullptr, 10);
+    return alias.has_aliasing() ? alias.group_intersects(l, g_layer_lb, g_layer_le)
+                                : (l >= g_layer_lb && l < g_layer_le);
 }
 // S23 experiment (STRATA_HC_Q8=1): the hyper-connection projections' Q8_0 bytes for the verify read
 bool hc_q8_env() {
@@ -233,18 +274,30 @@ struct Pending {
     void* packed_ptr;
     DevicePtr packed;   // STRATA_Q8_PACKED=1 copy, or null
     bool inplace_packed = false;
+    std::string name;
 };
 }
 
 bool NativeDense::served_names(const std::vector<std::string>& shards, bool include_ple_key,
                                std::set<std::string>& out, std::string& err) {
     try {
+        LayerAlias alias;
+        int64_t trunk_limit = -1;
+        if (!read_gguf_layer_info(shards, alias, trunk_limit, err)) return false;
         for (const auto& path : shards) {
             strata::GgufFile gguf(path);
             for (const auto& tensor : gguf.tensors())
-                if (eligible(tensor, include_ple_key) && strata::kernels::native_mmvq_supported(tensor.type) &&
-                    tensor.shape.size() == 2)
+                if (!is_in_file_mtp(tensor.name, trunk_limit) &&
+                    eligible(tensor, include_ple_key) && strata::kernels::native_mmvq_supported(tensor.type) &&
+                    tensor.shape.size() == 2) {
                     out.insert(tensor.name);
+                    int64_t l = -1;
+                    std::string suffix;
+                    if (alias.has_aliasing() && LayerAlias::parse_blk_layer(tensor.name, l, suffix)) {
+                        for (const int32_t t : alias.group(l))
+                            if (t != l) out.insert("blk." + std::to_string(t) + "." + suffix);
+                    }
+                }
         }
         return true;
     } catch (const std::exception& error) {
@@ -262,6 +315,9 @@ bool NativeDense::weight_bytes_for(const std::vector<std::string>& shards, Weigh
                                    int64_t lb, int64_t le, uint64_t& out, std::string& err) {
     out = 0;
     try {
+        LayerAlias alias;
+        int64_t trunk_limit = -1;
+        if (!read_gguf_layer_info(shards, alias, trunk_limit, err)) return false;
         std::set<std::string> seen, hc_seen;
         const bool arena_on = dense_arena_enabled(std::getenv("STRATA_NATIVE_DENSE_ARENA"));
         auto price_matrix = [&](uint64_t sz) -> uint64_t {
@@ -269,13 +325,15 @@ bool NativeDense::weight_bytes_for(const std::vector<std::string>& shards, Weigh
         };
         uint64_t total = 0;
         auto in_stage = [&](const std::string& name) {   // a blk.<l>. tensor of layers [lb, le); the rest belongs to every stage
+            if (is_in_file_mtp(name, trunk_limit)) return false;
             if (name.rfind("blk.", 0) != 0) return true;
-            const long l = std::strtol(name.c_str() + 4, nullptr, 10);
-            return l >= lb && l < le;
+            const int64_t l = std::strtoll(name.c_str() + 4, nullptr, 10);
+            return alias.has_aliasing() ? alias.group_intersects(l, lb, le) : (l >= lb && l < le);
         };
         for (const auto& path : shards) {
             strata::GgufFile gguf(path);
             for (const auto& tensor : gguf.tensors()) {
+                if (is_in_file_mtp(tensor.name, trunk_limit)) continue;
                 // STRATA_HC_Q8: `load` copies the GGUF's Q8_0 hyper-connection rows of its layers (and the final mixer's)
                 // to the card, one cudaMalloc each, and the pack's bf16 rows get a Q8_0 copy below: priced as `load` makes them
                 if (hc_q8_env() && hc_q8_name(tensor.name) && tensor.shape.size() == 2) {
@@ -290,8 +348,7 @@ bool NativeDense::weight_bytes_for(const std::vector<std::string>& shards, Weigh
                 }
                 if (!eligible(tensor, include_ple_key)) continue;
                 if (tensor.name.rfind("blk.", 0) == 0 && tensor.name.find("ple") == std::string::npos) {   // `load` takes the PLE key on every stage
-                    const long l = std::strtol(tensor.name.c_str() + 4, nullptr, 10);
-                    if (l < lb || l >= le) continue;
+                    if (!in_stage(tensor.name)) continue;
                 }
                 if (!seen.insert(tensor.name).second) continue;
                 auto found = table.table_.find(tensor.name);
@@ -320,6 +377,10 @@ bool NativeDense::weight_bytes_for(const std::vector<std::string>& shards, Weigh
         }
         if (hc_q8_env())   // a bf16 pack: `load` quantizes the layers' down / up projections that the GGUF does not carry as Q8_0
             for (const auto& [name, ref] : table.table_) {
+                int64_t l = -1;
+                std::string suffix;
+                if (alias.has_aliasing() && LayerAlias::parse_blk_layer(name, l, suffix) && !alias.is_canonical(l))
+                    continue;
                 if (name.rfind("blk.", 0) != 0 || !in_stage(name) || !hc_q8_name(name) || hc_seen.count(name) ||
                     !(name.ends_with("_down.weight") || name.ends_with("_up.weight")))
                     continue;
@@ -395,26 +456,40 @@ bool NativeDense::project(const void* weights, const void* x, float* output, int
 
 bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& table, std::string& err,
                        bool include_ple_key, int64_t layer_lo, int64_t layer_hi, bool mixed_pair) {
-    auto outside = [&](const std::string& name) {   // a blk.<l>. tensor of another stage's layers
-        // These tensors are loaded from GGUF in rank-local order by the
-        // FROST group. Do not reserve a second full copy on the first rank.
-        if (tundra::frost::tp2 && (name.ends_with(".ffn_gate_shexp.weight") ||
-            name.ends_with(".ffn_up_shexp.weight") || name.ends_with(".ffn_down_shexp.weight") ||
-            name.ends_with(".ssm_out.weight") ||
-             name.ends_with(".attn_output.weight") || name.ends_with(".attn_qkv.weight") ||
-             name.ends_with(".attn_gate.weight") || name.ends_with(".attn_q.weight") ||
-             name.ends_with(".attn_k.weight") || name.ends_with(".attn_v.weight"))) return true;
-        if (layer_hi < 0 || name.rfind("blk.", 0) != 0) return false;
-        const long l = std::strtol(name.c_str() + 4, nullptr, 10);
-        return l < layer_lo || l >= layer_hi;
-    };
-    auto layer_of = [&](const std::string& name) -> int64_t {   // the layer of a blk.<l>. tensor, -1 otherwise
-        if (name.rfind("blk.", 0) != 0) return -1;
-        return std::strtoll(name.c_str() + 4, nullptr, 10);
-    };
     if (scratch_ || !weights_.empty()) { err = "native dense: already loaded"; return false; }
     if (shards.empty()) { err = "native dense: at least one GGUF shard is required"; return false; }
     try {
+        LayerAlias alias;
+        int64_t trunk_limit = -1;
+        if (!read_gguf_layer_info(shards, alias, trunk_limit, err)) return false;
+        auto outside = [&](const std::string& name) {   // an in-file MTP block or a blk.<l>. tensor of another stage's layers
+            // These tensors are loaded from GGUF in rank-local order by the
+            // FROST group. Do not reserve a second full copy on the first rank.
+            if (tundra::frost::tp2 && (name.ends_with(".ffn_gate_shexp.weight") ||
+                name.ends_with(".ffn_up_shexp.weight") || name.ends_with(".ffn_down_shexp.weight") ||
+                name.ends_with(".ssm_out.weight") ||
+                name.ends_with(".attn_output.weight") || name.ends_with(".attn_qkv.weight") ||
+                name.ends_with(".attn_gate.weight") || name.ends_with(".attn_q.weight") ||
+                name.ends_with(".attn_k.weight") || name.ends_with(".attn_v.weight"))) return true;
+            if (is_in_file_mtp(name, trunk_limit)) return true;
+            if (layer_hi < 0 || name.rfind("blk.", 0) != 0) return false;
+            const int64_t l = std::strtoll(name.c_str() + 4, nullptr, 10);
+            return alias.has_aliasing() ? !alias.group_intersects(l, layer_lo, layer_hi) : (l < layer_lo || l >= layer_hi);
+        };
+        auto layer_of = [&](const std::string& name) -> int64_t {   // the layer of a blk.<l>. tensor, -1 otherwise
+            if (name.rfind("blk.", 0) != 0) return -1;
+            return std::strtoll(name.c_str() + 4, nullptr, 10);
+        };
+        auto propagate_hc_q8 = [&](const std::string& name, const void* ptr) {
+            int64_t l = -1;
+            std::string suffix;
+            if (!alias.has_aliasing() || !LayerAlias::parse_blk_layer(name, l, suffix)) return;
+            for (const int32_t target : alias.group(l)) {
+                if (target == l) continue;
+                auto it = table.table_.find("blk." + std::to_string(target) + "." + suffix);
+                if (it != table.table_.end()) it->second.hc_q8 = ptr;
+            }
+        };
         std::vector<Pending> pending;
         std::set<std::string> seen;
         int max_in = 0;
@@ -433,7 +508,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 strata::GgufFile gguf(path);
                 for (const auto& tensor : gguf.tensors()) {
                     if (eligible(tensor, include_ple_key) && !outside(tensor.name) &&
-                        (in_range(tensor.name) || tensor.name.find("ple") != std::string::npos) &&
+                        (in_range_alias(tensor.name, alias) || tensor.name.find("ple") != std::string::npos) &&
                         p_seen.insert(tensor.name).second) {
                         auto found = table.table_.find(tensor.name);
                         if (found != table.table_.end()) {
@@ -454,9 +529,9 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                             }
                         }
                     }
-                    if (hc_q8_env() && hc_q8_name(tensor.name) && tensor.shape.size() == 2) {
+                    if (hc_q8_env() && !is_in_file_mtp(tensor.name, trunk_limit) && hc_q8_name(tensor.name) && tensor.shape.size() == 2) {
                         const bool f32_inj = hc_q8_inject_env() && tensor.type == 0 && tensor.name.ends_with("_inject.weight");
-                        if ((tensor.type == 8 || f32_inj) && (!hc_q8_stage_local() || in_range(tensor.name)) &&
+                        if ((tensor.type == 8 || f32_inj) && (!hc_q8_stage_local() || in_range_alias(tensor.name, alias)) &&
                             p_hc_seen.insert(tensor.name).second) {
                             auto found = table.table_.find(tensor.name);
                             if (found != table.table_.end() && found->second.ne0 % 32 == 0 &&
@@ -470,7 +545,11 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
             }
             if (hc_q8_env()) {
                 for (const auto& [name, ref] : table.table_) {
-                    if (ref.q8_scale != nullptr || ref.hc_q8 != nullptr || name.rfind("blk.", 0) != 0 || !in_range(name) ||
+                    int64_t l = -1;
+                    std::string suffix;
+                    if (alias.has_aliasing() && LayerAlias::parse_blk_layer(name, l, suffix) && !alias.is_canonical(l))
+                        continue;
+                    if (ref.q8_scale != nullptr || ref.hc_q8 != nullptr || name.rfind("blk.", 0) != 0 || !in_range_alias(name, alias) ||
                         !hc_q8_name(name) || p_hc_seen.count(name) ||
                         !(name.ends_with("_down.weight") || name.ends_with("_up.weight")))
                         continue;
@@ -578,7 +657,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
             }
             for (const auto& tensor : gguf.tensors()) {
                 if (!eligible(tensor, include_ple_key) || outside(tensor.name)) continue;
-                if (!in_range(tensor.name) && tensor.name.find("ple") == std::string::npos) continue;
+                if (!in_range_alias(tensor.name, alias) && tensor.name.find("ple") == std::string::npos) continue;
                 if (!seen.insert(tensor.name).second) {
                     err = "native dense: duplicate tensor " + tensor.name; return false;
                 }
@@ -603,7 +682,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     allocated += arena_on ? dense_arena_align_up(q8.size()) : alloc_bytes(q8.size());
                     std::fprintf(stderr, "native dense: %s is BF16 in the file: served as Q8_0 like its siblings (#4741)\n",
                                  tensor.name.c_str());
-                    pending.push_back(Pending{&ref, 8, (uint64_t) q8.size(), data_ptr, std::move(data), nullptr, DevicePtr()});
+                    pending.push_back(Pending{&ref, 8, (uint64_t) q8.size(), data_ptr, std::move(data), nullptr, DevicePtr(), false, tensor.name});
                     continue;
                 }
                 if (!strata::kernels::native_mmvq_supported(tensor.type)) continue;
@@ -721,7 +800,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     strata::core::manifest::instance().tensors("dense", strata::gguf_type_name((uint32_t) tensor.type), 1, bytes);
                     if (packed_ptr) strata::core::manifest::instance().tensors("dense_packed_copy", "Q8_0", 1, bytes);
                 }
-                pending.push_back(Pending{&ref, (int) tensor.type, bytes, data_ptr, std::move(data), packed_ptr, std::move(packed), do_inplace});
+                pending.push_back(Pending{&ref, (int) tensor.type, bytes, data_ptr, std::move(data), packed_ptr, std::move(packed), do_inplace, tensor.name});
             }
             if (strata::core::manifest::enabled()) {
                 const char* v = std::getenv("STRATA_HC_Q8");
@@ -739,7 +818,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     // a trimmed layer split: another stage's layers are never read here, so their rows are not copied (the upload
                     // loop above and the bf16 pack path below already filter this way; PR #3559, havok2-htwo).
                     // STRATA_HC_Q8_ALL_STAGES=1 copies them as before.
-                    if (hc_q8_stage_local() && (outside(tensor.name) || !in_range(tensor.name))) {
+                    if (hc_q8_stage_local() && (outside(tensor.name) || !in_range_alias(tensor.name, alias))) {
                         hc_q8_skipped_bytes += (uint64_t) tensor.shape[0] / 32 * 34 * (uint64_t) tensor.shape[1];
                         ++hc_q8_skipped;
                         continue;
@@ -761,6 +840,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                         err = "native dense (STRATA_HC_Q8) upload " + tensor.name; return false;
                     }
                     ref.hc_q8 = p;
+                    propagate_hc_q8(tensor.name, p);
                     if (hc_own) weights_.push_back(hc_own.release());
                     hc_q8_bytes += bytes;
                     ++hc_q8_count;
@@ -775,7 +855,11 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
             // inject rows stay bf16 (82 KB), the final mixer stays bf16 (it runs once a window).
             uint64_t made = 0;
             for (auto& [name, ref] : table.table_) {
-                if (ref.q8_scale != nullptr || ref.hc_q8 != nullptr || name.rfind("blk.", 0) != 0 || !in_range(name) ||
+                int64_t l = -1;
+                std::string suffix;
+                if (alias.has_aliasing() && LayerAlias::parse_blk_layer(name, l, suffix) && !alias.is_canonical(l))
+                    continue;
+                if (ref.q8_scale != nullptr || ref.hc_q8 != nullptr || name.rfind("blk.", 0) != 0 || !in_range_alias(name, alias) ||
                     !hc_q8_name(name) || !(name.ends_with("_down.weight") || name.ends_with("_up.weight"))) continue;
                 const bool skipped = ref.data == nullptr;
                 if (skipped && ref.resident) continue;
@@ -798,6 +882,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     strata::kernels::fused_gr_quantize_q8_0((const uint16_t*) ref.data, (uint8_t*) p, (int64_t) nb, nullptr);
                 }
                 ref.hc_q8 = p;
+                propagate_hc_q8(name, p);
                 hc_q8_bytes += bytes;
                 ++hc_q8_count;
                 allocated += arena_on ? dense_arena_align_up(bytes) : alloc_bytes(bytes);
@@ -810,6 +895,10 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         if (hc_q8_env() && strata::kernels::fused_gr_hc_soa128_enabled()) {
             size_t soa_repacked = 0;
             for (auto& [name, ref] : table.table_) {
+                int64_t l = -1;
+                std::string suffix;
+                if (alias.has_aliasing() && LayerAlias::parse_blk_layer(name, l, suffix) && !alias.is_canonical(l))
+                    continue;
                 if (ref.hc_q8 == nullptr || name.rfind("blk.", 0) != 0 || !hc_q8_name(name)) continue;
                 const bool is_down = name.ends_with("_down.weight");
                 const bool is_up = name.ends_with("_up.weight");
@@ -873,6 +962,20 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
             item.ref->native_type = item.type;
             item.ref->native_bytes = item.bytes;
             item.ref->native_q8_1 = scratch.get();
+            int64_t l = -1;
+            std::string suffix;
+            if (alias.has_aliasing() && LayerAlias::parse_blk_layer(item.name, l, suffix)) {
+                for (const int32_t target : alias.group(l)) {
+                    if (target == l) continue;
+                    auto it = table.table_.find("blk." + std::to_string(target) + "." + suffix);
+                    if (it != table.table_.end()) {
+                        it->second.native_data = item.data_ptr;
+                        it->second.native_type = item.type;
+                        it->second.native_bytes = item.bytes;
+                        it->second.native_q8_1 = scratch.get();
+                    }
+                }
+            }
             if (item.inplace_packed) {
                 strata::kernels::native_q8_0_packed_register(item.data_ptr, item.data_ptr, (int) item.ref->ne0,
                                                              (int) item.ref->ne1);

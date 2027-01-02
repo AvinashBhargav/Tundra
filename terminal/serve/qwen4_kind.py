@@ -18,6 +18,8 @@ import sys
 from pathlib import Path
 
 ARCH = "qwen4exp_q4_lite"
+AGNES_ARCH = "qwen4exp_agnes_31_flash"
+SUPPORTED_ARCHS = (ARCH, AGNES_ARCH)
 REFERENCE = "component:strata-q4-lite"
 #: run config keys this module turns into flags: removed from the config the generic start sees
 CONFIG_KEYS = ("qwen4_mtp", "qwen4_mtp_mode", "qwen4_loop")
@@ -45,9 +47,10 @@ def is_qwen4(cfg) -> bool:
         return False
     exe = str(cfg.get("exe") or "").replace("\\", "/").rsplit("/", 1)[-1].lower()
     ref = cfg.get("exe")                                  # "component:strata-q4-lite" (the GGUF build) or "component:strata-q4-lite/strata-q4-lite" (a .strata build)
-    if (cfg.get("arch") == ARCH or ref == REFERENCE
+    if (cfg.get("arch") in SUPPORTED_ARCHS or ref == REFERENCE
             or (isinstance(ref, str) and ref.startswith(REFERENCE + "/"))
-            or exe.startswith(("tundra-q4-lite", "tundra-qwen4", "strata-q4-lite", "strata-qwen4"))):
+            or exe.startswith(("tundra-q4-lite", "tundra-qwen4", "strata-q4-lite", "strata-qwen4",
+                               "tundra-agnes", "strata-agnes"))):
         return True
     if not cfg.get("arch") and str(cfg.get("model_name") or "").strip().lower() in ("qwen4", "ud"):
         args = [str(a) for a in (cfg.get("args") or [])]

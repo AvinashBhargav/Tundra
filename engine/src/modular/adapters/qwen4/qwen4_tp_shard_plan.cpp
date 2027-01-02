@@ -24,24 +24,24 @@ Qwen4ShardPlan qwen4_tp_shard_plan(Qwen4Shape shape, int tp, int ep, int t, int 
     const auto degree = [](int n) { return n == 1 || n == 2 || n == 4; };
     if (!degree(tp) || !degree(ep) || t < 0 || t >= tp || e < 0 || e >= ep)
         throw std::invalid_argument("Qwen4: invalid TP/EP rank or degree");
-    const bool lite = shape == Qwen4Shape::Lite;
-    const int val = lite ? 32 : 48;
+    const bool lite_width = shape == Qwen4Shape::Lite || shape == Qwen4Shape::AgnesFlash;
+    const int val = lite_width ? 32 : 48;
     constexpr int keys = 16, dim = 128, history = 4 - 1;
     Qwen4ShardPlan p{};
-    p.layers = lite ? 40 : 48;
-    p.experts = lite ? 256 : 512;
-    p.top_k = lite ? 8 : 10;
-    p.hidden = lite ? 2048 : 2560;
+    p.layers = shape == Qwen4Shape::Lite ? 40 : 48;
+    p.experts = lite_width ? 256 : 512;
+    p.top_k = lite_width ? 8 : 10;
+    p.hidden = lite_width ? 2048 : 2560;
     p.tp = tp;
     p.ep = ep;
     auto split = [=](int n) { return Qwen4Range{t * (n / tp), n / tp}; };
-    p.query = split(lite ? 16 : 24);
+    p.query = split(lite_width ? 16 : 24);
     p.index_query = split(4);
     // Two GQA KV heads: TP4 shares KV0 between ranks 0/1 and KV1 between 2/3.
     p.kv_replicas = std::max(1, tp / 2);
     p.kv = {t / p.kv_replicas, std::max(1, 2 / tp)};
     p.expert_range = {e * (p.experts / ep), p.experts / ep};
-    p.ffn = split(lite ? 512 : 640);
+    p.ffn = split(lite_width ? 512 : 640);
     p.keys = split(keys);
     p.state_stride = val * dim;
     p.q_history = {p.keys.first * dim * history, p.keys.count * dim * history};

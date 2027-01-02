@@ -3057,7 +3057,9 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     const bool halo_pipe_minp = (strata::core::halo_q4_active() || (strata::core::r9700_q4_draft_active() && !r97_true_early)) &&
                                 min_p > 0.0f && eff_tau <= 0.0f && !cp &&
                                 !chain_rule_ && max_steps > 0 && !g_dt.on && !g_mp.on;
-    if (cond_exec != nullptr && max_steps > 0) {
+    const char* dump_mtp_first = (rounds == 0) ? std::getenv("STRATA_MTP_DUMP_FIRST_LOGITS") : nullptr;
+    const bool want_dump_first = dump_mtp_first != nullptr && dump_mtp_first[0] != '\0';
+    if (cond_exec != nullptr && max_steps > 0 && !want_dump_first) {
         if (cudaGraphLaunch(cond_exec, cs_) != cudaSuccess) {
             err = std::string("mtp draft (cond): ") + cudaGetErrorString(cudaGetLastError());
             return false;
@@ -3098,7 +3100,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
             // while any skipped conditional IF nodes drain asynchronously on cs_.
             cs_busy_ = true;
         }
-    } else if (((min_p <= 0.0f && eff_tau <= 0.0f) || halo_pipe_minp) && !chain_rule_ && max_steps > 0) {
+    } else if (((min_p <= 0.0f && eff_tau <= 0.0f) || halo_pipe_minp) && !chain_rule_ && max_steps > 0 && !want_dump_first) {
         if (cudaGraphLaunch(cp ? round_exec_c_[tier][T] : round_exec_[tier][T], cs_) != cudaSuccess) {
             err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
             return false;
@@ -3171,6 +3173,18 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         };
         tl = Clock::now();
         wait_step(0);
+        if (want_dump_first && head_logits_ != nullptr) {
+            if (cudaStreamSynchronize(cs_) == cudaSuccess) {
+                const int64_t nv = dhead_ != nullptr ? n_dvocab_ : n_vocab_;
+                std::vector<float> tmp((size_t) nv);
+                if (cudaMemcpy(tmp.data(), head_logits_, (size_t) nv * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess) {
+                    if (std::FILE* df = std::fopen(dump_mtp_first, "wb")) {
+                        std::fwrite(tmp.data(), sizeof(float), (size_t) nv, df);
+                        std::fclose(df);
+                    }
+                }
+            }
+        }
         if (dt) g_dt.wait0_ms += hms(tl);
         drafts[0] = ((volatile int32_t*) h_out_)[0];
         float pj = ((volatile float*) h_prob_)[0];

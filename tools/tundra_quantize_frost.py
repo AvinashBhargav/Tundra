@@ -201,8 +201,12 @@ MARGIN_MAG[31] = [7, 19, 30, 42, 61, 76, 104, 127]
 PROFILES = {"frost3": "FROST3", "frost3.5": "FROST3.5", "frost4": "FROST4"}
 DENSE = {
     "attn_qkv_gate": "qkv_z",
+    "attn_qkv": "qkv",
+    "attn_gate": "z",
     "ssm_out": "out",
     "ssm_beta_alpha": "beta_alpha",
+    "ssm_beta": "beta",
+    "ssm_alpha": "alpha",
     **{"attn_" + k: "self_attn." + k[0] + "_proj" for k in ("q", "k", "v", "output")},
     **{
         "ffn_" + k + "_shexp": "mlp.shared_expert." + k + "_proj"
@@ -238,6 +242,8 @@ def inspect_template(h):
             typ, n = num("I"), num("Q")
             if typ == 9 or n > 4000000:
                 raise ValueError("Invalid array")
+            if typ != 8 and n <= 1024:
+                return [value(typ) for _ in range(n)]
             for _ in range(n):
                 value(typ)
             return None
@@ -257,12 +263,11 @@ def inspect_template(h):
         size = h.tell() - start
         h.seek(start)
         raw[key] = read(size)
-    if (
-        meta.get("general.architecture") != "qwen4exp"
-        or meta.get("split.no") != 0
-        or meta.get("split.count") != 2
-    ):
-        raise ValueError("Expected Qwen4 two part template")
+    if meta.get("general.architecture") != "qwen4exp":
+        raise ValueError("Expected qwen4exp template")
+    split_count = meta.get("split.count")
+    if split_count is not None and (meta.get("split.no") != 0 or split_count != 2):
+        raise ValueError("Expected first shard of a two part qwen4exp template")
     alignment = meta.get("general.alignment", 32)
     if alignment not in (32, 64, 128, 256):
         raise ValueError("Invalid alignment")
@@ -283,15 +288,38 @@ def inspect_template(h):
         if name in records or off % alignment or not off < end <= size:
             raise ValueError(name)
         records[name] = (shape, typ, base + off, end - off)
-    return records, raw, alignment
+    return records, raw, alignment, meta
 
 
-def layer(name):
-    return int(name.split(".")[1]) if name.startswith("blk.") else 41
+def trunk_layers(meta):
+    block_count = int(meta["qwen4exp.block_count"])
+    n_mtp = int(meta.get("qwen4exp.nextn_predict_layers", 0) or 0)
+    return block_count - n_mtp
 
 
-def plan(name, profile):
-    if layer(name) >= 40:
+def model_stem(meta):
+    src_type = str(meta.get("agnes.source_model_type") or "").lower()
+    gname = str(meta.get("general.name") or "").lower()
+    if "agnes" in src_type or "agnes" in gname:
+        return "Agnes-3.1-Flash-"
+    return "Qwen4-35B-A3B-"
+
+
+def layer(name, n_layers=40):
+    return int(name.split(".")[1]) if name.startswith("blk.") else n_layers + 1
+
+
+def canonical_layers(meta, n_layers):
+    lmap = meta.get("qwen4exp.layer_weight_map")
+    if not lmap:
+        return list(range(n_layers))
+    if len(lmap) != n_layers:
+        raise ValueError(f"qwen4exp.layer_weight_map length {len(lmap)} != {n_layers}")
+    return [i for i, c in enumerate(lmap) if int(c) == i]
+
+
+def plan(name, profile, n_layers=40, template_type=None):
+    if layer(name, n_layers) >= n_layers:
         return None
     role = name.split(".")[2]
     if role in ("ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"):
@@ -301,15 +329,19 @@ def plan(name, profile):
             else 3
         )
         return 157 + bits
+    # Keep split ssm_beta / ssm_alpha in verbatim BF16 when the template stores them as BF16
+    # (type 30), avoiding a lossy Q8_0 round-trip back to BF16 in iq_pack.
+    if role in ("ssm_beta", "ssm_alpha") and template_type == 30:
+        return None
     if role in DENSE:
         return 8
     return None
 
 
-def write_header(out, records, raw, alignment, profile, zero, method):
+def write_header(out, records, raw, alignment, profile, zero, method, n_layers=40, stem="Qwen4-35B-A3B-"):
     kv = dict(raw)
     for key, val in [
-        ("general.name", "Qwen4-35B-A3B-" + PROFILES[profile]),
+        ("general.name", stem + PROFILES[profile]),
         ("tundra.frost.profile", profile),
         ("tundra.frost.method", method),
     ]:
@@ -329,9 +361,9 @@ def write_header(out, records, raw, alignment, profile, zero, method):
     out.write(b"".join(kv.values()))
     offsets = {}
     offset = 0
-    for name in sorted(records, key=layer):
+    for name in sorted(records, key=lambda k: layer(k, n_layers)):
         shape, typ, _, size = records[name]
-        new = plan(name, profile)
+        new = plan(name, profile, n_layers, template_type=typ)
         if new:
             typ = new
             size = math.prod(shape) * {8: 136, 160: 60, 161: 74}[typ] // 128
@@ -369,46 +401,69 @@ def dense(get, role):
     if role == "qkv_z":
         q, k, v = gdn("in_proj_qkv").split([2048, 2048, 4096])
         return t.cat([q, k, permute(v), permute(gdn("in_proj_z"))])
+    if role == "qkv":
+        q, k, v = gdn("in_proj_qkv").split([2048, 2048, 4096])
+        return t.cat([q, k, permute(v)])
+    if role == "z":
+        return permute(gdn("in_proj_z"))
     if role == "out":
         return permute(gdn("out_proj").T).T
     if role == "beta_alpha":
         return t.cat([permute(gdn("in_proj_" + x)) for x in "ba"])
+    if role == "beta":
+        return permute(gdn("in_proj_b"))
+    if role == "alpha":
+        return permute(gdn("in_proj_a"))
     return get(role + ".weight")
 
 
-def routed(get, role, shape, bits, stats, book, fit):
+def routed(get, has_key, role, shape, bits, stats, book, fit):
     import torch as t
 
     ng, n, k = shape
     if ng != 256 or (n, k) != ((2048, 512) if role == "down" else (512, 2048)):
         raise ValueError(shape)
+    fused_3d = has_key("mlp.experts.gate_up_proj")
+    fused_raw = None
+    if fused_3d:
+        if role == "down":
+            fused_raw = get("mlp.experts.down_proj")
+            if fused_raw.shape != (ng, n, k):
+                raise ValueError(f"Expected down_proj shape {(ng, n, k)}, got {tuple(fused_raw.shape)}")
+        else:
+            gu = get("mlp.experts.gate_up_proj")
+            if gu.shape != (ng, 2 * n, k):
+                raise ValueError(f"Expected gate_up_proj shape {(ng, 2 * n, k)}, got {tuple(gu.shape)}")
+            fused_raw = gu[:, :n, :] if role == "gate" else gu[:, n:, :]
     for start in range(0, ng, 32):
         sl = slice(start, start + 32)
+        if fused_3d:
+            v = fused_raw[sl].cuda().bfloat16().float().contiguous()
+        else:
+            def stack(suffix):
+                keys = [
+                    f"mlp.experts.{j}.{role}_proj.weight{suffix}"
+                    for j in range(start, start + 32)
+                ]
+                return t.stack([get(key) for key in keys]).cuda()
 
-        def stack(suffix):
-            keys = [
-                f"mlp.experts.{j}.{role}_proj.weight{suffix}"
-                for j in range(start, start + 32)
-            ]
-            return t.stack([get(key) for key in keys]).cuda()
-
-        w = stack("")
-        scale = stack("_scale_inv").float()
-        if (
-            w.dtype != t.float8_e4m3fn
-            or w.shape != (32, n, k)
-            or scale.shape != (32, n // 128, k // 128)
-        ):
-            raise ValueError("Expected block FP8 weights and 128x128 scales")
-        v = (
-            (
-                w.view(32, n // 128, 128, k // 128, 128).float()
-                * scale[:, :, None, :, None]
+            w = stack("")
+            scale = stack("_scale_inv").float()
+            if (
+                w.dtype != t.float8_e4m3fn
+                or w.shape != (32, n, k)
+                or scale.shape != (32, n // 128, k // 128)
+            ):
+                raise ValueError("Expected block FP8 weights and 128x128 scales")
+            v = (
+                (
+                    w.view(32, n // 128, 128, k // 128, 128).float()
+                    * scale[:, :, None, :, None]
+                )
+                .view_as(w)
+                .bfloat16()
+                .float()
             )
-            .view_as(w)
-            .bfloat16()
-            .float()
-        )
         adj = [None] * 3
         if stats:
             st = stats["down" if role == "down" else "gu"]
@@ -487,38 +542,48 @@ def export(args, fit):
         name = f"model.language_model.layers.{l}." + k
         return files[index[name]].get_tensor(name)
 
-    if not args.template.name.endswith(SUFFIX):
-        raise ValueError("Pass the first split GGUF")
+    def has_key(k):
+        return (f"model.language_model.layers.{l}." + k) in index
+
+    is_split = args.template.name.endswith(SUFFIX)
     companion = SUFFIX.replace("00001", "00002")
-    ple = args.template.with_name(
-        args.template.name[: -len(SUFFIX)] + companion
-    ).resolve(strict=True)
+    ple = None
+    if is_split:
+        ple = args.template.with_name(
+            args.template.name[: -len(SUFFIX)] + companion
+        ).resolve(strict=True)
     args.output.mkdir(parents=True, exist_ok=True)
-    stem = "Qwen4-35B-A3B-" + PROFILES[args.profile]
-    dest = args.output / (stem + SUFFIX)
-    link = args.output / (stem + companion)
-    if dest.exists() or dest.is_symlink():
-        raise FileExistsError(dest)
-    if link.exists() and not link.samefile(ple):
-        raise FileExistsError(link)
     with args.template.open("rb") as h, tempfile.TemporaryDirectory(
         dir=args.output
     ) as tmp:
-        records, raw, align = inspect_template(h)
-        if sum(plan(k, args.profile) in (160, 161) for k in records) != 120:
-            raise ValueError("Expected all 120 routed tensors")
+        records, raw, align, meta = inspect_template(h)
+        if meta.get("split.count") == 2 and not is_split:
+            raise ValueError("Pass the first split GGUF (*-00001-of-00002.gguf)")
+        n_layers = trunk_layers(meta)
+        canon_list = canonical_layers(meta, n_layers)
+        stem = model_stem(meta) + PROFILES[args.profile]
+        dest = args.output / (stem + (SUFFIX if is_split else ".gguf"))
+        link = args.output / (stem + companion) if is_split else None
+        if dest.exists() or dest.is_symlink():
+            raise FileExistsError(dest)
+        if link is not None and link.exists() and not link.samefile(ple):
+            raise FileExistsError(link)
+        expected_routed = len(canon_list) * 3
+        if sum(plan(k, args.profile, n_layers, template_type=records[k][1]) in (160, 161) for k in records) != expected_routed:
+            raise ValueError(f"Expected all {expected_routed} routed tensors")
         part = Path(tmp) / "shard"
         with part.open("xb") as out:
             offsets = write_header(
-                out, records, raw, align, args.profile, zero, method
+                out, records, raw, align, args.profile, zero, method,
+                n_layers=n_layers, stem=model_stem(meta),
             )
             base = out.tell()
             prev = -1
             for name, (off, size) in offsets.items():
                 out.write(bytes(base + off - out.tell()))
-                l = layer(name)
-                shape, _, src, _ = records[name]
-                typ = plan(name, args.profile)
+                l = layer(name, n_layers)
+                shape, src_typ, src, _ = records[name]
+                typ = plan(name, args.profile, n_layers, template_type=src_typ)
                 if l != prev:
                     print(
                         "layer",
@@ -533,7 +598,7 @@ def export(args, fit):
                             weights_only=True,
                             map_location="cuda",
                         )
-                        if args.stats and l < 40
+                        if args.stats and l < n_layers
                         else None
                     )
                     if stats is not None and stats.get("method", "gptaq") != method:
@@ -547,7 +612,7 @@ def export(args, fit):
                 elif typ:
                     bits = typ - 157
                     for data in routed(
-                        get, name.split("_")[1], shape, bits, stats, books[bits], fit
+                        get, has_key, name.split("_")[1], shape, bits, stats, books[bits], fit
                     ):
                         out.write(data)
                 else:
@@ -556,7 +621,7 @@ def export(args, fit):
                         out.write(h.read(min(size - pos, 1 << 24)))
                 if out.tell() != base + off + size:
                     raise IOError(name)
-        if not link.exists():
+        if link is not None and not link.exists():
             link.symlink_to(ple)
         dest.hardlink_to(part)
     prepare_pack(dest)
@@ -587,6 +652,7 @@ def prepare_pack(shard, out=None):
         root.mkdir()
         if pack.index_standalone(shard, root, model, True):
             raise ValueError("Could not construct native dense index")
+        pack.write_layer_alias(model, root)
         (root / "native_experts.txt").write_text(layout[1])
         subprocess.run(
             [
@@ -604,7 +670,8 @@ def prepare_pack(shard, out=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for key in ("fp8", "template", "output", "stats"):
+    parser.add_argument("--fp8", "--hf", dest="fp8", type=Path, required=True)
+    for key in ("template", "output", "stats"):
         parser.add_argument("--" + key, type=Path, required=key != "stats")
     parser.add_argument("--profile", choices=PROFILES, required=True)
     parser.add_argument(

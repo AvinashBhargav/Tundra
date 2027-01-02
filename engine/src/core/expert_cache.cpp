@@ -701,6 +701,7 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
     n_layers_ = n_layers;
     n_expert_ = n_expert;
     blob_ = blob_bytes;
+    alias_ = (alias_req_.has_aliasing() && alias_req_.n_layers() == n_layers) ? alias_req_ : LayerAlias::identity(n_layers);
 #if defined(STRATA_USE_HIP)
     if (!ensure_blocking_staging((std::size_t) blob_, err)) {
         close();
@@ -710,13 +711,16 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
     next_free_ = 0;
     fills_ = 0;
     admitted_ = 0;
-    // R4.2g: each layer starts at the bottom of its own range.  Built here rather than lazily so `admit`
+    // R4.2g: each physical layer starts at the bottom of its own range.  Built here rather than lazily so `admit`
     // stays allocation-free on the token path.
-    layer_next_.assign((size_t) (n_layers > 0 ? n_layers : 0), 0);
+    const int64_t u_layers = unique_layers();
+    layer_next_.assign((size_t) (u_layers > 0 ? u_layers : 0), 0);
     for (int64_t l = 0; l < n_layers; ++l) {
+        if (alias_.has_aliasing() && !alias_.is_canonical(l)) continue;
         int64_t lo = 0, hi = 0;
         layer_slot_range(l, lo, hi);
-        layer_next_[(size_t) l] = (int32_t) lo;
+        const int32_t p = alias_.has_aliasing() ? alias_.phys_index(l) : (int32_t) l;
+        if (p >= 0 && (size_t) p < layer_next_.size()) layer_next_[(size_t) p] = (int32_t) lo;
     }
     return true;
 }
@@ -745,13 +749,16 @@ bool ExpertCache::open_sized(const std::vector<int64_t>& slot_bytes, int64_t n_l
         return false;
     }
 #endif
-    // #369: each layer's cursor at the bottom of its own range, as open() seeds it - open() above ran on byte-sized
+    // #369: each physical layer's cursor at the bottom of its own range, as open() seeds it - open() above ran on byte-sized
     // "slots", so its seeds are not slot indices
-    layer_next_.assign((size_t) (n_layers > 0 ? n_layers : 0), 0);
+    const int64_t u_layers = unique_layers();
+    layer_next_.assign((size_t) (u_layers > 0 ? u_layers : 0), 0);
     for (int64_t l = 0; l < n_layers; ++l) {
+        if (alias_.has_aliasing() && !alias_.is_canonical(l)) continue;
         int64_t lo = 0, hi = 0;
         layer_slot_range(l, lo, hi);
-        layer_next_[(size_t) l] = (int32_t) lo;
+        const int32_t p = alias_.has_aliasing() ? alias_.phys_index(l) : (int32_t) l;
+        if (p >= 0 && (size_t) p < layer_next_.size()) layer_next_[(size_t) p] = (int32_t) lo;
     }
     return true;
 }
@@ -784,17 +791,21 @@ void ExpertCache::close() {
     admitted_ = 0;
     sealed_ = false;
     layer_next_.clear();
+    alias_ = LayerAlias{};
 }
 
-/// R4.2g.  Layer `l` owns `[l*q, (l+1)*q)` with `q = slots_ / n_layers_`; the LAST layer takes whatever is
-/// left over, so the ranges always cover `0..slots_` exactly and no slot is orphaned by the division.
+/// R4.2g.  Physical layer `p` owns `[p*q, (p+1)*q)` with `q = slots_ / unique_layers()`; the LAST physical
+/// layer takes whatever is left over, so the ranges always cover `0..slots_` exactly and no slot is orphaned.
 void ExpertCache::layer_slot_range(int64_t layer, int64_t& lo, int64_t& hi) const {
     lo = 0;
     hi = 0;
-    if (n_layers_ <= 0 || slots_ <= 0 || layer < 0 || layer >= n_layers_) return;
-    const int64_t q = slots_ / n_layers_;
-    lo = layer * q;
-    hi = (layer == n_layers_ - 1) ? slots_ : (layer + 1) * q;
+    const int64_t u_layers = unique_layers();
+    if (n_layers_ <= 0 || u_layers <= 0 || slots_ <= 0 || layer < 0 || layer >= n_layers_) return;
+    const int64_t p = alias_.has_aliasing() ? (int64_t) alias_.phys_index(layer) : layer;
+    if (p < 0 || p >= u_layers) return;
+    const int64_t q = slots_ / u_layers;
+    lo = p * q;
+    hi = (p == u_layers - 1) ? slots_ : (p + 1) * q;
 }
 
 int32_t ExpertCache::slot_of(int64_t layer, int64_t expert) const {
@@ -805,22 +816,31 @@ int32_t ExpertCache::slot_of(int64_t layer, int64_t expert) const {
 int32_t ExpertCache::admit(int64_t layer, int64_t expert) {
     if (sealed_) return kNotResident;   // STRATA_EXPERT_NIBBLE: nothing is admitted (and so filled) after the startup fill
     if (layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return kNotResident;
-    const size_t at = (size_t) (layer * n_expert_ + expert);
+    const int64_t c = alias_.has_aliasing() ? (int64_t) alias_.canonical(layer) : layer;
+    const size_t at = (size_t) (c * n_expert_ + expert);
     if (residency_[at] != kNotResident) return residency_[at];
-    // R4.2g: THE PER-LAYER PATH.  Same "no eviction" rule, but the ceiling is this layer's own range rather
-    // than one counter shared by all 48 - which is what confined the measured hit rate to 2.97%.
+    int32_t slot = kNotResident;
+    // R4.2g: THE PER-LAYER PATH.  Same "no eviction" rule, but the ceiling is this physical layer's own range
+    // rather than one counter shared by all layers - which is what confined the measured hit rate to 2.97%.
     if (per_layer_) {
         if (layer_next_.empty()) return kNotResident;
+        const int32_t p = alias_.has_aliasing() ? alias_.phys_index(c) : (int32_t) c;
+        if (p < 0 || (size_t) p >= layer_next_.size()) return kNotResident;
         int64_t lo = 0, hi = 0;
-        layer_slot_range(layer, lo, hi);
-        if ((int64_t) layer_next_[(size_t) layer] >= hi) return kNotResident;   // this layer's quota is full
-        residency_[at] = layer_next_[(size_t) layer]++;
+        layer_slot_range(c, lo, hi);
+        if ((int64_t) layer_next_[(size_t) p] >= hi) return kNotResident;   // this layer's quota is full
+        slot = layer_next_[(size_t) p]++;
         ++admitted_;
-        return residency_[at];
+    } else {
+        if (next_free_ >= slots_) return kNotResident;   // full: no eviction, deliberately - see the header
+        slot = (int32_t) next_free_++;
     }
-    if (next_free_ >= slots_) return kNotResident;   // full: no eviction, deliberately - see the header
-    residency_[at] = (int32_t) next_free_;
-    return (int32_t) next_free_++;
+    if (alias_.has_aliasing()) {
+        for (const int32_t k : alias_.group(c)) residency_[(size_t) (k * n_expert_ + expert)] = slot;
+    } else {
+        residency_[at] = slot;
+    }
+    return slot;
 }
 
 uint8_t* ExpertCache::device_slot(int32_t slot) {

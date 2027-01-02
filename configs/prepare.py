@@ -130,6 +130,33 @@ def _qwen4_files(root, frost):
     return str(head), str(peer), frost
 
 
+def _agnes_files(root, frost):
+    """Standalone FROST weights share a separate PLE table across profiles."""
+    heads = {key: list(root.rglob(f"*-{key.upper()}.gguf")) for key in FROST_PROFILES}
+    if not any(heads.values()) or (frost is not None and not heads.get(frost)):
+        return _qwen4_files(root, frost)
+    if frost is None:
+        frost = next(key for key, files in heads.items() if files)
+    matches = heads.get(frost, [])
+    if len(matches) != 1:
+        raise ValueError(f"Expected one {frost} model under {root}, found {len(matches)}")
+    model = matches[0]
+    stem = model.stem.rsplit("-", 1)[0]
+    for kind in ("BF16", "Q8_0"):
+        ple = root / f"{stem}-PLE-{kind}.gguf"
+        if ple.is_file():
+            return str(model), str(ple), frost
+    raise ValueError(f"Missing {stem} PLE table (BF16 or Q8_0) under {root}")
+
+
+def _find_mtp_rt(root):
+    for rel in ("MTP/rt-q8_0", "MTP/rt-iq4nl", "MTP/rt", "mtp/rt-q8_0", "mtp/rt-iq4nl", "mtp/rt"):
+        cand = root / rel
+        if (cand / "dense.bin").is_file() and (cand / "experts.bin").is_file():
+            return str(cand)
+    return None
+
+
 def _find_dflash(root, required=False):
     for pat in ("dflash*.pack", "dflash*.gguf", "MTP/dflash*.gguf"):
         files = sorted(root.glob(pat))
@@ -280,19 +307,22 @@ def prepare(name, build=None, kv="auto", drafting="auto", *, adaptive_draft=Fals
     tok = root / "tokenizer"
     if (adaptive_draft or corpus_draft) and (name not in ("qwen4", "ud", "flash") or drafting == "off"):
         raise ValueError("Adaptive and corpus drafts need DFlash2 on qwen4, ud or flash")
-    if frost is not None and name != "qwen4":
-        raise ValueError("--frost requires qwen4")
+    if frost is not None and name not in ("qwen4", "agnes"):
+        raise ValueError("--frost requires qwen4 or agnes")
     extra = {}
-    if name in ("qwen4", "ud", "flash", "coder"):
-        exe = "tundra"
+    if name in ("qwen4", "ud", "flash", "coder", "agnes"):
+        is_agnes = name == "agnes"
+        exe = "tundra-agnes" if (is_agnes and program(build, "tundra-agnes").is_file()) else "tundra"
         lite = name in ("qwen4", "ud")
-        if name == "qwen4":
+        if is_agnes:
+            model, ple, frost = _agnes_files(root, frost)
+        elif name == "qwen4":
             model, ple, frost = _qwen4_files(root, frost)
         else:
             model = one(root, "**/*-00001-of-00002.gguf")
             ple = one(root, "**/*-00002-of-00002.gguf")
-        if lite and not frost:
-            trunk = root / "trunk40.gguf"
+        if (lite or is_agnes) and not frost:
+            trunk = root / ("trunk48.gguf" if is_agnes else "trunk40.gguf")
             subprocess.run([sys.executable, TOOLS / "qwen4_split_gguf.py", "--gguf", model, "--out", trunk], check=True)
             model = str(trunk)
         pack = root / (f"pack-{frost}" if frost else "pack")
@@ -300,7 +330,8 @@ def prepare(name, build=None, kv="auto", drafting="auto", *, adaptive_draft=Fals
         subprocess.run([sys.executable, TOOLS / "iq_pack.py", "--gguf", model, "--out", pack,
                         "--compat-bf16", *options], check=True)
         tok = pack / "tokenizer"
-        args = ["--pack", str(pack), "--native", model, "--ple-gguf", ple, "--ple-io", "ram" if lite else "direct",
+        args = ["--pack", str(pack), "--native", model, "--ple-gguf", ple,
+                "--ple-io", "ram" if (lite or is_agnes) else "direct",
                 "--max-context", DEFAULT_CONTEXT, "--kv", "int8", "--expert-cache", "auto",
                 "--cvec-mode", "project", "--cvec-dir", "per-layer"]
         if name == "qwen4":
@@ -312,6 +343,13 @@ def prepare(name, build=None, kv="auto", drafting="auto", *, adaptive_draft=Fals
             df = None if drafting == "off" else _find_dflash(root, required=False)
             if df:
                 extra.update(drafting="dflash2", draft_model=df, draft_tap="block-input")
+            else:
+                extra["drafting"] = "off"
+        elif is_agnes:
+            mtp_dir = None if drafting == "off" else _find_mtp_rt(root)
+            if mtp_dir:
+                args += ["--mtp", mtp_dir]
+                extra["drafting"] = "mtp"
             else:
                 extra["drafting"] = "off"
         else:
@@ -328,6 +366,12 @@ def prepare(name, build=None, kv="auto", drafting="auto", *, adaptive_draft=Fals
         if lite:
             extra["arch"] = "qwen4exp_q4_lite"
             args += ["--expert-profile", _ensure_qwen4_profile(root), "--prefill", "auto"]
+        elif is_agnes:
+            extra["arch"] = "qwen4exp_agnes_31_flash"
+            agnes_profile = root / "expert-profile-48x256.bin"
+            if agnes_profile.is_file():
+                args += ["--expert-profile", str(agnes_profile)]
+            args += ["--prefill", "auto"]
         if list(root.glob("mmproj*.gguf")):
             args += ["--vision"]
             extra["vision"] = dict(exe=binary("tundra-vision"), model=model, mmproj=one(root, "mmproj*.gguf"), gpu=False)
@@ -421,7 +465,7 @@ def _format_summary(name, cfg, *, detected=None, explicit_gpu=False):
         ids = ",".join(str(i) for i in detected)
         if best > 1:
             selected_ids = ",".join(str(i) for i in detected[:best])
-            if exe_name in ("tundra", "tundra-inkling", "tundra-nemochonk", "tundra-nemochonk-sm86"):
+            if exe_name in ("tundra", "tundra-agnes", "tundra-inkling", "tundra-nemochonk", "tundra-nemochonk-sm86"):
                 lines.append(
                     f"Detected {len(detected)} NVIDIA GPUs ({ids}). To use multiple GPUs, re-run with "
                     f"`python configs/prepare.py {name} --gpus {best}` (or `--gpus auto`), "
@@ -444,7 +488,7 @@ def _format_summary(name, cfg, *, detected=None, explicit_gpu=False):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("name", choices=("qwen4", "ud", "flash", "coder", "glimmer", "inkling", "nano", "nano-gguf", "hy40", "dsv41"))
+    parser.add_argument("name", choices=("qwen4", "agnes", "ud", "flash", "coder", "glimmer", "inkling", "nano", "nano-gguf", "hy40", "dsv41"))
     parser.add_argument("--build", type=Path, help="CMake build directory, for example engine/build/ampere-80")
     parser.add_argument("--kv-type", "--kv", type=kv_type, default="auto", metavar="FORMAT",
                         help="how the KV cache is stored: auto (the default), fp16, bf16, fp8, q8 or q4")
@@ -454,7 +498,7 @@ if __name__ == "__main__":
                         help="download missing Qwen4 FROST files, prepare and serve (default FROST3.5)")
     parser.add_argument("--cvec", action="store_true", help="enable the supplied Qwen4 vector with --quick-start")
     parser.add_argument("--frost", type=str.lower, choices=FROST_PROFILES,
-                        help="choose a Qwen4 FROST quant when several are installed")
+                        help="choose a Qwen4 or Agnes FROST quant when several are installed")
     parser.add_argument("--adaptive-draft", action="store_true", help="choose how many DFlash2 drafts to verify")
     parser.add_argument("--corpus-draft", action="store_true", help="use recent replies for drafts in a single-user process")
     parser.add_argument("--host", default="127.0.0.1",

@@ -445,6 +445,51 @@ def index_from_base(a, src, base, out, g, T, mm) -> int:
     return 0
 
 
+def layer_weight_map(meta: dict, n_layers: int) -> list[int] | None:
+    """Optional logical -> canonical layer weight alias map (qwen4exp.layer_weight_map).
+
+    Returns a validated list of length `n_layers` when any layer aliases an earlier canonical
+    layer (`canon[l] < l`), or None for an identity/non-aliased model.
+    """
+    raw = meta.get("qwen4exp.layer_weight_map")
+    if not raw:
+        return None
+    vals = [int(x) for x in raw]
+    if len(vals) != n_layers:
+        raise ValueError(f"qwen4exp.layer_weight_map length {len(vals)} != {n_layers}")
+    aliased = False
+    for l, c in enumerate(vals):
+        if c < 0 or c >= n_layers or c > l or vals[c] != c:
+            raise ValueError(f"qwen4exp.layer_weight_map invalid entry {l} -> {c}")
+        if c != l:
+            aliased = True
+    return vals if aliased else None
+
+
+def write_layer_alias(model: Model, out: pathlib.Path) -> list[int] | None:
+    """Write or clear `<out>/layer_alias.txt` from GGUF metadata `qwen4exp.layer_weight_map`."""
+    meta = model.files[0].metadata
+    n_mtp = int(meta.get("qwen4exp.nextn_predict_layers", 0) or 0)
+    block_count = int(meta.get("qwen4exp.block_count", 0) or 0)
+    n_layers = block_count - n_mtp if block_count > n_mtp else 0
+    lmap = layer_weight_map(meta, n_layers) if n_layers > 0 else None
+    alias_path = out / "layer_alias.txt"
+    if lmap is not None:
+        tmp = out / "layer_alias.txt.tmp"
+        unique = sum(1 for i, c in enumerate(lmap) if i == c)
+        tmp.write_text(
+            f"# strata layer alias v1 ({unique} unique weight layers for {len(lmap)} logical layers)\n"
+            + "map " + " ".join(str(c) for c in lmap) + "\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        tmp.replace(alias_path)
+        print("layer_alias.txt: %d unique weight layers -> %d logical layers" % (unique, len(lmap)))
+    else:
+        alias_path.unlink(missing_ok=True)
+    return lmap
+
+
 def expert_layout(model: Model, src: pathlib.Path):
     """The pack's expert table: (layout rows, native_experts.txt text, n_expert, total bytes), or an error string.
     Each role is resolved by name in whichever shard holds it, and its offset is absolute in THAT shard: two
@@ -456,20 +501,32 @@ def expert_layout(model: Model, src: pathlib.Path):
     # An in-file MTP block is not a routing layer of the trunk: the engine's table has exactly n_layers entries
     # (Qwen4-35B-A3B: block_count 41, nextn_predict_layers 1 -> 40).  Its experts come from the drafter, if any.
     n_mtp = int(meta.get("qwen4exp.nextn_predict_layers", 0) or 0)
+    trunk = int(meta["qwen4exp.block_count"]) - n_mtp if "qwen4exp.block_count" in meta else 0
     if n_mtp > 0:
-        trunk = int(meta["qwen4exp.block_count"]) - n_mtp
         exps = [n for n in exps if int(n.split(".")[1]) < trunk]
     if not exps:
         return "the model has no expert tensors (blk.N.ffn_{gate,up,down}_exps.weight)"
-    # Enumerate routing blocks after the dense prefix.
-    blocks = sorted({int(n.split(".")[1]) for n in exps})
-    block_base = blocks[0]
+    # Enumerate routing blocks after the dense prefix, expanding aliased logical blocks when
+    # qwen4exp.layer_weight_map ties duplicate blocks to an earlier canonical layer.
+    try:
+        lmap = layer_weight_map(meta, trunk) if trunk > 0 else None
+    except ValueError as e:
+        return str(e)
+    phys_blocks = sorted({int(n.split(".")[1]) for n in exps})
+    if lmap is not None:
+        blocks = list(range(trunk))
+        block_base = 0
+        src_block = {b: lmap[b] for b in blocks}
+    else:
+        blocks = phys_blocks
+        block_base = blocks[0]
+        src_block = {b: b for b in blocks}
     # "layer" as ever, where every block routes experts (every model packed before hy4-flash); "block" where the dense prefix makes the two differ
     noun = "layer" if block_base == 0 else "block"
     if blocks != list(range(block_base, block_base + len(blocks))):
         return "the blocks that route experts are not contiguous (%s); native_experts.txt cannot index them" % (
             ",".join(str(b) for b in blocks))
-    routers = ["blk.%d.ffn_gate_inp.weight" % b for b in blocks]
+    routers = ["blk.%d.ffn_gate_inp.weight" % src_block[b] for b in blocks]
     missing = [n for n in routers if n not in T]
     if missing:
         return "no router for %s" % ", ".join(missing)
@@ -479,10 +536,10 @@ def expert_layout(model: Model, src: pathlib.Path):
     layout, lines, offset, n_split, n_asym = [], [], 0, 0, 0
     for b in blocks:
         # `l` is this block's EXPERT ORDINAL - the line's first column, which the engine requires contiguous
-        # from 0 - while `b` is its block, which names its tensors. The two are equal for a model where every
-        # block routes experts, i.e. for every model packed before hy4-flash.
+        # from 0 - while `sb` is its canonical weight block, which names its tensors in the GGUF.
         l = b - block_base
-        names = ["blk.%d.ffn_%s_exps.weight" % (b, r) for r in ROLES]
+        sb = src_block[b]
+        names = ["blk.%d.ffn_%s_exps.weight" % (sb, r) for r in ROLES]
         if any(n not in T for n in names):
             return "%s %d: missing %s" % (noun, b, ", ".join(n for n in names if n not in T))
         ts = [T[n] for n in names]
@@ -502,7 +559,7 @@ def expert_layout(model: Model, src: pathlib.Path):
             # moves whole blobs (the arena, the device cache, the prefill staging, a second GPU) moves the scales
             # with the weights; the gate/up kernels read it. See tools/nvfp4_convert.py.
             # a mixed expert (e.g. NVFP4 gate/up + Q8_0 down) has the tail too, with 1.0 for the other projection
-            if any(t.type_name == "NVFP4" and "blk.%d.ffn_%s_exps.scale" % (b, r) not in T for t, r in zip(ts, ROLES)):
+            if any(t.type_name == "NVFP4" and "blk.%d.ffn_%s_exps.scale" % (sb, r) not in T for t, r in zip(ts, ROLES)):
                 return "%s %d: NVFP4 experts without their .scale tensors" % (noun, b)
             blob += NVFP4_TAIL
         layout.append((l, ts[0].type_id, ts[2].type_id, offset, blob, ts))
@@ -654,13 +711,18 @@ def engram_token_map(model):
 
 
 def frost_views(model: Model) -> None:
-    """Index the 40-layer trunk directly in a FROST shard, without copying the weights."""
+    """Index the trunk directly in a FROST shard, without copying the weights."""
     from dataclasses import replace
     from qwen4_split_gguf import merged_splits
 
-    splits = merged_splits(model.files[0].metadata)
+    meta = model.files[0].metadata
+    block_count = int(meta["qwen4exp.block_count"])
+    n_mtp = int(meta.get("qwen4exp.nextn_predict_layers", 0) or 0)
+    trunk = block_count - n_mtp
+    drop_prefix = f"blk.{trunk}." if n_mtp > 0 else None
+    splits = merged_splits(meta)
     for name, (g, t, mm, path) in list(model.where.items()):
-        if name.startswith("blk.40."):
+        if drop_prefix and name.startswith(drop_prefix):
             del model.where[name]
         elif name in splits:
             del model.where[name]
@@ -811,6 +873,9 @@ def main() -> int:
         print("engram token map: %d entries -> engram_token_map.bin" % len(tmap))
     else:
         (out / "engram_token_map.bin").unlink(missing_ok=True)   # a previous model's, packed into this folder
+
+    # Store optional tied-layer weight alias map (e.g. Agnes-3.1-Flash 40 unique layers -> 48 logical layers).
+    write_layer_alias(model, out)
 
     # ---- the experts.  native_experts.txt is written to a temporary name and renamed only when every layer is
     # in: a stop part-way (a layer split across shards, #171) left a partial native_experts.txt that the next setup

@@ -111,6 +111,7 @@
 #include "strata/core/layout.hpp"
 #include "strata/core/session.hpp"
 #include "strata/core/weights.hpp"
+#include "strata/core/layer_alias.hpp"
 #include "strata/core/pf_alias.hpp"
 #include "strata/prefill/moe_fp4_tc.hpp"
 #include "strata/quant/frost.hpp"
@@ -7625,7 +7626,10 @@ int main(int argc, char** argv) {
         if (g.n_embd == 2560) {
             lora_schema.accepted_architectures = {"qwen4exp", "flash_next"};
         } else if (g.n_embd == 2048) {
-            lora_schema.accepted_architectures = {"qwen4exp", "qwen4_moe", "qwen4moe", "qwen4exp_q4_lite", "q4_lite"};
+            lora_schema.accepted_architectures = {
+                "qwen4exp", "qwen4_moe", "qwen4moe", "qwen4exp_q4_lite", "q4_lite",
+                "qwen4exp_agnes_31_flash", "agnes_31_flash", "agnes_moe",
+            };
         } else {
             std::fprintf(stderr, "strata generate: --lora unsupported Qwen4 embedding width %lld\n",
                          static_cast<long long>(g.n_embd));
@@ -7705,6 +7709,27 @@ int main(int argc, char** argv) {
         }
     }
 #endif
+    strata::core::LayerAlias layer_alias = strata::core::LayerAlias::identity(g.n_layers);
+    if (!strata::core::LayerAlias::load_from_pack(o.pack, g.n_layers, layer_alias, err)) {
+        std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+        return 1;
+    }
+    const int64_t unique_experts = (g.n_layers > 0 && g.n_expert > 0)
+        ? layer_alias.unique_layers() * g.n_expert : 0;
+    if (layer_alias.has_aliasing()) {
+        std::fprintf(stderr, "strata generate: layer weight aliasing active: %lld unique weight layers for %lld "
+                             "logical layers (%lld physical experts)\n",
+                     (long long) layer_alias.unique_layers(), (long long) g.n_layers, (long long) unique_experts);
+    }
+    if (multi_gpu && !split_auto && !split_at.empty()) {
+        int64_t cut_lo = -1, cut_hi = -1;
+        if (layer_alias.split_cuts_shared(split_at, &cut_lo, &cut_hi)) {
+            std::fprintf(stderr, "strata generate: --layer-split cuts shared weight block %lld-%lld; "
+                                 "place the stage boundary outside that range (for example %lld)\n",
+                         (long long) cut_lo, (long long) cut_hi, (long long) (cut_hi + 1));
+            return 2;
+        }
+    }
     strata::core::NativeEmbed native_embed;
     if (native_pack) {
         if (o.native_preset.empty() || o.spec < 2 || o.keep_canonical ||
@@ -7888,15 +7913,17 @@ int main(int argc, char** argv) {
                     std::vector<int64_t> at;
                     std::string ks;
                     int64_t run = 0;
-#ifdef STRATA_WITH_LOOP
                     for (int i = 0; i + 1 < nd; ++i) {
                         run += share[(size_t) i];
+                        if (layer_alias.has_aliasing()) {
+                            const int64_t lo = i == 0 ? 2 : at.back() + 1;
+                            const int64_t hi = g.n_layers - (nd - 1 - i);
+                            run = layer_alias.snap_split_boundary(run, lo, hi);
+                        }
                         at.push_back(run);
                         ks += (ks.empty() ? "" : ",") + std::to_string(run);
                     }
-#else
-                    for (int i = 0; i + 1 < nd; ++i) { run += share[(size_t) i]; at.push_back(run); ks += (ks.empty() ? "" : ",") + std::to_string(run); }
-#endif
+                    if (!layer_alias.split_cuts_shared(at)) {
                     std::fprintf(stderr, "strata generate: short of GPU memory: CUDA%d has %.2f GiB free and a layer split card needs about %.2f GiB beside a full copy of the dense weights "
                                          "(%.2f GiB): the split is chosen from what each card has free (--layer-split %s) and every card loads only the dense weights of its own layers "
                                          "(STRATA_STAGE_TRIM=0 keeps the copies)\n",
@@ -7906,6 +7933,7 @@ int main(int argc, char** argv) {
                     split_auto = false;
                     trim_asked = true;
                     o.layer_split = ks;
+                    }
                 }
             }
         }
@@ -7939,7 +7967,7 @@ int main(int argc, char** argv) {
             if (n.rfind("blk.", 0) != 0 || n.find("ple") != std::string::npos) continue;
             if (keep_routers && n.ends_with(".ffn_gate_inp.weight")) continue;
             const int64_t l = std::atoll(name + 4);
-            if (l < lb || l >= le) out.insert(n);
+            if (!layer_alias.group_intersects(l, lb, le)) out.insert(n);
         }
         std::fclose(f);
     };
@@ -9184,11 +9212,30 @@ int main(int argc, char** argv) {
     } else if (native_pack && o.spec >= 2 && !o.no_pool && !multi_gpu) {
         // The verifier needs a static residency table even for partial caches.
         // Without a measured ranking distribute slots evenly across the layers.
-        profile.reserve(size_t(g.n_layers * g.n_expert));
+        profile.reserve((size_t) unique_experts);
         for (int32_t e = 0; e < g.n_expert; ++e)
-            for (int32_t l = 0; l < g.n_layers; ++l) profile.emplace_back(l, e);
+            for (int32_t l = 0; l < g.n_layers; ++l)
+                if (layer_alias.is_canonical(l)) profile.emplace_back(l, e);
         std::fprintf(stderr, "strata generate: no --expert-profile; using a uniform in-memory ranking (%zu pairs)\n",
                      profile.size());
+    }
+    if (layer_alias.has_aliasing() && !profile.empty()) {
+        std::vector<std::pair<int32_t, int32_t>> dedup;
+        dedup.reserve(std::min<size_t>(profile.size(), (size_t) unique_experts));
+        std::vector<uint8_t> seen((size_t) (g.n_layers * g.n_expert), 0);
+        for (const auto& [l, e] : profile) {
+            const int32_t c = layer_alias.canonical(l);
+            const size_t idx = (size_t) c * (size_t) g.n_expert + (size_t) e;
+            if (idx < seen.size() && !seen[idx]) {
+                seen[idx] = 1;
+                dedup.emplace_back(c, e);
+            }
+        }
+        if (dedup.size() != profile.size()) {
+            std::fprintf(stderr, "strata generate: deduplicated aliased expert profile %zu -> %zu canonical pairs\n",
+                         profile.size(), dedup.size());
+            profile.swap(dedup);
+        }
     }
     // #477: the whole ranking as loaded, the prior of --expert-profile-save's order (a layer split keeps only
     // CUDA0's pairs in `profile` below).  Empty without --expert-profile-save.
@@ -9686,6 +9733,7 @@ int main(int argc, char** argv) {
         // best placement that is really a different one (not the neighbour one layer over)
         std::vector<std::pair<double, std::vector<int64_t>>> priced;
         auto consider = [&]() {
+            if (layer_alias.split_cuts_shared(at)) return;
             if (min_stage_layers > 1 && strata::program::split_rules::smallest_stage(at, g.n_layers) < min_stage_layers)
                 return;
             if (!stage_floors.empty() && strata::program::split_rules::below_floors(at, g.n_layers, stage_floors))
@@ -9713,6 +9761,8 @@ int main(int argc, char** argv) {
             double acc = 0;
             for (int i = 0; i + 1 < ns; ++i) {
                 acc += 1.0 / layer_ms[(size_t) i];
+                const int64_t lo = i == 0 ? 2 : at[(size_t) i - 1] + 1;
+                const int64_t hi = L - (ns - 1 - i);
 #ifdef STRATA_WITH_LOOP
                 int64_t k = (int64_t) std::llround(acc / total * (double) L);
                 if (lad.loaded()) {   // the cut where the stages before it hold their share of the window's work
@@ -9720,10 +9770,9 @@ int main(int argc, char** argv) {
                     k = 1;
                     while (k < L && work(0, k) + 0.5 * loop_w(k) <= want) ++k;
                 }
-                at[(size_t) i] = std::clamp<int64_t>(k, i == 0 ? 2 : at[(size_t) i - 1] + 1, L - (ns - 1 - i));
+                at[(size_t) i] = layer_alias.snap_split_boundary(k, lo, hi);
 #else
-                at[(size_t) i] = std::clamp<int64_t>((int64_t) std::llround(acc / total * (double) L),
-                                                     i == 0 ? 2 : at[(size_t) i - 1] + 1, L - (ns - 1 - i));
+                at[(size_t) i] = layer_alias.snap_split_boundary((int64_t) std::llround(acc / total * (double) L), lo, hi);
 #endif
             }
             consider();
@@ -9814,6 +9863,7 @@ int main(int argc, char** argv) {
             for (int64_t k1 = 2; k1 + 2 < L; ++k1)
                 for (int64_t k2 = k1 + 1; k2 + 1 < L; ++k2)
                     for (int64_t k3 = k2 + 1; k3 < L; ++k3) {
+                        if (layer_alias.split_cuts_shared({k1, k2, k3})) continue;
                         const size_t a = range_hold(0, 0, k1), b = range_hold(1, k1, k2);
                         const size_t c = range_hold(2, k2, k3), d = range_hold(3, k3, L);
                         const double hm = held_mass_at[a] + held_mass_at[b] + held_mass_at[c] + held_mass_at[d];
@@ -10078,6 +10128,15 @@ int main(int argc, char** argv) {
                          (long long) split_at[i], (long long) (g.n_layers - 1));
             return 2;
         }
+    {
+        int64_t cut_lo = -1, cut_hi = -1;
+        if (layer_alias.split_cuts_shared(split_at, &cut_lo, &cut_hi)) {
+            std::fprintf(stderr, "strata generate: --layer-split cuts shared weight block %lld-%lld; "
+                                 "place the stage boundary outside that range (for example %lld)\n",
+                         (long long) cut_lo, (long long) cut_hi, (long long) (cut_hi + 1));
+            return 2;
+        }
+    }
     // ---- the trimmed stage weights (see above): each card reloads only its own layers' dense weights.  Nothing
     // holds a pointer into the old copies yet but the PLE's six layer-1 weights, which are wired again.
     if (trim) {
@@ -10086,7 +10145,8 @@ int main(int argc, char** argv) {
             const strata::core::OnDevice on(dev);
             std::set<std::string> sk = skip;
             for (int64_t l = 0; l < g.n_layers; ++l)
-                if (l < lo || l >= hi) sk.insert(layer_rows[(size_t) l].begin(), layer_rows[(size_t) l].end());
+                if (!layer_alias.group_intersects(l, lo, hi))
+                    sk.insert(layer_rows[(size_t) l].begin(), layer_rows[(size_t) l].end());
             uint64_t bytes = 0;
             if (!strata::core::WeightTable::pool_bytes(o.pack, bytes, err, &sk)) return false;
             dense.release();
@@ -10320,27 +10380,30 @@ int main(int argc, char** argv) {
         ki.non_session_fixed_vram = fixed_b;
 
         // Price 100% expert residency matching auto_cache's per-layer/Q4S slot sizing.
-        ki.total_experts = g.n_layers * g.n_expert;
+        const int64_t uniq_layers_kas = layer_alias.has_aliasing() ? layer_alias.unique_layers() : g.n_layers;
+        ki.total_experts = uniq_layers_kas * g.n_expert;
         const uint64_t max_b = (uint64_t) nibble_max_slot_bytes();
         uint64_t avg_b = max_b;
         uint64_t exp_total = (uint64_t) (std::max)(int64_t{0}, ki.total_experts) * max_b;
-        if (native_pack && g.n_layers > 0 && g.n_expert > 0) {
+        if (native_pack && uniq_layers_kas > 0 && g.n_expert > 0) {
 #if defined(STRATA_HAVE_Q4S)
             if (elay.sk && elay.total > 0) {
-                avg_b = (((elay.total / (uint64_t) (g.n_layers * g.n_expert)) + 255ull) / 256ull) * 256ull;
-                exp_total = (uint64_t) (g.n_layers * g.n_expert) * avg_b;
+                avg_b = (((elay.total / (uint64_t) (uniq_layers_kas * g.n_expert)) + 255ull) / 256ull) * 256ull;
+                exp_total = (uint64_t) (uniq_layers_kas * g.n_expert) * avg_b;
             } else {
                 uint64_t sum_b = 0;
                 for (int64_t l = 0; l < g.n_layers; ++l)
-                    sum_b += (((uint64_t) nib::slot_bytes(l) + 255ull) / 256ull) * 256ull;
-                avg_b = sum_b / (uint64_t) g.n_layers;
+                    if (!layer_alias.has_aliasing() || layer_alias.is_canonical(l))
+                        sum_b += (((uint64_t) nib::slot_bytes(l) + 255ull) / 256ull) * 256ull;
+                avg_b = sum_b / (uint64_t) uniq_layers_kas;
                 exp_total = sum_b * (uint64_t) g.n_expert;
             }
 #else
             uint64_t sum_b = 0;
             for (int64_t l = 0; l < g.n_layers; ++l)
-                sum_b += (((uint64_t) nib::slot_bytes(l) + 255ull) / 256ull) * 256ull;
-            avg_b = sum_b / (uint64_t) g.n_layers;
+                if (!layer_alias.has_aliasing() || layer_alias.is_canonical(l))
+                    sum_b += (((uint64_t) nib::slot_bytes(l) + 255ull) / 256ull) * 256ull;
+            avg_b = sum_b / (uint64_t) uniq_layers_kas;
             exp_total = sum_b * (uint64_t) g.n_expert;
 #endif
         }
@@ -10370,11 +10433,13 @@ int main(int argc, char** argv) {
                 later = elay.total;
             } else {
                 for (int64_t l = 0; l < g.n_layers; ++l)
-                    later += (uint64_t) g.n_expert * (!elay.native || (size_t) l < elay.bytes.size() ? elay.blob_bytes(l) : elay.max_blob);
+                    if (!layer_alias.has_aliasing() || layer_alias.is_canonical(l))
+                        later += (uint64_t) g.n_expert * (!elay.native || (size_t) l < elay.bytes.size() ? elay.blob_bytes(l) : elay.max_blob);
             }
 #else
             for (int64_t l = 0; l < g.n_layers; ++l)
-                later += (uint64_t) g.n_expert * (!elay.native || (size_t) l < elay.bytes.size() ? elay.blob_bytes(l) : elay.max_blob);
+                if (!layer_alias.has_aliasing() || layer_alias.is_canonical(l))
+                    later += (uint64_t) g.n_expert * (!elay.native || (size_t) l < elay.bytes.size() ? elay.blob_bytes(l) : elay.max_blob);
 #endif
             if (o.prompt_cache > 0 && o.conversation_cache_mib > 0)
                 later += (uint64_t) o.conversation_cache_mib << 20;
@@ -12347,8 +12412,8 @@ int main(int argc, char** argv) {
     }();
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
     if ((kWindowsHost || strata::core::halo_q4_requested()) && !o.mmap_experts && !multi_gpu && !profile.empty() &&   // Linux HIP: only for the Strix Halo switch (it was Windows-only)
-        (o.expert_cache < 0 || (int64_t) o.expert_cache >= g.n_layers * g.n_expert) &&
-        (int64_t) profile.size() >= g.n_layers * g.n_expert) {
+        (o.expert_cache < 0 || (int64_t) o.expert_cache >= unique_experts) &&
+        (int64_t) profile.size() >= unique_experts) {
         const uint64_t host_tot = strata::platform::total_physical_memory();
         const uint64_t gpu_free = strata::core::device_free_bytes();
         const uint64_t exp_tot = strata::kernels::cpu::expert_layout().total;
@@ -13109,7 +13174,7 @@ int main(int argc, char** argv) {
             bool use_avg = !profile.empty() || o.expert_cache_per_layer;
             if (!use_avg && g_nv8211_main && min_b < max_blob && avg_blob > 0 && avg_blob < max_blob) {   // M3: HIP / Metal / SYCL keep 0.1.75.1
                 const int64_t late_fit = strata::core::wddm_late_alloc_mib(wddm_discrete, strata::qwen_defaults_026(), strata::core::kLateAllocMib);
-                use_avg = strata::core::auto_cache_slots((int64_t) free_b, reserve, avg_blob, 1, late_fit).slots >= g.n_layers * g.n_expert;
+                use_avg = strata::core::auto_cache_slots((int64_t) free_b, reserve, avg_blob, 1, late_fit).slots >= unique_experts;
             }
             if (use_avg && avg_blob > 0 && avg_blob < max_blob)
                 blob = avg_blob;
@@ -13152,8 +13217,7 @@ int main(int argc, char** argv) {
         post_cache_late_b = auto_slots.late_priced ? (late_mib << 20) : 0;
         post_cache_non_pf_b = mtp_bind + post_cache_late_b;
         post_cache_extra_b = (prefill_mib << 20) + post_cache_non_pf_b;
-        const int64_t model_experts = (g.n_layers > 0 && g.n_expert > 0)
-            ? (int64_t) g.n_layers * (int64_t) g.n_expert : 0;
+        const int64_t model_experts = unique_experts;
         int64_t slots = strata::core::cap_auto_cache_slots(auto_slots.slots, (int64_t) profile.size(), model_experts);
         if (uma_clamped) uma_cache_cap_b = strata::core::uma_auto_cache_cap_bytes(slots, (int64_t) free_b, reserve, post_cache_late_b);   // #10935: actual UMA room after reserves (not slots * floor(avg_blob))
 #if defined(STRATA_GPU_METAL)
@@ -13171,13 +13235,13 @@ int main(int argc, char** argv) {
 #endif
         o.expert_cache = (int) std::max<int64_t>(slots, 0);
         if (native_pack && g_nv8211_main && !o.expert_cache_per_layer && g.n_layers > 0 && min_b < max_blob &&
-            o.expert_cache >= g.n_layers * g.n_expert) {   // REVIEW-NV M3: the automatic per-layer slots only where the #8211 defaults apply
+            o.expert_cache >= unique_experts) {   // REVIEW-NV M3: the automatic per-layer slots only where the #8211 defaults apply
             o.expert_cache_per_layer = true;
             std::fprintf(stderr, "strata generate: heterogeneous native pack (%.2f GiB per-layer vs %.2f GiB uniform): "
                                  "enabling per-layer sized slots so all %lld experts fit in VRAM\n",
                          (double) (sum_b * (uint64_t) g.n_expert) / 1073741824.0,
-                         (double) ((uint64_t) g.n_layers * (uint64_t) g.n_expert * (uint64_t) max_blob) / 1073741824.0,
-                         (long long) (g.n_layers * g.n_expert));
+                         (double) ((uint64_t) layer_alias.unique_layers() * (uint64_t) g.n_expert * (uint64_t) max_blob) / 1073741824.0,
+                         (long long) unique_experts);
         }
         std::string late_note = auto_slots.late_priced
             ? (", +" + std::to_string(late_mib) + " MiB for what is allocated after the cache") : std::string();
@@ -13385,14 +13449,14 @@ int main(int argc, char** argv) {
     bool frost_partial = false;
     bool frost_remote = false;
 #if defined(STRATA_Q4_OPT) && defined(STRATA_RTX30_CUDA)
-    if (native_pack && !q4s_layout() && !multi_gpu && g.n_layers == 40 && g.n_expert == 256) {
+    if (native_pack && !q4s_layout() && !multi_gpu && (g.n_layers == 40 || g.n_layers == 48) && g.n_expert == 256) {
         const auto& fmt = strata::kernels::cpu::expert_layout().fmt;
         const bool frost = fmt.size() == (size_t) g.n_layers && std::all_of(fmt.begin(), fmt.end(), [](const auto& f) {
             return tundra::frost::pair(f.gu_type, f.d_type, f.n_embd, f.n_ff);
         });
         frost_remote = frost && (peer_on(o) || remote_caches);
         frost_partial = frost && !frost_remote && o.serve && !reference_slots && !o.expert_cache_per_layer &&
-                        o.batch == 0 && srcp == &arena_src && o.expert_cache > 0 && o.expert_cache < g.n_layers * g.n_expert;
+                        o.batch == 0 && srcp == &arena_src && o.expert_cache > 0 && o.expert_cache < unique_experts;
     }
     if (frost_partial) {
         const char* setting = ::strata::program::RuntimeConfig::value("STRATA_QWEN4_STRP_PROFILE");
@@ -13403,7 +13467,9 @@ int main(int argc, char** argv) {
         for (char& c : strp) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
         const bool strp_on = strp != "0" && strp != "off" && strp != "false" && strp != "no";
         if (strp_on && !profile.empty() && strata::core::kqp_profile_is_uniform(profile, g.n_layers, g.n_expert)) {
-            const auto path = strata::core::kqp_find_strp_profile(o.expert_profile, o.pack, argc ? argv[0] : "");
+            const auto path = g.n_layers == 40
+                ? strata::core::kqp_find_strp_profile(o.expert_profile, o.pack, argc ? argv[0] : "")
+                : std::string{};
             decltype(profile) ranks;
             int64_t slots = 0;
             std::string why;
@@ -13413,8 +13479,13 @@ int main(int argc, char** argv) {
                 profile.swap(ranks);
                 std::fprintf(stderr, "strata generate: partial FROST cache uses calibrated profile %s\n", path.c_str());
             } else {
-                for (size_t i = 0; i < profile.size(); ++i)
-                    profile[i] = {(int32_t) (i % g.n_layers), (int32_t) (i / g.n_layers)};
+                std::vector<int32_t> canon_layers;
+                canon_layers.reserve((size_t) layer_alias.unique_layers());
+                for (int32_t l = 0; l < g.n_layers; ++l)
+                    if (layer_alias.is_canonical(l)) canon_layers.push_back(l);
+                const size_t ncl = canon_layers.size();
+                for (size_t i = 0; i < profile.size() && ncl > 0; ++i)
+                    profile[i] = {canon_layers[i % ncl], (int32_t) (i / ncl)};
                 std::fprintf(stderr, "strata generate: partial FROST cache interleaves unranked experts across layers\n");
             }
         }
@@ -13435,15 +13506,16 @@ int main(int argc, char** argv) {
     std::vector<int64_t> sized_slots;
     uint64_t per_layer_bytes = 0;
 #if defined(STRATA_HAVE_Q4S)
-    if (native_pack && !strata::kernels::cpu::expert_layout().sk && g_nv8211_main && !o.expert_cache_per_layer && o.expert_cache >= g.n_layers * g.n_expert && g.n_layers > 0) {   // M3
+    if (native_pack && !strata::kernels::cpu::expert_layout().sk && g_nv8211_main && !o.expert_cache_per_layer && o.expert_cache >= unique_experts && g.n_layers > 0) {   // M3
 #else
-    if (native_pack && g_nv8211_main && !o.expert_cache_per_layer && o.expert_cache >= g.n_layers * g.n_expert && g.n_layers > 0) {   // M3
+    if (native_pack && g_nv8211_main && !o.expert_cache_per_layer && o.expert_cache >= unique_experts && g.n_layers > 0) {   // M3
 #endif
         const size_t free_b = strata::core::device_free_bytes();
         const size_t free_room = free_b > ((size_t) o.vram_reserve_mib << 20) ? free_b - ((size_t) o.vram_reserve_mib << 20) : 0;
         const uint64_t max_b = (uint64_t) nibble_max_slot_bytes();
         uint64_t min_b = max_b, sum_b = 0;
         for (int64_t l = 0; l < g.n_layers; ++l) {
+            if (!layer_alias.is_canonical(l)) continue;
             const uint64_t lb = (uint64_t) strata::core::ExpertCache::slot_stride((int64_t) nib::slot_bytes(l), slot_guard);
             sum_b += lb;
             if (lb < min_b) min_b = lb;
@@ -13453,8 +13525,8 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: heterogeneous native pack (%.2f GiB per-layer vs %.2f GiB uniform): "
                                  "enabling per-layer sized slots so all %lld experts fit in VRAM\n",
                          (double) (sum_b * (uint64_t) g.n_expert) / 1073741824.0,
-                         (double) ((uint64_t) g.n_layers * (uint64_t) g.n_expert * max_b) / 1073741824.0,
-                         (long long) (g.n_layers * g.n_expert));
+                         (double) ((uint64_t) layer_alias.unique_layers() * (uint64_t) g.n_expert * max_b) / 1073741824.0,
+                         (long long) unique_experts);
         }
     }
     if (native_pack && o.expert_cache > 0 && o.expert_cache_per_layer) {
@@ -13466,13 +13538,15 @@ int main(int argc, char** argv) {
         const uint64_t cap = std::min<uint64_t>(budget, (uint64_t) free_room);
         uint64_t sum = 0;
         for (int64_t l = 0; l < g.n_layers; ++l)
-            sum += (uint64_t) strata::core::ExpertCache::slot_stride((int64_t) nib::slot_bytes(l), slot_guard);
+            if (layer_alias.is_canonical(l))
+                sum += (uint64_t) strata::core::ExpertCache::slot_stride((int64_t) nib::slot_bytes(l), slot_guard);
         int64_t q = sum > 0 ? (int64_t) (cap / sum) : 0;
         if (q > g.n_expert) q = g.n_expert;
         if (q > 0) {
             per_layer_bytes = sum;
-            sized_slots.reserve((size_t) q * (size_t) g.n_layers);
+            sized_slots.reserve((size_t) q * (size_t) layer_alias.unique_layers());
             for (int64_t l = 0; l < g.n_layers; ++l) {
+                if (!layer_alias.is_canonical(l)) continue;
                 const int64_t b = (int64_t) nib::slot_bytes(l);
                 for (int64_t s = 0; s < q; ++s) sized_slots.push_back(b);
             }
@@ -13556,7 +13630,7 @@ int main(int argc, char** argv) {
                 const bool pf_alias_nb = strata::core::pf_alias_enabled();
                 const int64_t kNoBorrowKeepMib = strata::core::pf_alias_noborrow_keep_mib(pf_alias_nb, o.vram_reserve_mib);
                 const bool all_experts_fit = g.n_layers > 0 && g.n_expert > 0 &&
-                                             (int64_t) sized_slots.size() >= g.n_layers * g.n_expert;
+                                             (int64_t) sized_slots.size() >= unique_experts;
                 const int nb_ring_override = strata::core::pf_alias_noborrow_ring_override(pf_alias_nb, all_experts_fit);
                 if (nb_ring_override > 0) strata::prefill::Prefill::set_ring_override(nb_ring_override);
                 uint64_t used_b = 0;
@@ -13726,6 +13800,7 @@ int main(int argc, char** argv) {
         }
     }
     // STRATA_MMQ_DIRECT: the guard after each sized slot (kept across the retry loop's close/open)
+    xcache.set_layer_alias(layer_alias);
     xcache.set_slot_guard(slot_guard);
     if (slot_guard > 0 && o.expert_cache > 0) {
         if (!sized_slots.empty())
@@ -13746,6 +13821,7 @@ int main(int argc, char** argv) {
                 sized_slots.clear();
                 if (q <= 0) { o.expert_cache = 0; return false; }
                 for (int64_t l = 0; l < g.n_layers; ++l) {
+                    if (!layer_alias.is_canonical(l)) continue;
                     const int64_t b = (int64_t) nib::slot_bytes(l);
                     for (int64_t s = 0; s < q; ++s) sized_slots.push_back(b);
                 }
@@ -13859,7 +13935,7 @@ int main(int argc, char** argv) {
                                  "page file lets it use more of the free VRAM\n",
                          o.expert_cache, (double) xcache.bytes() / 1073741824.0, failed);
         if (pf_alias_nb_ring_set && g.n_layers > 0 && g.n_expert > 0 &&
-            (int64_t) xcache.slots() < g.n_layers * g.n_expert) {
+            (int64_t) xcache.slots() < unique_experts) {
             strata::prefill::Prefill::set_ring_override(0);
             pf_alias_nb_ring_set = false;
         }
@@ -13930,11 +14006,13 @@ int main(int argc, char** argv) {
     std::vector<NibbleCache> nib_st;
     nib_st.reserve(stages.size());
     if (profile.empty() && native_pack &&
-        xcache.slots() >= g.n_layers * g.n_expert && srcp != nullptr && !o.no_pool) {
-        profile.reserve((size_t) (g.n_layers * g.n_expert));
-        for (int64_t l = 0; l < g.n_layers; ++l)
+        xcache.slots() >= unique_experts && srcp != nullptr && !o.no_pool) {
+        profile.reserve((size_t) unique_experts);
+        for (int64_t l = 0; l < g.n_layers; ++l) {
+            if (!layer_alias.is_canonical(l)) continue;
             for (int64_t e = 0; e < g.n_expert; ++e)
                 profile.emplace_back((int32_t) l, (int32_t) e);
+        }
         std::fprintf(stderr, "strata generate: full-VRAM %scache (%lld slots): pre-filling all %zu experts "
                              "without --expert-profile\n",
                      o.expert_cache_per_layer ? "per-layer " : "",
@@ -14606,6 +14684,7 @@ int main(int argc, char** argv) {
         // Windows commit, or the free figure ran high): it is tried again with 90% of the slots, up to 3 times, each
         // try said.  Nothing changes when the first open works.
         bool stage_open = false;
+        st.cache.set_layer_alias(layer_alias);
         st.cache.set_slot_guard(slot_guard);   // STRATA_MMQ_DIRECT: the stages' prompt MMQ reads their own slots
         if (o.vram_elastic)                    // #533 multi-GPU: this card's cache in segments so the VRAM command resizes it too.
             st.cache.set_segment_bytes(o.vram_segment_mib << 20);
@@ -14951,6 +15030,7 @@ int main(int argc, char** argv) {
     drive.d.split_rows = !o.no_split_rows;
     drive.d.pool = &pool;
     drive.d.src = srcp;
+    drive.d.fetch_alias = layer_alias.has_aliasing() ? &layer_alias : nullptr;
     drive.d.n_expert = g.n_expert;
     drive.d.jobs.resize((size_t) K);
     // P1.8 (PR 4972, re-checked as residency changes): when every routed expert sits in the GPU caches the decode reads nothing
@@ -16915,7 +16995,7 @@ int main(int argc, char** argv) {
     }();
     const bool serve_share_pool = (o.batch <= 0 || share_batch_env) && !o.no_pool;
     bool serve_share_has_work = strata::prefill::share_rules::default_share_has_work(
-        (int64_t) xcache.slots(), (int64_t) (g.n_layers * g.n_expert));   // #1595
+        (int64_t) xcache.slots(), unique_experts);   // #1595
 #if defined(STRATA_USE_HIP) || defined(STRATA_USE_SYCL) || defined(__HIPCC__)
     constexpr bool serve_share_cuda_build = false;
 #else
@@ -16929,7 +17009,7 @@ int main(int argc, char** argv) {
     if (o.serve) {
         if (stages.empty() && !multi_gpu && o.batch <= 0)   // STRATA_SWITCH_POINT: before any bytes_needed
             strata::prefill::Prefill::set_card_expert_share(
-                (int64_t) xcache.slots(), (int64_t) (g.n_layers * g.n_expert),
+                (int64_t) xcache.slots(), unique_experts,
                 xcache.slots() > 0 ? (double) xcache.bytes() / (double) xcache.slots() / 1e6 : 0.0,
                 o.pcie_probe_gbps, pool.workers());
         if (serve_share_pool && !stages.empty() && o.batch <= 0 && serve_share_has_work) {
@@ -20965,7 +21045,7 @@ int main(int argc, char** argv) {
         } fs_detach{&lookahead, &src};
         const bool all_experts_resident = !host_res.empty() &&
             std::all_of(host_res.begin(), host_res.end(), [](int32_t r) { return r >= 0; });
-        const int64_t total_expert_pairs_moe = g.n_layers * g.n_expert;
+        const int64_t total_expert_pairs_moe = unique_experts;
         int64_t live_gpu_slots_moe = xcache.slots();
         for (const auto& stp : stages) live_gpu_slots_moe += stp->cache.slots();
         const double moe_pool_frac = all_experts_resident
@@ -21046,7 +21126,7 @@ int main(int argc, char** argv) {
         //   up to 8% slower on an RX 7900 XT, slower in 10 of 13 cells, #6791), so since 0.2.21 it is on for the CUDA build and off for the HIP build;
         //   STRATA_ADAPT_MID=1 / 0 forces either; --adapt-every / --adapt-swaps / --adapt-decay win over all of it.
         // - Tiny-cache (< 15% resident): anti-thrash dampening via low_vram_adapt_swaps + Zipf-head profile pinning.
-        const int64_t total_expert_pairs = g.n_layers * g.n_expert;
+        const int64_t total_expert_pairs = unique_experts;
         int64_t live_gpu_slots = xcache.slots();
         for (const auto& stp : stages) live_gpu_slots += stp->cache.slots();
         {
@@ -21497,12 +21577,17 @@ int main(int argc, char** argv) {
             unpin_blobs(pin_live);
             src.commit_exchanges();   // the resident RAM mode: the evicted experts take their places in RAM
             for (const auto& [i, slot] : pending) {
-                host_res[(size_t) i] = slot;
-                srcp->release((int64_t) i / g.n_expert, (int64_t) i % g.n_expert);   // in VRAM now: RAM not needed
-                if (!drive.d.in_flight.empty()) drive.d.in_flight[(size_t) i] = 0;
+                const int64_t l0 = (int64_t) i / g.n_expert;
+                const int64_t e0 = (int64_t) i % g.n_expert;
+                for (const int32_t k : layer_alias.group(l0)) {
+                    const size_t ki = (size_t) k * (size_t) g.n_expert + (size_t) e0;
+                    host_res[ki] = slot;
+                    srcp->release(k, e0);   // in VRAM now: RAM not needed
+                    if (!drive.d.in_flight.empty()) drive.d.in_flight[ki] = 0;
+                    if (drive.d.evict_sync || drive.d.fetch_admit > 0) drive.d.res_dirty_idx.push_back((int32_t) ki);
+                }
             }
             if (drive.d.evict_sync || drive.d.fetch_admit > 0) {   // a failed upload leaves them to the pre-launch hook
-                for (const auto& pr : pending) drive.d.res_dirty_idx.push_back(pr.first);
                 drive.d.res_dirty = true;
             }
             pending.clear();
@@ -21673,8 +21758,8 @@ int main(int argc, char** argv) {
                 promo_cd.resize((size_t) std::max<int64_t>(0, xcache.full_slots()));
                 promo_cd.advance_round();
             }
-            const double cache_cov = (g.n_layers > 0 && g.n_expert > 0)
-                ? (double) xcache.slots() / (double) (g.n_layers * g.n_expert) : 0.5;
+            const double cache_cov = unique_experts > 0
+                ? (double) xcache.slots() / (double) unique_experts : 0.5;
             const int swap_cap = zs_on
                 ? strata::core::async_promo::smooth_swap_budget(o.adapt_swaps, adapt_active_slots, cache_cov)
                 : o.adapt_swaps;
@@ -21691,14 +21776,28 @@ int main(int argc, char** argv) {
             std::vector<Swap> swaps;
             std::vector<std::pair<float, int32_t>> cand, vict;
             if (!elay.sk) {
+                std::vector<float> u_sum;
                 for (int64_t l = 0; l < g.n_layers; ++l) {
+                    if (!layer_alias.is_canonical(l)) continue;
                     // STRATA_ADAPT_FETCH=2: where the PCIe share fetched since the last round, its fetchable experts are
                     // the admission's; the tier keeps the rest (no share there, or not pinned)
-                    const bool fetched = drive.d.fetch_admit == 2 && !drive.d.fetch_avail.empty() && drive.d.fetch_avail[(size_t) l];
-                    if (!drive.d.fetch_avail.empty()) drive.d.fetch_avail[(size_t) l] = 0;
+                    bool fetched = false;
+                    for (const int32_t k : layer_alias.group(l)) {
+                        if (drive.d.fetch_admit == 2 && !drive.d.fetch_avail.empty() && drive.d.fetch_avail[(size_t) k])
+                            fetched = true;
+                        if (!drive.d.fetch_avail.empty()) drive.d.fetch_avail[(size_t) k] = 0;
+                    }
                     cand.clear();
                     vict.clear();
                     const float* u = usage_snap.data() + l * g.n_expert;
+                    if (layer_alias.group(l).size() > 1) {
+                        u_sum.assign((size_t) g.n_expert, 0.0f);
+                        for (const int32_t k : layer_alias.group(l)) {
+                            const float* uk = usage_snap.data() + (int64_t) k * g.n_expert;
+                            for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) u_sum[(size_t) e] += uk[e];
+                        }
+                        u = u_sum.data();
+                    }
                     const int32_t* r = host_res.data() + l * g.n_expert;
                     for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
                         if (r[e] < 0) { if (u[e] >= 2.0f && !(peer.valid() && peer.has(l, e)) && !(remote_opt && remote_opt->owns(l, e)) && !helper_holds(l, e) && !(fetched && srcp->pinned(l, e)) && !srcp->swap_skipped(l, e)) cand.emplace_back(u[e], e); }
@@ -21777,14 +21876,28 @@ int main(int argc, char** argv) {
             struct Swap { float gain; int32_t layer, in, out; };
             std::vector<Swap> swaps;
             std::vector<std::pair<float, int32_t>> cand, vict;
+            std::vector<float> u_sum;
             for (int64_t l = 0; l < g.n_layers; ++l) {
+                if (!layer_alias.is_canonical(l)) continue;
                 // STRATA_ADAPT_FETCH=2: where the PCIe share fetched since the last round, its fetchable experts are
                 // the admission's; the tier keeps the rest (no share there, or not pinned)
-                const bool fetched = drive.d.fetch_admit == 2 && !drive.d.fetch_avail.empty() && drive.d.fetch_avail[(size_t) l];
-                if (!drive.d.fetch_avail.empty()) drive.d.fetch_avail[(size_t) l] = 0;
+                bool fetched = false;
+                for (const int32_t k : layer_alias.group(l)) {
+                    if (drive.d.fetch_admit == 2 && !drive.d.fetch_avail.empty() && drive.d.fetch_avail[(size_t) k])
+                        fetched = true;
+                    if (!drive.d.fetch_avail.empty()) drive.d.fetch_avail[(size_t) k] = 0;
+                }
                 cand.clear();
                 vict.clear();
                 const float* u = usage_snap.data() + l * g.n_expert;
+                if (layer_alias.group(l).size() > 1) {
+                    u_sum.assign((size_t) g.n_expert, 0.0f);
+                    for (const int32_t k : layer_alias.group(l)) {
+                        const float* uk = usage_snap.data() + (int64_t) k * g.n_expert;
+                        for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) u_sum[(size_t) e] += uk[e];
+                    }
+                    u = u_sum.data();
+                }
                 const int32_t* r = host_res.data() + l * g.n_expert;
                 for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
                     if (r[e] < 0) { if (u[e] >= 2.0f && !(peer.valid() && peer.has(l, e)) && !(remote_opt && remote_opt->owns(l, e)) && !helper_holds(l, e) && !(fetched && srcp->pinned(l, e)) && !srcp->swap_skipped(l, e)) cand.emplace_back(u[e], e); }
@@ -21854,12 +21967,14 @@ int main(int argc, char** argv) {
             if (adapt_fence && !swaps.empty()) {
                 for (const Swap& s : swaps) {
 #if defined(STRATA_HAVE_Q4S)
-                    const size_t out = (size_t) s.out_layer * g.n_expert + s.out;
+                    const int64_t ol = s.out_layer;
 #else
-                    const size_t out = (size_t) s.layer * g.n_expert + s.out;
+                    const int64_t ol = s.layer;
 #endif
+                    const size_t out = (size_t) ol * g.n_expert + s.out;
                     fenced_slots.push_back(host_res[out]);
-                    host_res[out] = strata::core::kNotResident;
+                    for (const int32_t k : layer_alias.group(ol))
+                        host_res[(size_t) k * g.n_expert + s.out] = strata::core::kNotResident;
                 }
                 std::atomic_thread_fence(std::memory_order_seq_cst);
                 adapt_fence();
@@ -21909,10 +22024,14 @@ int main(int argc, char** argv) {
                         cp_src.push_back(b);
                         cp_bytes.push_back((size_t) elay.blob_bytes(s.layer, s.in));
                         main_live = true;
-                        host_res[out] = strata::core::kNotResident;
+                        for (const int32_t k : layer_alias.group(s.out_layer))
+                            host_res[(size_t) k * g.n_expert + s.out] = strata::core::kNotResident;
                         srcp->prefetch(s.out_layer, s.out);
                         pending.emplace_back((int32_t) in, slot);
-                        if (!drive.d.in_flight.empty()) drive.d.in_flight[in] = 1;   // STRATA_ADAPT_FETCH leaves it alone
+                        if (!drive.d.in_flight.empty()) {
+                            for (const int32_t k : layer_alias.group(s.layer))
+                                drive.d.in_flight[(size_t) k * g.n_expert + s.in] = 1;
+                        }
                         continue;
                     }
                     if (slot < 0 || b == nullptr ||
@@ -21936,10 +22055,14 @@ int main(int argc, char** argv) {
                     cp_src.push_back(b);
                     cp_bytes.push_back((size_t) strata::kernels::cpu::expert_layout().blob_bytes(s.layer));
                     main_live = true;
-                    host_res[out] = strata::core::kNotResident;
+                    for (const int32_t k : layer_alias.group(s.layer))
+                        host_res[(size_t) k * g.n_expert + s.out] = strata::core::kNotResident;
                     srcp->prefetch(s.layer, s.out);
                     pending.emplace_back((int32_t) in, slot);
-                    if (!drive.d.in_flight.empty()) drive.d.in_flight[in] = 1;   // STRATA_ADAPT_FETCH leaves it alone
+                    if (!drive.d.in_flight.empty()) {
+                        for (const int32_t k : layer_alias.group(s.layer))
+                            drive.d.in_flight[(size_t) k * g.n_expert + s.in] = 1;
+                    }
                     continue;
                 }
                 if (slot < 0 || b == nullptr ||
@@ -21953,10 +22076,13 @@ int main(int argc, char** argv) {
                 }
                 if (gs) gs->adapt_live = true;
                 else main_live = true;
-                host_res[out] = strata::core::kNotResident;   // evicted now: the CPU computes it meanwhile
 #if defined(STRATA_HAVE_Q4S)
+                for (const int32_t k : layer_alias.group(s.out_layer))
+                    host_res[(size_t) k * g.n_expert + s.out] = strata::core::kNotResident;
                 srcp->prefetch(s.out_layer, s.out);   // a file-backed arena released its pages: read them back ahead
 #else
+                for (const int32_t k : layer_alias.group(s.layer))
+                    host_res[(size_t) k * g.n_expert + s.out] = strata::core::kNotResident;
                 srcp->prefetch(s.layer, s.out);   // a file-backed arena released its pages: read them back ahead
 #endif
                 pending.emplace_back((int32_t) in, slot);      // resident once the copy has landed
@@ -21972,14 +22098,21 @@ int main(int argc, char** argv) {
                     cudaStreamSynchronize(adapt_stream);   // no callback: wait here, the gate opens at once
                     agate.landed.store((int32_t) g.n_layers, std::memory_order_release);
                 }
-                if (!drive.d.in_flight.empty()) drive.d.in_flight[in] = 1;   // STRATA_ADAPT_FETCH leaves it alone
+                if (!drive.d.in_flight.empty()) {
+                    for (const int32_t k : layer_alias.group(s.layer))
+                        drive.d.in_flight[(size_t) k * g.n_expert + s.in] = 1;
+                }
             }
             if (drive.d.evict_sync && !swaps.empty()) {   // the evicted ones are misses now (see the pre-launch hook)
+                for (const Swap& s : swaps) {
 #if defined(STRATA_HAVE_Q4S)
-                for (const Swap& s : swaps) drive.d.res_dirty_idx.push_back((int32_t) (s.out_layer * g.n_expert + s.out));
+                    const int64_t ol = s.out_layer;
 #else
-                for (const Swap& s : swaps) drive.d.res_dirty_idx.push_back((int32_t) (s.layer * g.n_expert + s.out));
+                    const int64_t ol = s.layer;
 #endif
+                    for (const int32_t k : layer_alias.group(ol))
+                        drive.d.res_dirty_idx.push_back((int32_t) ((int64_t) k * g.n_expert + s.out));
+                }
                 drive.d.res_dirty = true;
             }
             if (!cp_dst.empty() && strata::core::copy_blobs(cp_dst.data(), cp_src.data(), cp_bytes.data(), cp_dst.size(),
@@ -22134,10 +22267,20 @@ int main(int argc, char** argv) {
             struct C { float gain; int32_t layer, in, out; };
             std::vector<C> all;
             std::vector<std::pair<float, int32_t>> cand, vict;
+            std::vector<float> u_sum;
             for (int64_t l = 0; l < g.n_layers; ++l) {
+                if (!layer_alias.is_canonical(l)) continue;
                 cand.clear();
                 vict.clear();
                 const float* u = a_usage.data() + l * g.n_expert;
+                if (layer_alias.group(l).size() > 1) {
+                    u_sum.assign((size_t) g.n_expert, 0.0f);
+                    for (const int32_t k : layer_alias.group(l)) {
+                        const float* uk = a_usage.data() + (int64_t) k * g.n_expert;
+                        for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) u_sum[(size_t) e] += uk[e];
+                    }
+                    u = u_sum.data();
+                }
                 const int32_t* r = a_res.data() + l * g.n_expert;
                 for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
                     if (r[e] < 0) { if (u[e] >= 2.0f && !helper_holds(l, e)) cand.emplace_back(u[e], e); }
@@ -22362,7 +22505,8 @@ int main(int argc, char** argv) {
                                          (int) w.layer, (int) w.in, (int) w.out);
                             return false;
                         }
-                        host_res[out] = strata::core::kNotResident;   // the CPU computes it from the next window on
+                        for (const int32_t k : layer_alias.group(w.layer))
+                            host_res[(size_t) k * g.n_expert + w.out] = strata::core::kNotResident;
                         srcp->prefetch(w.layer, w.out);
                         aswaps[k++] = w;
                     }
@@ -22395,8 +22539,10 @@ int main(int argc, char** argv) {
                     if (a_err.load()) return false;
                     for (size_t i = a_rng.landed_begin(pl); i < a_rng.landed_end(pl, aswaps.size()); ++i) {   // (the batch just landed)
                         const ASwap& w = aswaps[i];
-                        host_res[(size_t) w.layer * g.n_expert + w.in] = w.slot;
-                        srcp->release(w.layer, w.in);
+                        for (const int32_t k : layer_alias.group(w.layer)) {
+                            host_res[(size_t) k * g.n_expert + w.in] = w.slot;
+                            srcp->release(k, w.in);
+                        }
                     }
                     if (pl) a_res_dirty = true;
                     else res_upload();
@@ -31916,6 +32062,10 @@ int main(int argc, char** argv) {
 #if defined(STRATA_HAVE_Q4S)
                 const auto& rlay = strata::kernels::cpu::expert_layout();
                 for (const auto& [i, slot] : p.lent) {   // D-4: queued, one wait (STRATA_REFILL_BLOCKING=1: each)
+                    if (layer_alias.has_aliasing() && !layer_alias.is_canonical((int64_t) i / g.n_expert)) {
+                        host_res[(size_t) i] = slot;
+                        continue;
+                    }
                     if (p.sp != nullptr && p.cache != nullptr && base_ptr != nullptr && slot >= p.first_now) {
                         const uint8_t* sp_ptr = p.cache->device_slot(slot);
                         const uint64_t rel_lo = (uint64_t) (sp_ptr - base_ptr);
@@ -31933,6 +32083,10 @@ int main(int argc, char** argv) {
                     if (np > 0) {   // the GGUF read in place (or Q4S header+body): pieces go straight to the slot
 #else
                 for (const auto& [i, slot] : p.lent) {   // D-4: queued, one wait (STRATA_REFILL_BLOCKING=1: each)
+                    if (layer_alias.has_aliasing() && !layer_alias.is_canonical((int64_t) i / g.n_expert)) {
+                        host_res[(size_t) i] = slot;
+                        continue;
+                    }
                     if (p.sp != nullptr && p.cache != nullptr && base_ptr != nullptr && slot >= p.first_now) {
                         const uint8_t* sp_ptr = p.cache->device_slot(slot);
                         const uint64_t rel_lo = (uint64_t) (sp_ptr - base_ptr);
@@ -32302,7 +32456,7 @@ int main(int argc, char** argv) {
 #endif
                         if ((use_free || (resolved_policy.memory.partial_loan && want_p >= 16384)) &&
                             tail_ok && p.cache == &xcache && !kvg.slot_borrow && srcp &&
-                            p.cache->slots() == g.n_layers * g.n_expert) {
+                            p.cache->slots() == unique_experts) {
                             const uint64_t need = Prefill::bytes_needed(g, *p.ses, want_p, true, tail_p);
                             const strata::execution::ExecutionBudget budget{strata::kernels::kVerifyMaxT,SIZE_MAX,
                                 size_t(std::max(1536,o.vram_reserve_mib))*strata::memory::MiB};
@@ -39088,11 +39242,11 @@ int main(int argc, char** argv) {
     int64_t spec_pos = strata::spec::kSpecNotStarted;   // plan v0.3 P6: where the speculative loop starts (0 is a real position: a 1-token prompt on a native pack)
     strata::prefill::Prefill prefill(resolved_policy);
     if (!multi_gpu && o.batch <= 0)   // STRATA_SWITCH_POINT: before any bytes_needed, like the share
-        strata::prefill::Prefill::set_card_expert_share((int64_t) xcache.slots(), (int64_t) (g.n_layers * g.n_expert), xcache.slots() > 0 ? (double) xcache.bytes() / (double) xcache.slots() / 1e6 : 0.0, o.pcie_probe_gbps, pool.workers());
+        strata::prefill::Prefill::set_card_expert_share((int64_t) xcache.slots(), unique_experts, xcache.slots() > 0 ? (double) xcache.bytes() / (double) xcache.slots() / 1e6 : 0.0, o.pcie_probe_gbps, pool.workers());
     // #1595: not by default when the cache holds every expert (nothing to take)
     strata::prefill::Prefill::arm_cpu_share(!multi_gpu && !o.no_pool,
         !multi_gpu && !frost_remote && !o.no_pool && o.batch <= 0 &&
-        strata::prefill::share_rules::default_share_has_work((int64_t) xcache.slots(), (int64_t) (g.n_layers * g.n_expert)) &&
+        strata::prefill::share_rules::default_share_has_work((int64_t) xcache.slots(), unique_experts) &&
         share_default_ok());   // H11   // before the chunk below sizes the loan
     bool kvg_started = false;   // the elastic K/V took this run's cells
     double prefill_batched_ms = 0;
@@ -39358,6 +39512,10 @@ int main(int argc, char** argv) {
 #if defined(STRATA_HAVE_Q4S)
             const auto& llay = strata::kernels::cpu::expert_layout();
             for (const auto& [i, slot] : lent) {   // D-4: queued, one wait (STRATA_REFILL_BLOCKING=1: each)
+                if (layer_alias.has_aliasing() && !layer_alias.is_canonical((int64_t) i / g.n_expert)) {
+                    host_res[(size_t) i] = slot;
+                    continue;
+                }
                 if (llay.sk) {
                     strata::core::BlobPart parts[3];
                     const int np = srcp->blob_parts(i / g.n_expert, i % g.n_expert, parts);
@@ -39372,6 +39530,10 @@ int main(int argc, char** argv) {
                 const int64_t nb = (int64_t) llay.blob_bytes(i / g.n_expert, i % g.n_expert);
 #else
             for (const auto& [i, slot] : lent) {   // D-4: queued, one wait (STRATA_REFILL_BLOCKING=1: each)
+                if (layer_alias.has_aliasing() && !layer_alias.is_canonical((int64_t) i / g.n_expert)) {
+                    host_res[(size_t) i] = slot;
+                    continue;
+                }
                 const uint8_t* b = srcp->blob_stable(i / g.n_expert, i % g.n_expert);
                 const int64_t nb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(i / g.n_expert);
 #endif
@@ -39850,7 +40012,7 @@ int main(int argc, char** argv) {
         ver.set_pcie_mode(o.pcie_mode == "dma" ? 0 : o.pcie_mode == "direct" ? 1 : 2);
         drive.d.plan = ver.plan_sink();
         {
-            const int64_t total_pairs_cli = g.n_layers * g.n_expert;
+            const int64_t total_pairs_cli = unique_experts;
             int64_t live_slots_cli = xcache.slots();
             for (const auto& stp : stages) live_slots_cli += stp->cache.slots();
             const double cov_cli = total_pairs_cli > 0 ? (double) live_slots_cli / (double) total_pairs_cli : 0.0;
@@ -39887,7 +40049,7 @@ int main(int argc, char** argv) {
         const double fms0 = src.file_ms();
         {
             // Issue #4870: coverage-based adaptive defaults in non-serve decode path as well.
-            const int64_t total_pairs = g.n_layers * g.n_expert;
+            const int64_t total_pairs = unique_experts;
             int64_t live_slots = xcache.slots();
             for (const auto& stp : stages) live_slots += stp->cache.slots();
             const double cov = total_pairs > 0 ? (double) live_slots / (double) total_pairs : 0.0;
@@ -40090,12 +40252,17 @@ int main(int argc, char** argv) {
             unpin_blobs(pin_live);
             src.commit_exchanges();   // the resident RAM mode: the evicted experts take their places in RAM
             for (const auto& [i, slot] : pending) {
-                host_res[(size_t) i] = slot;
-                srcp->release((int64_t) i / g.n_expert, (int64_t) i % g.n_expert);   // in VRAM now: RAM not needed
-                if (!drive.d.in_flight.empty()) drive.d.in_flight[(size_t) i] = 0;
+                const int64_t l0 = (int64_t) i / g.n_expert;
+                const int64_t e0 = (int64_t) i % g.n_expert;
+                for (const int32_t k : layer_alias.group(l0)) {
+                    const size_t ki = (size_t) k * (size_t) g.n_expert + (size_t) e0;
+                    host_res[ki] = slot;
+                    srcp->release(k, e0);   // in VRAM now: RAM not needed
+                    if (!drive.d.in_flight.empty()) drive.d.in_flight[ki] = 0;
+                    if (drive.d.evict_sync || drive.d.fetch_admit > 0) drive.d.res_dirty_idx.push_back((int32_t) ki);
+                }
             }
             if (drive.d.evict_sync || drive.d.fetch_admit > 0) {   // a failed upload leaves them to the pre-launch hook
-                for (const auto& pr : pending) drive.d.res_dirty_idx.push_back(pr.first);
                 drive.d.res_dirty = true;
             }
             pending.clear();
@@ -40118,8 +40285,8 @@ int main(int argc, char** argv) {
                 promo_cd.resize((size_t) std::max<int64_t>(0, xcache.full_slots()));
                 promo_cd.advance_round();
             }
-            const double cli_cov = (g.n_layers > 0 && g.n_expert > 0)
-                ? (double) xcache.slots() / (double) (g.n_layers * g.n_expert) : 0.5;
+            const double cli_cov = unique_experts > 0
+                ? (double) xcache.slots() / (double) unique_experts : 0.5;
             const int cli_swap_cap = zs_on
                 ? strata::core::async_promo::smooth_swap_budget(o.adapt_swaps, 1, cli_cov)
                 : o.adapt_swaps;
@@ -40140,14 +40307,28 @@ int main(int argc, char** argv) {
             std::vector<Swap> swaps;
             std::vector<std::pair<float, int32_t>> cand, vict;
             if (!elay.sk) {
+                std::vector<float> u_sum;
                 for (int64_t l = 0; l < g.n_layers; ++l) {
+                    if (!layer_alias.is_canonical(l)) continue;
                     // STRATA_ADAPT_FETCH=2: where the PCIe share fetched since the last round, its fetchable experts are
                     // the admission's; the tier keeps the rest (no share there, or not pinned)
-                    const bool fetched = drive.d.fetch_admit == 2 && !drive.d.fetch_avail.empty() && drive.d.fetch_avail[(size_t) l];
-                    if (!drive.d.fetch_avail.empty()) drive.d.fetch_avail[(size_t) l] = 0;
+                    bool fetched = false;
+                    for (const int32_t k : layer_alias.group(l)) {
+                        if (drive.d.fetch_admit == 2 && !drive.d.fetch_avail.empty() && drive.d.fetch_avail[(size_t) k])
+                            fetched = true;
+                        if (!drive.d.fetch_avail.empty()) drive.d.fetch_avail[(size_t) k] = 0;
+                    }
                     cand.clear();
                     vict.clear();
                     const float* u = usage_snap.data() + l * g.n_expert;
+                    if (layer_alias.group(l).size() > 1) {
+                        u_sum.assign((size_t) g.n_expert, 0.0f);
+                        for (const int32_t k : layer_alias.group(l)) {
+                            const float* uk = usage_snap.data() + (int64_t) k * g.n_expert;
+                            for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) u_sum[(size_t) e] += uk[e];
+                        }
+                        u = u_sum.data();
+                    }
                     const int32_t* r = host_res.data() + l * g.n_expert;
                     for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
                         if (r[e] < 0) { if (u[e] >= 2.0f && !helper_holds(l, e) && !(fetched && srcp->pinned(l, e)) && !srcp->swap_skipped(l, e)) cand.emplace_back(u[e], e); }
@@ -40208,14 +40389,28 @@ int main(int argc, char** argv) {
             struct Swap { float gain; int32_t layer, in, out; };
             std::vector<Swap> swaps;
             std::vector<std::pair<float, int32_t>> cand, vict;
+            std::vector<float> u_sum;
             for (int64_t l = 0; l < g.n_layers; ++l) {
+                if (!layer_alias.is_canonical(l)) continue;
                 // STRATA_ADAPT_FETCH=2: where the PCIe share fetched since the last round, its fetchable experts are
                 // the admission's; the tier keeps the rest (no share there, or not pinned)
-                const bool fetched = drive.d.fetch_admit == 2 && !drive.d.fetch_avail.empty() && drive.d.fetch_avail[(size_t) l];
-                if (!drive.d.fetch_avail.empty()) drive.d.fetch_avail[(size_t) l] = 0;
+                bool fetched = false;
+                for (const int32_t k : layer_alias.group(l)) {
+                    if (drive.d.fetch_admit == 2 && !drive.d.fetch_avail.empty() && drive.d.fetch_avail[(size_t) k])
+                        fetched = true;
+                    if (!drive.d.fetch_avail.empty()) drive.d.fetch_avail[(size_t) k] = 0;
+                }
                 cand.clear();
                 vict.clear();
                 const float* u = usage_snap.data() + l * g.n_expert;
+                if (layer_alias.group(l).size() > 1) {
+                    u_sum.assign((size_t) g.n_expert, 0.0f);
+                    for (const int32_t k : layer_alias.group(l)) {
+                        const float* uk = usage_snap.data() + (int64_t) k * g.n_expert;
+                        for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) u_sum[(size_t) e] += uk[e];
+                    }
+                    u = u_sum.data();
+                }
                 const int32_t* r = host_res.data() + l * g.n_expert;
                 for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
                     if (r[e] < 0) { if (u[e] >= 2.0f && !helper_holds(l, e) && !(fetched && srcp->pinned(l, e)) && !srcp->swap_skipped(l, e)) cand.emplace_back(u[e], e); }
@@ -40296,7 +40491,8 @@ int main(int argc, char** argv) {
                         return false;
                     }
                 }
-                host_res[out] = strata::core::kNotResident;   // evicted now: the CPU computes it meanwhile
+                for (const int32_t k : layer_alias.group(s.out_layer))
+                    host_res[(size_t) k * g.n_expert + s.out] = strata::core::kNotResident;
                 srcp->prefetch(s.out_layer, s.out);   // a file-backed arena released its pages: read them back ahead
 #else
                 const size_t in = (size_t) s.layer * g.n_expert + s.in, out = (size_t) s.layer * g.n_expert + s.out;
@@ -40317,18 +40513,26 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata generate: an adaptive refill failed\n");
                     return false;
                 }
-                host_res[out] = strata::core::kNotResident;   // evicted now: the CPU computes it meanwhile
+                for (const int32_t k : layer_alias.group(s.layer))
+                    host_res[(size_t) k * g.n_expert + s.out] = strata::core::kNotResident;
                 srcp->prefetch(s.layer, s.out);   // a file-backed arena released its pages: read them back ahead
 #endif
                 pending.emplace_back((int32_t) in, slot);      // resident once the copy has landed
-                if (!drive.d.in_flight.empty()) drive.d.in_flight[in] = 1;   // STRATA_ADAPT_FETCH leaves it alone
+                if (!drive.d.in_flight.empty()) {
+                    for (const int32_t k : layer_alias.group(s.layer))
+                        drive.d.in_flight[(size_t) k * g.n_expert + s.in] = 1;
+                }
             }
             if (drive.d.evict_sync && !swaps.empty()) {   // the evicted ones are misses now (see the pre-launch hook)
+                for (const Swap& s : swaps) {
 #if defined(STRATA_HAVE_Q4S)
-                for (const Swap& s : swaps) drive.d.res_dirty_idx.push_back((int32_t) (s.out_layer * g.n_expert + s.out));
+                    const int64_t ol = s.out_layer;
 #else
-                for (const Swap& s : swaps) drive.d.res_dirty_idx.push_back((int32_t) (s.layer * g.n_expert + s.out));
+                    const int64_t ol = s.layer;
 #endif
+                    for (const int32_t k : layer_alias.group(ol))
+                        drive.d.res_dirty_idx.push_back((int32_t) ((int64_t) k * g.n_expert + s.out));
+                }
                 drive.d.res_dirty = true;
             }
             if (!cp_dst.empty() && strata::core::copy_blobs(cp_dst.data(), cp_src.data(), cp_bytes.data(), cp_dst.size(),
@@ -40436,7 +40640,7 @@ int main(int argc, char** argv) {
         strata::spec::DraftPolicy policy(o.spec);   // MTP or lookup window (see draft_policy.hpp)
         tundra::specdec::WidthCosts width_costs;
         const bool adaptive = o.adaptive_draft && spec_uses_df2 && !g_deterministic && !multi_gpu && !o.bw_deep_spec;
-        const bool offloaded = adaptive && xcache.slots() < g.n_layers * g.n_expert;
+        const bool offloaded = adaptive && xcache.slots() < unique_experts;
         auto source_policy = policy;   // this generation's: committed outcomes only (observe_committed)
         strata::spec::DraftPolicy::ChainState chain_st;
         int chain_rows = 1;   // STRATA_SPEC_COST: the window the cost-aware rule kept in the MTP chain just drafted

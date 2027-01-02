@@ -28,6 +28,7 @@
 #include <string>
 #include <vector>
 
+#include "strata/core/layer_alias.hpp"
 #include "strata/core/vmm.hpp"
 
 namespace strata::core {
@@ -163,19 +164,40 @@ public:
 
     /// Publish a same-layer replacement after its slot copy has completed.
     void replace(int64_t layer, int32_t old_expert, int32_t new_expert) {
-        auto& old = residency_[(size_t) layer * n_expert_ + old_expert];
-        residency_[(size_t) layer * n_expert_ + new_expert] = old;
-        old = kNotResident;
+        const int32_t c = alias_.has_aliasing() ? alias_.canonical(layer) : (int32_t) layer;
+        const int32_t slot = residency_[(size_t) c * n_expert_ + old_expert];
+        if (alias_.has_aliasing()) {
+            for (const int32_t k : alias_.group(c)) {
+                residency_[(size_t) k * n_expert_ + old_expert] = kNotResident;
+                residency_[(size_t) k * n_expert_ + new_expert] = slot;
+            }
+        } else {
+            residency_[(size_t) c * n_expert_ + new_expert] = slot;
+            residency_[(size_t) c * n_expert_ + old_expert] = kNotResident;
+        }
     }
 #if defined(STRATA_HAVE_Q4S)
     /// Publish a cross-layer replacement after its slot copy has completed (used when Q4S variable-size victims
     /// must be chosen from another layer whose slot capacity >= candidate blob bytes).
     void replace_any(int64_t old_layer, int32_t old_expert, int64_t new_layer, int32_t new_expert) {
-        auto& old = residency_[(size_t) old_layer * n_expert_ + old_expert];
-        residency_[(size_t) new_layer * n_expert_ + new_expert] = old;
-        old = kNotResident;
+        const int32_t oc = alias_.has_aliasing() ? alias_.canonical(old_layer) : (int32_t) old_layer;
+        const int32_t nc = alias_.has_aliasing() ? alias_.canonical(new_layer) : (int32_t) new_layer;
+        const int32_t slot = residency_[(size_t) oc * n_expert_ + old_expert];
+        if (alias_.has_aliasing()) {
+            for (const int32_t k : alias_.group(oc)) residency_[(size_t) k * n_expert_ + old_expert] = kNotResident;
+            for (const int32_t k : alias_.group(nc)) residency_[(size_t) k * n_expert_ + new_expert] = slot;
+        } else {
+            residency_[(size_t) nc * n_expert_ + new_expert] = slot;
+            residency_[(size_t) oc * n_expert_ + old_expert] = kNotResident;
+        }
     }
 #endif
+
+    /// Configure logical-to-canonical layer weight aliasing before `open` / `open_sized`.
+    /// When active, aliased logical layers share one physical slot in `residency_` and
+    /// per-layer admission divides slots across unique physical layers.
+    void set_layer_alias(const LayerAlias& alias) { alias_req_ = alias; }
+    int64_t unique_layers() const { return alias_.has_aliasing() ? alias_.unique_layers() : n_layers_; }
 
     /// **R4.2g: GIVE EACH LAYER ITS OWN SLOTS.  ROUND 328 MEASURED WHY THE GLOBAL FORM CANNOT WORK.**
     ///
@@ -297,7 +319,9 @@ private:
     /// R4.2g.  `per_layer_` off (the default) leaves `next_free_` as the only admission counter, so the
     /// pre-existing path is untouched.
     bool per_layer_ = false;
-    std::vector<int32_t> layer_next_;   ///< [n_layers] -> that layer's next free slot
+    std::vector<int32_t> layer_next_;   ///< [unique_layers] -> that physical layer's next free slot
+    LayerAlias alias_req_;              ///< requested before open()/open_sized(); kept across close()
+    LayerAlias alias_;                  ///< active alias map sized to n_layers_
     std::vector<uint64_t> off_;         ///< plan v0.3 P6: slot offsets (slots + 1 entries) when sized
     int64_t admitted_ = 0;
     bool sealed_ = false;               ///< STRATA_EXPERT_NIBBLE: `seal` was called (no slot is written after it)

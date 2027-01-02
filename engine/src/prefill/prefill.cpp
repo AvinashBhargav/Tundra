@@ -206,6 +206,7 @@ bool ple_batch_enabled() {
 }  // namespace
 #include "strata/core/defaults_026.hpp"
 #include "strata/prefill/kernels.hpp"
+#include "strata/prefill/residual_dump.hpp"
 #include "strata/prefill/kva.hpp"   // STRATA_KVA: the optional approximate-prefill plan (research, off by default)
 
 #include <cuda_runtime.h>
@@ -5388,7 +5389,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                  "(48 layers, 512 experts); this model has %lld layers and %lld experts\n",
                          (long long) g.n_layers, (long long) g.n_expert);
     }
-    const bool kva_run = kva_why_not == nullptr;
+    const char* dump_last = std::getenv("STRATA_PREFILL_DUMP_LAYER_LAST");
+    if (dump_last && !*dump_last) dump_last = nullptr;
+    std::vector<float> dump_row;
+    const bool kva_run = kva_why_not == nullptr && !dump_last;
     const int64_t kva_split = std::min<int64_t>(std::max<int64_t>(kva.split, 1), g.n_layers);
     const int64_t kva_frontier = std::max<int64_t>(0, n - kva_suffix);
     static KvaTap kva_capture;   // process-wide: one cold read at a time, so the per-layer position is enough
@@ -5701,7 +5705,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         const bool terminal_ok = bound && bound->owner==this && bound->prune &&
             pos0==0 && n>=32768 && LB==0 && (LE==40 || LE<0) && g.n_layers==40 && g.n_qsa_layers()==10 &&
             on_chunk && !on_stage_chunk && !hand_in_ && !embd_rows && tap_layers_.empty() &&
-            !kva_run && !kva.capture && !std::getenv("STRATA_QSA_DUMP") &&
+            !kva_run && !kva.capture && !dump_last && !std::getenv("STRATA_QSA_DUMP") &&
             !std::getenv("STRATA_PREFILL_DUMP_R") && !std::getenv("STRATA_PREFILL_DUMP_R_ALL") &&
 #ifdef STRATA_WITH_LOOP
             !loop_on &&
@@ -5862,7 +5866,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 ++t;
             }
         }
-        const bool use_r16 = (m.Rb16 != nullptr) && !m.f16_io && hand_in_ == nullptr && !gr_unfused()
+        const bool use_r16 = !dump_last && (m.Rb16 != nullptr) && !m.f16_io && hand_in_ == nullptr && !gr_unfused()
 #ifdef STRATA_WITH_LOOP
                              && !loop_on
 #endif
@@ -6463,7 +6467,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         uint8_t* const xn_sf_ptr = xn_fp8_ptr + xn_fp8_sf_off;
         bool r16_live = false;
         static const int hc_upmix_check_env = [] { const char* e = std::getenv("STRATA_HC_UPMIX_CHECK"); return e ? std::atoi(e) : 0; }();
-        const bool r16_ok = pf_r16() && m.R16 != nullptr && !gr_unfused() && !m.xn16_lo && !m.lo16_lo &&
+        const bool r16_ok = !dump_last && pf_r16() && m.R16 != nullptr && !gr_unfused() && !m.xn16_lo && !m.lo16_lo &&
                             !m.mixed_bf_lo && !m.xn_f16 && !kva_approx && !kva.capture &&
                             hc_upmix_check_env <= 0 &&
                             strata::kernels::cvec().n_embd == 0
@@ -10958,6 +10962,16 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 }
                 if (steered && !cv_fused)   // --control-vector-scaled
                     strata::kernels::cvec_apply(m.R, l, T, D, nullptr, 0, nullptr, 0, false, m.cs);
+                if (dump_last && half == 1 && T > 0) {
+                    dump_row.resize((size_t) D);
+                    if (cudaMemcpyAsync(dump_row.data(), m.R + (T - 1) * D, dump_row.size() * sizeof(float),
+                                        cudaMemcpyDeviceToHost, m.cs) != cudaSuccess ||
+                        cudaStreamSynchronize(m.cs) != cudaSuccess) {
+                        err = "prefill: residual readback failed at layer " + std::to_string(l);
+                        return false;
+                    }
+                    if (!write_layer_last(dump_last, l, dump_row.data(), dump_row.size(), err)) return false;
+                }
 #ifdef STRATA_WITH_LOOP
                 if (loop_mat) {
                     if (stp.save_anchor_after) {
@@ -11569,7 +11583,8 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, bool has_img, int64_t c
         if (core::nibble::layer(l).on) { why = "STRATA_EXPERT_NIBBLE (the experts are 4-bit slots)"; return 0; }
 #endif
     // run_impl's debug hooks on the routing and the rows have no layer-major form
-    if (std::getenv("STRATA_DBG_FEAT") || std::getenv("STRATA_DBG_ROUTE_OVERRIDE") || std::getenv("STRATA_PREFILL_DUMP_R_ALL")) {
+    if (std::getenv("STRATA_DBG_FEAT") || std::getenv("STRATA_DBG_ROUTE_OVERRIDE") || std::getenv("STRATA_PREFILL_DUMP_R_ALL") ||
+        std::getenv("STRATA_PREFILL_DUMP_LAYER_LAST")) {
         why = "a routing or row debug dump";
         return 0;
     }
@@ -11959,7 +11974,7 @@ bool Prefill::suffix_batch_can_run(const std::vector<Seg>& segs, std::string* wh
     if (pf_fuse_inject_mode() != 0) return decline("STRATA_PF_FUSE_INJECT active");
 #endif
     if (std::getenv("STRATA_DBG_FEAT") || std::getenv("STRATA_DBG_ROUTE_OVERRIDE") ||
-        std::getenv("STRATA_PREFILL_DUMP_R_ALL") || std::getenv("STRATA_DBG_NAN")) {
+        std::getenv("STRATA_PREFILL_DUMP_R_ALL") || std::getenv("STRATA_PREFILL_DUMP_LAYER_LAST") || std::getenv("STRATA_DBG_NAN")) {
         return decline("debug dump hook active");
     }
     if (m.T <= 0 || m.group_cap != 0 || !m.GU || !m.H || !m.Xq || !m.Dm || !m.slot_dev || !m.src_dev ||

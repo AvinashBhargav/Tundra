@@ -188,24 +188,25 @@ void gpu_test(int ngpu, const char* ple, const char* vector_path) {
 }
 #endif
 void check_plan(Qwen4Shape shape, GdnOrder order, int tp, int ep) {
-    bool lite = shape == Qwen4Shape::Lite;
-    const int values = lite ? 32 : 48;
-    std::vector<int> heads(values), hist((32 + values) * 128 * 3), queries(lite ? 16 : 24), kv(2);
+    const bool lite_width = shape == Qwen4Shape::Lite || shape == Qwen4Shape::AgnesFlash;
+    const int expected_layers = shape == Qwen4Shape::Lite ? 40 : 48;
+    const int values = lite_width ? 32 : 48;
+    std::vector<int> heads(values), hist((32 + values) * 128 * 3), queries(lite_width ? 16 : 24), kv(2);
     auto mark = [](std::vector<int>& counts, Qwen4Range r) {
         for (int i = r.first; i < r.first + r.count; ++i) ++counts.at(i);
     };
     for (int t = 0; t < tp; ++t) {
         auto p = qwen4_tp_shard_plan(shape, tp, ep, t, 0, order);
-        check(p.layers == (lite ? 40 : 48) && p.state_stride == 128 * values, "shape");
+        check(p.layers == expected_layers && p.state_stride == 128 * values, "shape");
         int gdn = 0, full = 0;
         for (int l = 0; l < p.layers; ++l) {
             check(p.full_attention(l) == (l % 4 == 3), "layer type");
             check(p.state_ordinal(l) == (p.full_attention(l) ? full++ : gdn++), "state ordinal");
         }
-        check(gdn == (lite ? 30 : 36) && full == (lite ? 10 : 12), "state counts");
+        check(gdn == expected_layers * 3 / 4 && full == expected_layers / 4, "state counts");
         mark(queries, p.query); mark(kv, p.kv);
         for (int q = p.query.first; q < p.query.first + p.query.count; ++q)
-            check(p.kv.contains(q / (lite ? 8 : 12)), "orphaned GQA query");
+            check(p.kv.contains(q / (lite_width ? 8 : 12)), "orphaned GQA query");
         mark(hist, p.q_history); mark(hist, p.k_history);
         for (auto s : p.gdn) {
             mark(heads, s.values); mark(hist, s.conv_history);
@@ -232,12 +233,13 @@ void host() {
     check(caps.family_id == "qwen4" && caps.supports_vision && caps.supports_prompt_cache &&
           caps.supports_tools && caps.supports_thinking && caps.supports_tp && caps.supports_ep &&
           caps.supports_hybrid_parallel && caps.is_moe, "capabilities");
-    for (auto arch : {"qwen4exp", "qwen4_moe", "q4_lite", "flash_next", "qwen4exp_q4_lite"})
+    for (auto arch : {"qwen4exp", "qwen4_moe", "q4_lite", "flash_next", "qwen4exp_q4_lite", "agnes_moe", "agnes_31_flash"})
         check(adapter.probe_gguf(arch, ""), "probe");
     check(adapter.probe_gguf("", "Qwen3.8-Flash-Next-Q4.gguf"), "Flash-Next fallback");
+    check(adapter.probe_gguf("", "Agnes-3.1-Flash-FROST3.5-00001-of-00002.gguf"), "Agnes fallback");
     check(!adapter.probe_gguf("qwen35moe", "Qwen4-35B-A3B.gguf"), "architecture wins");
     check(!adapter.probe_gguf("", "Qwen3.6-35B-A3B.gguf"), "unrelated model");
-    for (auto shape : {Qwen4Shape::Lite, Qwen4Shape::FlashNext})
+    for (auto shape : {Qwen4Shape::Lite, Qwen4Shape::FlashNext, Qwen4Shape::AgnesFlash})
         for (auto order : {GdnOrder::Tiled, GdnOrder::Grouped})
             for (int tp : {1,2,4}) for (int ep : {1,2,4}) check_plan(shape, order, tp, ep);
     rejects([]{ qwen4_tp_shard_plan(Qwen4Shape::Lite, 3, 1, 0, 0); });

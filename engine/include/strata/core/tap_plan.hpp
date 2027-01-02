@@ -46,9 +46,10 @@ inline Style resolve_default(const std::string& pack_tap, const std::string& pac
     }
     std::string lower = pack_source;
     for (char& ch : lower) if (ch >= 'A' && ch <= 'Z') ch = (char) (ch - 'A' + 'a');
-    if (lower.find("qwen4") != std::string::npos || lower.find("radixark") != std::string::npos)
+    if (lower.find("qwen4") != std::string::npos || lower.find("radixark") != std::string::npos ||
+        lower.find("agnes") != std::string::npos)
         return Style::BlockInput;
-    if (n_embd == 2048 && n_layers == 40) return Style::BlockInput;
+    if (n_embd == 2048 && (n_layers == 40 || n_layers == 48)) return Style::BlockInput;
     return Style::Output;
 }
 

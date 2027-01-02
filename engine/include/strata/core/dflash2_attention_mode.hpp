@@ -8,7 +8,7 @@ namespace strata::core {
 inline constexpr bool dflash2_causal_attention(std::string_view mode, std::string_view geometry) {
     if (mode == "causal") return true;
     if (mode == "noncausal") return false;
-    return geometry == "q4_lite";
+    return geometry == "q4_lite" || geometry == "agnes_31_flash";
 }
 
 }  // namespace strata::core

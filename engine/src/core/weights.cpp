@@ -1,5 +1,6 @@
 // src/core/weights.cpp - the dense-weight loader.  See the header for the engine-vs-pack distinction.
 #include "strata/core/weights.hpp"
+#include "strata/core/layer_alias.hpp"
 #include "strata/artifact/pack_file.hpp"
 #include <vector>
 #include <cmath>
@@ -590,6 +591,26 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
     report_.read_ms = now_ms() - t_read0 - upload_ms;
     report_.upload_ms = upload_ms;
     if (cudaDeviceSynchronize() != cudaSuccess) { err = "cudaDeviceSynchronize after the load failed"; return false; }
+
+    // Optional logical-to-canonical layer aliasing (<pack>/layer_alias.txt): aliased layers share the
+    // canonical layer's device pointers inside the arena with zero extra VRAM allocation.
+    LayerAlias alias;
+    if (!LayerAlias::load_from_pack(pack_dir, 0, alias, err)) return false;
+    if (alias.has_aliasing()) {
+        std::vector<std::pair<std::string, WeightRef>> extra;
+        for (const auto& [name, ref] : table_) {
+            int64_t layer = -1;
+            std::string suffix;
+            if (!LayerAlias::parse_blk_layer(name, layer, suffix)) continue;
+            if (!alias.is_canonical(layer)) continue;
+            for (const int32_t target : alias.group(layer)) {
+                if (target == layer) continue;
+                std::string aname = "blk." + std::to_string(target) + "." + suffix;
+                if (table_.find(aname) == table_.end()) extra.emplace_back(std::move(aname), ref);
+            }
+        }
+        for (auto& [aname, aref] : extra) table_.emplace(std::move(aname), aref);
+    }
     return true;
 }
 
@@ -607,30 +628,39 @@ void WeightTable::hc_q8_names(int64_t n_layers, std::set<std::string>& out) {
 
 bool WeightTable::load_hc_q8(const std::string& pack_dir, uint64_t& bytes, std::string& err) {
     bytes = 0;
-    std::vector<WeightRef*> todo;
+    LayerAlias alias;
+    if (!LayerAlias::load_from_pack(pack_dir, 0, alias, err)) return false;
+    std::vector<std::pair<std::string, WeightRef*>> todo;
     for (auto& [name, w] : table_) {
         const bool hc = name.find(".hc_attn_down.") != std::string::npos || name.find(".hc_attn_up.") != std::string::npos ||
                         name.find(".hc_ffn_down.") != std::string::npos || name.find(".hc_ffn_up.") != std::string::npos;
         if (!hc || w.resident) continue;
+        int64_t layer = -1;
+        std::string suffix;
+        if (alias.has_aliasing() && LayerAlias::parse_blk_layer(name, layer, suffix) && !alias.is_canonical(layer))
+            continue;
         // the pack holds BF16 either promoted to f32 (4 B/elem) or as it is in the GGUF (a native pack, 2 B/elem)
         if (w.kind != WeightKind::Bf16InF32 || w.ne0 % 32 != 0 ||
             (w.src_bytes != (uint64_t) w.elements * 4 && w.src_bytes != (uint64_t) w.elements * 2)) {
             err = "STRATA_HC_REQ8: " + name + " is not a BF16 tensor of whole 32-value blocks";
             return false;
         }
-        todo.push_back(&w);
+        todo.emplace_back(name, &w);
     }
     if (todo.empty()) return true;
     auto al = [](uint64_t b) { return (b + 255) & ~(uint64_t) 255; };
     uint64_t total = 0;
-    for (const WeightRef* w : todo) total += al((uint64_t) w->elements) + al((uint64_t) w->elements / 32 * 4);
+    for (const auto& [name, w] : todo) {
+        (void) name;
+        total += al((uint64_t) w->elements) + al((uint64_t) w->elements / 32 * 4);
+    }
     uint8_t* dev = nullptr;
     if (cudaMalloc((void**) &dev, total) != cudaSuccess) { err = "STRATA_HC_REQ8: cudaMalloc failed"; return false; }
     std::vector<float> src;
     std::vector<int8_t> q;
     std::vector<float> sc;
     uint64_t at = 0;
-    for (WeightRef* w : todo) {
+    for (auto& [name, w] : todo) {
         const char* fn = file_name(w->file_id);
         const std::string path = pack_dir + "/" + (fn ? fn : "?");
         const auto f = strata::PackFile::open(path, err);
@@ -672,6 +702,20 @@ bool WeightTable::load_hc_q8(const std::string& pack_dir, uint64_t& bytes, std::
         w->q8_scale = scales;
         w->resident = true;
         w->bytes = q.size() + sc.size() * 4;
+        int64_t layer = -1;
+        std::string suffix;
+        if (alias.has_aliasing() && LayerAlias::parse_blk_layer(name, layer, suffix)) {
+            for (const int32_t target : alias.group(layer)) {
+                if (target == layer) continue;
+                auto it = table_.find("blk." + std::to_string(target) + "." + suffix);
+                if (it != table_.end()) {
+                    it->second.data = codes;
+                    it->second.q8_scale = scales;
+                    it->second.resident = true;
+                    it->second.bytes = w->bytes;
+                }
+            }
+        }
     }
     bytes = total;
     return true;

@@ -400,7 +400,10 @@ def _peek_cvec_gguf(path: str) -> tuple[str, str]:
         return "", ""
 
 
-_QWEN4_LORA_ARCHS = frozenset({"qwen4exp", "qwen4exp_q4_lite", "qwen4_moe", "qwen4moe", "q4_lite", "flash_next"})
+_QWEN4_LORA_ARCHS = frozenset({
+    "qwen4exp", "qwen4exp_q4_lite", "qwen4exp_agnes_31_flash", "agnes_31_flash", "agnes_moe",
+    "qwen4_moe", "qwen4moe", "q4_lite", "flash_next",
+})
 
 
 def _is_confirmed_qwen4_lora_profile(args: _Args, cfg: dict) -> bool:

@@ -235,7 +235,8 @@ function(_tundra_unclaimed_tests)
     endif()
     set(owner adapters)
     foreach(pair "core_cli_test=core" "plugin_registry_test=plugins" "parallel_engine_test=parallel"
-                 "tiered_experts_test=experts" "gpu_plugins_test=gpu_plugins")
+                 "tiered_experts_test=experts" "gpu_plugins_test=gpu_plugins"
+                 "agnes_parity_test=adapter_qwen4")
       if(pair MATCHES "^${name}=(.+)$")
         set(owner "${CMAKE_MATCH_1}")
       endif()

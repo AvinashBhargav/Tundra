@@ -709,6 +709,7 @@ struct ExpertDispatch {
     /// of staging - a swap with no RAM read of its own.  `res_mut` is `host_res`, written here (and listed in
     /// `res_dirty_idx`); `in_flight`: experts the adaptive tier is copying in.
     int fetch_admit = 0;
+    const LayerAlias* fetch_alias = nullptr;   ///< Non-owning, set for tied weight layers.
     float fetch_min = 1.0f, fetch_margin = 0.5f;
     int32_t* res_mut = nullptr;
     std::vector<uint8_t> in_flight;

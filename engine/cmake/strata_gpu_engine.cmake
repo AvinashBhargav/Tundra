@@ -114,7 +114,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/ngram.cpp
                           src/ngram/ple_reader.cpp
                           src/platform/direct_file.cpp)
-  if(STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906 AND STRATA_GEOMETRY STREQUAL "q4_lite")
+  if(STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906 AND (STRATA_GEOMETRY STREQUAL "q4_lite" OR STRATA_GEOMETRY STREQUAL "agnes_31_flash"))
     target_sources(strata_kernels PRIVATE src/kernels/cuda/route_plan_wide.cu)
     set_target_properties(strata_kernels PROPERTIES STRATA_HAS_ROUTE_PLAN_WIDE ON)
   endif()
@@ -154,7 +154,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     endif()
   endif()
   target_link_libraries(strata_kernels PUBLIC strata_core strata_artifact)
-  if(STRATA_ENABLE_CUDA AND (STRATA_GEOMETRY STREQUAL "q4_lite" OR STRATA_GEOMETRY STREQUAL "flash_next") AND NOT STRATA_GEOMETRY_FILE)
+  if(STRATA_ENABLE_CUDA AND (STRATA_GEOMETRY STREQUAL "q4_lite" OR STRATA_GEOMETRY STREQUAL "flash_next" OR STRATA_GEOMETRY STREQUAL "agnes_31_flash") AND NOT STRATA_GEOMETRY_FILE)
     set(STRATA_HAVE_HC_BIGBLK ON)
     target_sources(strata_kernels PRIVATE ../downstream/pr_harvest/hc_q8_bigblk.cu)
     set_property(SOURCE ../downstream/pr_harvest/hc_q8_bigblk.cu src/q4_lite/frost_tp.cu

@@ -54,7 +54,10 @@ struct Dims {
 const Dims kQwen36 = {41, 2048, 16, 2, 256, 256, 8, 512, 512, 4, 128, 16, 32, 4096, 4, 1, 0, 0, 0, 0};
 const Dims kFlashNext = {48, 2560, 24, 2, 256, 512, 10, 640, 640, 4, 128, 16, 48, 6144, 4, 0, 4, 320, 4, 128};
 const Dims kQ4Lite = {40, 2048, 16, 2, 256, 256, 8, 512, 512, 4, 128, 16, 32, 4096, 4, 0, 4, 256, 4, 128};
-const Dims& kTarget = std::string_view(strata::core::kGeometryName) == "q4_lite" ? kQ4Lite : kFlashNext;
+const Dims kAgnes31Flash = {48, 2048, 16, 2, 256, 256, 8, 512, 512, 4, 128, 16, 32, 4096, 4, 0, 4, 256, 4, 128};
+const Dims& kTarget = std::string_view(strata::core::kGeometryName) == "q4_lite" ? kQ4Lite
+                    : std::string_view(strata::core::kGeometryName) == "agnes_31_flash" ? kAgnes31Flash
+                    : kFlashNext;
 // tiny models of each family for the layout checks (every tensor F32, a few KB)
 const Dims kTiny36 = {5, 64, 2, 1, 16, 4, 2, 32, 32, 4, 8, 2, 4, 32, 4, 1, 0, 0, 0, 0};
 const Dims kTinyFlash = {8, 64, 2, 1, 16, 4, 2, 32, 32, 4, 8, 2, 4, 32, 4, 0, 2, 8, 2, 8};

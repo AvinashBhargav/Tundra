@@ -141,7 +141,7 @@ macro(strata_cuda_pf_own)
     target_link_libraries(strata_kernels PUBLIC strata_pf_fp4)
     add_library(strata_pf_own STATIC src/prefill/moe_fused.cu src/prefill/moe_fused_iq.cu src/prefill/moe_helpers.cu
                 src/prefill/moe_fused_iq_q36.cu src/prefill/mmq_absent.cpp)
-    if(STRATA_GEOMETRY MATCHES "^(q4_lite|flash_next)$" AND NOT STRATA_ENABLE_HIP AND NOT STRATA_HIP_GFX906)
+    if(STRATA_GEOMETRY MATCHES "^(q4_lite|flash_next|agnes_31_flash)$" AND NOT STRATA_ENABLE_HIP AND NOT STRATA_HIP_GFX906)
       target_sources(strata_pf_own PRIVATE src/prefill/w4a8.cu)
       target_compile_definitions(strata_prefill PRIVATE TUNDRA_W4A8_CUDA=1)
     endif()

@@ -31,7 +31,7 @@ if(TARGET tundra_core)
     target_compile_definitions(tundra_adapter_qwen4 PRIVATE TUNDRA_QWEN4_REGISTRY)
     # Both GGUF geometries share the original generate.cpp, not q36_main.
     # Only wrap its host entry when the modular build and its parser exist.
-    if(TARGET strata AND TUNDRA_MODULAR_CUDA AND STRATA_GEOMETRY MATCHES "^(q4_lite|flash_next)$")
+    if(TARGET strata AND TUNDRA_MODULAR_CUDA AND STRATA_GEOMETRY MATCHES "^(q4_lite|flash_next|agnes_31_flash)$")
       set_property(SOURCE "${qwen4_engine}/src/program/generate.cpp" TARGET_DIRECTORY strata
                    APPEND PROPERTY COMPILE_DEFINITIONS main=tundra_qwen4_native_main)
       target_sources(strata PRIVATE "${qwen4_engine}/src/q4lite/q4_modular_entry.cpp")
@@ -41,7 +41,7 @@ if(TARGET tundra_core)
 endif()
 if(COMMAND tundra_modular_test AND TUNDRA_MODULAR_TESTS)
   tundra_modular_test(adapter_qwen4_test SOURCES adapter_qwen4_test.cpp LIBS tundra_adapter_qwen4)
-  if(TUNDRA_MODULAR_CUDA AND TARGET strata_kernels AND STRATA_GEOMETRY MATCHES "^(q4_lite|flash_next)$")
+  if(TUNDRA_MODULAR_CUDA AND TARGET strata_kernels AND STRATA_GEOMETRY MATCHES "^(q4_lite|flash_next|agnes_31_flash)$")
     tundra_modular_test(kv_type_test SOURCES "${qwen4_engine}/tests/core/kv_type_test.cpp")
     tundra_modular_test(kv_paged_codec_test GPU SOURCES "${qwen4_engine}/tests/core/kv_paged_codec_test.cpp"
                         LIBS strata_kernels CUDA::cudart)
@@ -56,7 +56,7 @@ else()
 endif()
 
 set(_qwen4_frost_cuda_ready OFF)
-if(TUNDRA_MODULAR_CUDA AND STRATA_GEOMETRY STREQUAL "q4_lite"
+if(TUNDRA_MODULAR_CUDA AND STRATA_GEOMETRY MATCHES "^(q4_lite|agnes_31_flash)$"
     AND TARGET strata_kernels_cpu AND TARGET strata_kernels AND TARGET strata_pf_own)
   get_target_property(_strata_has_rpw strata_kernels STRATA_HAS_ROUTE_PLAN_WIDE)
   if(_strata_has_rpw)
@@ -91,7 +91,8 @@ endif()
 
 if(COMMAND tundra_modular_test AND TUNDRA_MODULAR_TESTS)
   tundra_modular_test(frost_host_test SOURCES frost_host_test.cpp LIBS tundra_adapter_qwen4)
-  if(TUNDRA_MODULAR_CUDA AND STRATA_GEOMETRY STREQUAL "q4_lite")
+  tundra_modular_test(agnes_parity_test SOURCES agnes_parity_test.cpp LIBS tundra_adapter_qwen4)
+  if(TUNDRA_MODULAR_CUDA AND STRATA_GEOMETRY MATCHES "^(q4_lite|agnes_31_flash)$")
     tundra_modular_test(frost_shard_test SOURCES frost_shard_test.cpp LIBS tundra_adapter_qwen4 tundra_parallel)
     tundra_modular_test(frost_gpu_test GPU SOURCES frost_gpu_test.cu LIBS CUDA::cudart)
     tundra_modular_test(frost_vocab_test GPU SOURCES frost_vocab_test.cu LIBS CUDA::cudart)

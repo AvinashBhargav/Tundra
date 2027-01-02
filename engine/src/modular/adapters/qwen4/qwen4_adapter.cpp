@@ -36,7 +36,9 @@ std::string lower(std::string_view s) {
 
 bool supported(std::string_view arch) {
     return arch == "qwen4exp" || arch == "qwen4_moe" || arch == "qwen4moe" ||
-           arch == "qwen4exp_q4_lite" || arch == "q4_lite" || arch == "flash_next";
+           arch == "qwen4exp_q4_lite" || arch == "q4_lite" || arch == "flash_next" ||
+           arch == "agnes_moe" || arch == "agnes_31_flash" || arch == "agnes-3.1-flash" ||
+           arch == "qwen4exp_agnes_31_flash";
 }
 
 std::string pack_source(const fs::path& path) {
@@ -97,19 +99,39 @@ bool flash(std::string_view name) {
     return name.find("qwen3.8-flash-next") != name.npos || name.find("flash_next") != name.npos;
 }
 
+bool agnes(std::string_view name) {
+    return name.find("agnes-3.1-flash") != name.npos || name.find("agnes_31_flash") != name.npos ||
+           name.find("agnes_moe") != name.npos;
+}
+
 Qwen4Shape shape_of(const fs::path& path) {
     if (lower(path.extension().string()) == ".gguf" && fs::is_regular_file(path)) {
         strata::GgufFile file(path.string());
         auto arch = file.get("general.architecture");
-        if (!arch || !supported(arch->s)) throw std::invalid_argument("not a Qwen4 GGUF");
-        if (auto width = file.get(arch->s + ".embedding_length")) {
-            if (width->u == 2048) return Qwen4Shape::Lite;
-            if (width->u == 2560) return Qwen4Shape::FlashNext;
-            throw std::invalid_argument("unsupported Qwen4 embedding width");
+        if (!arch || !supported(lower(arch->s))) throw std::invalid_argument("not a Qwen4/Agnes GGUF");
+        const auto get_u = [&](std::string_view suffix) -> uint64_t {
+            if (auto v = file.get(arch->s + "." + std::string(suffix)); v && v->is_num()) return v->u;
+            if (auto v = file.get("qwen4exp." + std::string(suffix)); v && v->is_num()) return v->u;
+            return 0;
+        };
+        const uint64_t width = get_u("embedding_length");
+        const uint64_t blocks = get_u("block_count");
+        const uint64_t mtp = get_u("nextn_predict_layers");
+        const uint64_t trunk = blocks > mtp ? blocks - mtp : blocks;
+        if (width == 2048) {
+            if (trunk == 48 || agnes(lower(arch->s))) return Qwen4Shape::AgnesFlash;
+            if (auto gname = file.get("general.name"); gname && agnes(lower(gname->s)) && trunk != 40)
+                return Qwen4Shape::AgnesFlash;
+            return Qwen4Shape::Lite;
         }
-        if (arch->s == "flash_next") return Qwen4Shape::FlashNext;
+        if (width == 2560) return Qwen4Shape::FlashNext;
+        if (width != 0) throw std::invalid_argument("unsupported Qwen4/Agnes embedding width");
+        if (lower(arch->s) == "flash_next") return Qwen4Shape::FlashNext;
+        if (agnes(lower(arch->s))) return Qwen4Shape::AgnesFlash;
     }
-    return flash(model_name(path)) ? Qwen4Shape::FlashNext : Qwen4Shape::Lite;
+    const auto name = model_name(path);
+    if (agnes(name)) return Qwen4Shape::AgnesFlash;
+    return flash(name) ? Qwen4Shape::FlashNext : Qwen4Shape::Lite;
 }
 
 // Resolve only known sidecars in this model tree. Do not scan unrelated
@@ -154,10 +176,10 @@ bool Qwen4Adapter::probe_gguf(std::string_view arch, std::string_view path) cons
         if (lower(file.extension().string()) == ".gguf" && fs::is_regular_file(file)) {
             strata::GgufFile gguf(file.string());
             auto a = gguf.get("general.architecture");
-            return a && supported(a->s);
+            return a && supported(lower(a->s));
         }
         auto name = model_name(file);
-        return flash(name) || name.find("qwen4-35b-a3b") != name.npos ||
+        return flash(name) || agnes(name) || name.find("qwen4-35b-a3b") != name.npos ||
                name.find("q4_lite") != name.npos || name.find("qwen4_moe") != name.npos;
     } catch (const std::exception&) {
         return false;
@@ -174,15 +196,15 @@ Qwen4Plan qwen4_plan(const core::ExecutionConfig& input) {
     if (tp < 1 || ep < 1) throw std::invalid_argument("Qwen4: invalid degree");
     for (int e = 0; e < ep; ++e) for (int t = 0; t < tp; ++t)
         p.shards.push_back(qwen4_tp_shard_plan(p.shape, tp, ep, t, e, order));
-    const bool lite = p.shape == Qwen4Shape::Lite;
+    const bool lite_width = p.shape == Qwen4Shape::Lite || p.shape == Qwen4Shape::AgnesFlash;
     if (c.defaults.vision && c.vision_path.empty())
         c.vision_path = sidecar(model, {"vision/mmproj-F16.gguf", "mmproj-BF16.gguf", "mmproj-F16.gguf"});
     if (c.specdec_kind == Kind::Auto || c.specdec_kind == Kind::DFlash2) {
         if (c.drafter_path.empty()) {
-            auto pack = lite ? sidecar(model, {"DFlash2/dflash2-q4_0-sel4.pack", "DFlash2/dflash2-q4_0.pack",
-                                               "DFlash2/dflash2-q8-sel4.pack", "DFlash2/dflash2-q8.pack"})
-                             : sidecar(model, {"dflash2/qwen3.8-flash-next-dflash2.q4_0-selq4.pack",
-                                               "dflash2/qwen3.8-flash-next-dflash2.q4_0.pack"});
+            auto pack = lite_width ? sidecar(model, {"DFlash2/dflash2-q4_0-sel4.pack", "DFlash2/dflash2-q4_0.pack",
+                                                     "DFlash2/dflash2-q8-sel4.pack", "DFlash2/dflash2-q8.pack"})
+                                   : sidecar(model, {"dflash2/qwen3.8-flash-next-dflash2.q4_0-selq4.pack",
+                                                     "dflash2/qwen3.8-flash-next-dflash2.q4_0.pack"});
             if (!pack.empty() && matches_pack(pack, p.shards.front().hidden)) c.drafter_path = pack;
         }
         if (!c.drafter_path.empty()) {
@@ -192,7 +214,7 @@ Qwen4Plan qwen4_plan(const core::ExecutionConfig& input) {
         } else if (c.specdec_kind == Kind::DFlash2) {
             throw std::invalid_argument("Qwen4: DFlash2 needs a matching drafter");
         } else {
-            c.specdec_kind = sidecar(model, {"MTP/rt-q4_0/dense.bin", "mtp/rt/dense.bin"}).empty()
+            c.specdec_kind = sidecar(model, {"MTP/rt-q4_0/dense.bin", "MTP/rt-q8_0/dense.bin", "mtp/rt/dense.bin"}).empty()
                 ? Kind::Off : Kind::MTP;
         }
     }
@@ -246,9 +268,10 @@ std::vector<std::string> qwen4_native_args(const Qwen4Plan& p, std::vector<std::
     if (!c.device_ids.empty()) put("--gpu", std::to_string(c.device_ids.front()));
     if (!has("--expert-profile")) {
         auto profile = c.expert_profile_path;
-        if (profile.empty() && !has("--expert-profile-save")) profile = p.shape == Qwen4Shape::Lite
-            ? sidecar(model, {"expert-profile-40x256.bin"})
-            : sidecar(model, {"expert-profile-48x512.bin"});
+        if (profile.empty() && !has("--expert-profile-save")) profile =
+            p.shape == Qwen4Shape::Lite ? sidecar(model, {"expert-profile-40x256.bin"}) :
+            p.shape == Qwen4Shape::AgnesFlash ? sidecar(model, {"expert-profile-48x256.bin"}) :
+            sidecar(model, {"expert-profile-48x512.bin"});
         put("--expert-profile", profile);
     }
     put("--loop-adapter", c.looped_adapter_path);
@@ -263,10 +286,10 @@ std::vector<std::string> qwen4_native_args(const Qwen4Plan& p, std::vector<std::
         if (c.specdec_kind == Kind::DFlash2) {
             put("--draft", "dflash2");
             put("--draft-model", c.drafter_path);
-            if (p.shape == Qwen4Shape::Lite) put("--draft-tap", "block-input");
+            if (p.shape == Qwen4Shape::Lite || p.shape == Qwen4Shape::AgnesFlash) put("--draft-tap", "block-input");
             put("--mtp-draft-vocab", p.draft_vocab);
         } else if (c.specdec_kind == Kind::MTP) {
-            auto dense = sidecar(c.model_path, {"MTP/rt-q4_0/dense.bin", "mtp/rt/dense.bin"});
+            auto dense = sidecar(c.model_path, {"MTP/rt-q4_0/dense.bin", "MTP/rt-q8_0/dense.bin", "mtp/rt/dense.bin"});
             put("--mtp", c.drafter_path.empty() ? fs::path(dense).parent_path().string() : c.drafter_path);
             if (!has("--mtp")) throw std::invalid_argument("Qwen4: MTP needs a runtime pack");
             put("--draft", "mtp");
@@ -550,7 +573,9 @@ bool qwen4_translate_entry_args(std::span<const std::string_view> raw_args,
         if (c.ep_degree == 2) {
             const auto budget = value("--expert-cache");
             if (!has("--expert-cache")) {
-                a.insert(a.end(), {"--expert-cache", "5120", "--expert-cache-device1", "5120"});
+                const auto shape = shape_of(c.model_path);
+                const std::string half = std::to_string(shape == Qwen4Shape::Lite ? 5120 : 6144);
+                a.insert(a.end(), {"--expert-cache", half, "--expert-cache-device1", half});
             } else if (budget == "auto") {
                 a.insert(a.end(), {"--expert-cache-device1", "auto"});
             } else {

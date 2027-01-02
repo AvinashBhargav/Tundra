@@ -15,7 +15,7 @@ namespace tundra::plugins { class ISpecDrafterPlugin; }
 namespace tundra::adapters {
 class Qwen4GpuRank;
 
-enum class Qwen4Shape { Lite, FlashNext };
+enum class Qwen4Shape { Lite, FlashNext, AgnesFlash };
 enum class GdnOrder { Tiled, Grouped };
 
 struct Qwen4Range {

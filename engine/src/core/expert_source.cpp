@@ -1,5 +1,6 @@
 // src/core/expert_source.cpp - the adapter.  See the header for the three clauses of the contract.
 #include "strata/core/expert_source.hpp"
+#include "strata/core/layer_alias.hpp"
 #ifdef TUNDRA_WITH_LORA
 #include "tundra/gpu_plugins/lora_gpu.hpp"
 #endif
@@ -5774,6 +5775,9 @@ bool q4s_layout() {
 }  // namespace
 
 bool ExpertDispatch::fetch_can(int64_t layer) const {
+    // Inline admission patches one row. A later visit in this window would
+    // otherwise see the victim's old slot after it was filled with new weights.
+    if (fetch_alias && !fetch_alias->can_admit_during_visit(layer)) return false;
     // (not for a Q4S layout: its cache slots are sized per expert, while the admission copies the layer's largest blob into the victim slot)
     return fetch_admit > 0 && res_mut != nullptr && !usage.empty() && plan != nullptr &&
            (plan->pcie_mode == 2 || plan->pcie_mode == 0) &&
@@ -6999,15 +7003,29 @@ bool check_experts_gguf(const std::string& gguf, const strata::kernels::cpu::Exp
 #endif
         }
         std::map<std::string, std::unique_ptr<strata::GgufFile>> files;
+        auto& head_file = files[gguf];
+        head_file = std::make_unique<strata::GgufFile>(gguf);
+        strata::core::LayerAlias alias = strata::core::LayerAlias::identity(lay.n_layers);
+        if (const auto* mv = head_file->get("qwen4exp.layer_weight_map"); mv != nullptr) {
+            if (mv->type != strata::MetaType::ARRAY || mv->items.empty() || mv->items.size() != mv->count) {
+                err = "malformed qwen4exp.layer_weight_map metadata in " + gguf;
+                return false;
+            }
+            std::vector<int32_t> map;
+            map.reserve(mv->items.size());
+            for (const auto& it : mv->items) map.push_back((int32_t) it.u);
+            if (!strata::core::LayerAlias::from_map(map, lay.n_layers, alias, err)) return false;
+        }
         for (int64_t l = 0; l < lay.n_layers; ++l) {
             const auto& fm = lay.fmt[(size_t) l];
             const uint64_t blob = lay.bytes[(size_t) l];
             const uint64_t per[3] = {fm.up_off, fm.down_off - fm.up_off, blob - fm.down_off};
+            const int64_t cl = alias.canonical(l);
             for (int r = 0; r < 3; ++r) {
                 const std::string path = expert_gguf_file(gguf, lay, l, r);
                 auto& f = files[path];
                 if (!f) f = std::make_unique<strata::GgufFile>(path);
-                const std::string name = "blk." + std::to_string(l) + ".ffn_" + roles[r] + "_exps.weight";
+                const std::string name = "blk." + std::to_string(cl) + ".ffn_" + roles[r] + "_exps.weight";
                 const strata::TensorInfo* t = f->find(name);
                 const uint64_t want_type = (uint64_t) (r == 0 ? fm.gu_type
                                                               : (r == 1 ? strata::kernels::cpu::native_up_type(fm) : fm.d_type));
