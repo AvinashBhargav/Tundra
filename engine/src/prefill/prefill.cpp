@@ -12007,7 +12007,7 @@ bool Prefill::suffix_batch_can_run(const std::vector<Seg>& segs, std::string* wh
 }
 
 bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err, const float** packed_out, bool canonical,
-                               const PackedFrost* frost) {
+                               const PackedFrost* frost) try {
 #ifndef STRATA_RTX30_CUDA
     (void) frost;
 #endif
@@ -12107,6 +12107,10 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err, c
     auto run_hc_read = [&](int64_t l, int half, const core::LayerView& v, const float* R_s, int64_t T_s,
                            float* mixed_out, uint16_t* mixed_h_out, uint16_t* mixed_bf_out,
                            uint16_t* mixed_bf_lo_out, float* inj_out) -> bool {
+#ifdef STRATA_RTX30_CUDA
+        // Reusing the HC buffers changes their contents without changing the cache key.
+        if (mixed) m.gemm.invalidate_x_cache();
+#endif
         const char* pre = half == 0 ? "hc_attn_" : "hc_ffn_";
         const std::string sn = std::string(pre) + "norm.weight", sd = std::string(pre) + "down.weight",
                           su = std::string(pre) + "up.weight", si = std::string(pre) + "inject.weight";
@@ -12162,6 +12166,9 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err, c
             if (gr_unfused()) gr_mix(m.xn, m.gated, mixed_out, mixed_bf_out, T_s, cs, mixed_h_out, mixed_bf_lo_out);
             else gr_mix_r(R_s, m.grs, (const float*) wn->data, m.gated, mixed_out, mixed_bf_out, T_s, cs, mixed_h_out, mixed_bf_lo_out);
         }
+#ifdef STRATA_RTX30_CUDA
+        if (mixed) m.gemm.invalidate_x_cache();
+#endif
         if (wd_q8.data) {
             core::NativeDense::hc_bf16_release(cs, 0, 0);
             core::NativeDense::hc_bf16_release(cs, 1, 0);
@@ -12869,6 +12876,9 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err, c
     }
     return true;
 #endif
+} catch (const std::exception& ex) {
+    err = std::string("prefill (suffix batch): ") + ex.what();
+    return false;
 }
 
 bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<LmSub>* given_super, std::string& err) {
