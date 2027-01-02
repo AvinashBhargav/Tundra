@@ -19240,10 +19240,13 @@ int main(int argc, char** argv) {
             if (!ver.gather_taps(df2.landing(), df2.device(), 0, rows, 0, df2.stream(), e)) return nullptr;
             return df2.landing();
         };
+        int slot_nd = 0;
         if (batch_df2 && use_df2) {   // the slot drafters bind to the solo drafter's head and embedding and capture their graphs on their own landing
             const int df2_maxx_env = [] { const char* e = std::getenv("STRATA_BATCH_DF2_MAXX"); return e != nullptr && e[0] != '\0' ? std::max(1, std::atoi(e)) : 99; }();
-            const int slot_nd = std::max(1, std::min((o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec) - 1,
-                                                       adaptive_df2 ? std::min(4, df2_maxx_env) : df2_maxx_env));
+            // Capture the full single-writer depth. The concurrent budget is
+            // applied when staging rows. A short graph zero-fills its tail.
+            slot_nd = std::clamp((o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec) - 1, 1,
+                                 std::min(df2_maxx_env, (int) strata::core::Dflash2Drafter::kDrafts));
             for (size_t b = 0; b < slot_df2.size(); ++b) {
                 auto& d = *slot_df2[b];
                 if (!d.clone_bind(df2, err)) { std::fprintf(stderr, "strata serve: STRATA_BATCH_DF2: slot %zu: %s\n", b, err.c_str()); return 1; }
@@ -23608,7 +23611,7 @@ int main(int argc, char** argv) {
             bool draft_ready = false;
             bool df2_skipped = false;      ///< STRATA_DF2_MAX_ACTIVE_SLOTS / STRATA_DF2_BATCH_AUTO: skipped DF2 taps while active > threshold
             std::array<float, strata::kernels::kVerifyMaxT> dprob{};   ///< DFlash2 slot drafts: the selector's probability of each draft
-            int n_drafts = 1;              ///< STRATA_PIPED_MTP: how many of `draft` its next window checks
+            int n_drafts = 1;              ///< MTP or DFlash2 proposals available in the current slot buffer
             // STRATA_PIPED_LOOKUP: the lookup's proposal at position lk_at (asked once a position: lk_n tokens behind a
             // match of lk_m), and the drafts its window in flight carries (w_n of them; w_lk: the lookup's, else the
             // draft layer's)
@@ -23855,7 +23858,7 @@ int main(int argc, char** argv) {
             }
             return best - 1;
         };
-        // DFlash2 always produces all kDrafts=7 tokens in q.draft[]; ceil-snapping confident rows (extra >= 1) to {4, 8}
+        // Within the available drafts, rounding confident windows up to four or eight rows
         // preserves the tiny canonical graph count without dropping keep_n=1..2 to 0 (which caused defer/catch-up stalls)
         // or truncating keep_n=4..6 down to 3.
         auto snap_df2_extra = [&](int extra, int max_extra) -> int {
@@ -25325,8 +25328,11 @@ int main(int argc, char** argv) {
                     const int b = act_ids[k];
                     const auto& q = bs[b];
                     const int cap = channels ? std::max(0, channels->slots[b].extra_rows(df2_cap)) : df2_cap;
+                    // A fused result produced before a peer retired may be
+                    // shorter than this window's new single-writer budget.
+                    const int available = q.draft_ready ? q.n_drafts : (int) strata::core::Dflash2Drafter::kDrafts;
                     return q.df2_skipped ? 0 : strata::program::batch_groups::df2_extra_rows(
-                        spare, nact, k, (int) strata::core::Dflash2Drafter::kDrafts, configured,
+                        spare, nact, k, available, configured,
                         strata::core::slot_cap(q.max_new, q.hold) - q.produced - 1,
                         (int64_t) o.max_context - q.p - 2, cap);
                 };
@@ -25422,6 +25428,7 @@ int main(int argc, char** argv) {
                     }
                     d.clear_deferred();
                     for (int j = 0; j < strata::core::Dflash2Drafter::kDrafts && j < (int) q.draft.size(); ++j) { q.draft[(size_t) j] = dd[j]; q.dprob[(size_t) j] = pp[j]; }
+                    q.n_drafts = slot_nd;
                     q.draft_ready = true;
                     if (df2_conf > 0.0) {
                         double chain = 1.0;
@@ -26601,6 +26608,7 @@ int main(int argc, char** argv) {
                                 sl.draft[(size_t) j] = dd_all[i][(size_t) j];
                                 sl.dprob[(size_t) j] = pp_all[i][(size_t) j];
                             }
+                            sl.n_drafts = std::min(slot_nd, df2_cap);
                             sl.draft_ready = true;
                         }
                         ran_fused = true;
@@ -26634,6 +26642,7 @@ int main(int argc, char** argv) {
                     return false;
                 }
                 for (int j = 0; j < strata::core::Dflash2Drafter::kDrafts && j < (int) sl.draft.size(); ++j) { sl.draft[(size_t) j] = dd[j]; sl.dprob[(size_t) j] = pp[j]; }
+                sl.n_drafts = slot_nd;
                 sl.draft_ready = true;
             }
 #endif
@@ -38469,6 +38478,7 @@ int main(int argc, char** argv) {
                                 return 1;
                             }
                             for (int j = 0; j < strata::core::Dflash2Drafter::kDrafts && j < (int) sl.draft.size(); ++j) { sl.draft[(size_t) j] = dd[j]; sl.dprob[(size_t) j] = pp[j]; }
+                            sl.n_drafts = slot_nd;
                             sl.draft_ready = true;
                             sl.df2_skipped = false;
                         }
