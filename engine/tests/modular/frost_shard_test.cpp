@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "qwen4_adapter.hpp"
 #include "../../src/q4_lite/frost_parallel.hpp"
+#include "../../src/q4_lite/frost_recurrent.hpp"
 #include "tundra/parallel/shard_plan.hpp"
 #include <algorithm>
 #include <array>
@@ -26,6 +27,17 @@ int main() {
     require(prompt_rows(16384,false,false)==2048);
     require(prompt_rows(24000,true,false)==2048);
     require(prompt_rows(14000,false,true)==4096);
+    require(prompt_rows(24000,true,true)==2048);
+    require(prompt_rows(24000,false,true)==8192);
+    using tundra::frost::prompt_scratch;
+    require(prompt_scratch(2048,true)==(192ull<<20));
+    require(prompt_scratch(4096,true)<=(192ull<<20));
+    for (int rows : {2049,4096,8191,8192}) {
+        const auto bytes=prompt_scratch(rows,true);
+        require(bytes>=uint64_t(rows)*46080);
+        require(bytes>=uint64_t(rows)*37504+(40ull<<20));
+        require(bytes<prompt_scratch(rows,false));
+    }
     for (int degree : {1,2,4}) {
         for (int rank=0;rank<degree;++rank) {
             size_t total=0;
