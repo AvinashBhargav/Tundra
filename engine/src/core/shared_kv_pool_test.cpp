@@ -147,16 +147,47 @@ int main() {
     check(budget.cells(8192, 8, 100 + 47360 * 4100, 0) == 16400, "physical pool honors free bytes");
     check(budget.cells(8192, 8, 10, 0) == 8192, "low VRAM does not wrap");
     check(budget.cells(8192, 8, 10, 16384) == 16384, "manual cell count wins");
-    check(defer_kv_admission(100, 92, 1, 96, 1), "stop new requests at 92 percent");
-    check(defer_kv_admission(100, 12, 1, 96, 5), "protect already admitted growth");
-    check(!defer_kv_admission(100, 96, 0, 0, 100), "idle cache cannot block the only writer");
+    using Pressure = SharedKvPressure;
+    auto pinned = [](int64_t) { return false; };
+    check(Pressure::defer_kv_admission(100, 8, 1, 1, pinned), "stop new requests at 92 percent");
+    check(Pressure::defer_kv_admission(100, 4, 1, 5, pinned), "protect already admitted growth");
+    check(!Pressure::defer_kv_admission(100, 4, 0, 100, pinned), "idle cache cannot block the only writer");
+    {
+        int64_t free = 6, idle = 94;
+        int admitted = 0;
+        auto reclaim = [&](int64_t target) {
+            if (idle >= 20) { idle -= 20; free += 20; }
+            return free >= target;
+        };
+        for (; admitted < 4; ++admitted) {
+            if (Pressure::defer_kv_admission(100, free, admitted, 5, reclaim)) break;
+            free -= 4;
+        }
+        check(admitted == 4 && idle == 74, "reclaim a warm idle slot above the watermark for four concurrent prompts");
+    }
+    for (auto page : {4, 16}) for (auto ctx : {32768, 262144}) for (auto batch : {4, 8}) {
+        const Pressure live{ctx, page, false}, strict{ctx, page, true};
+        const int64_t total = ctx / page, n = 2048;
+        int admitted = 0;
+        for (; admitted < batch; ++admitted) {
+            auto free = total - admitted * live.pages(n);
+            auto need = admitted * live.growth(n, ctx - n) + live.incoming(n, ctx - n, 0, false);
+            if (live.defer_kv_admission(total, free, admitted, need, pinned)) break;
+        }
+        check(admitted == batch && strict.incoming(n, ctx - n, 0, false) == total,
+              "omitted output limit admits a full batch unless strict reservation is selected");
+        const auto held = live.pages(n);
+        const auto need = live.incoming(n + 1, ctx - n - 1, held, false);
+        check(need == live.pages(17) && live.incoming(n + 1, 1, held, false) == 1,
+              "a prepared follower pays only for the uncached tail and bounded growth");
+    }
     {
         SharedKvPageCore arena;
         arena.init(100);
         std::vector<int32_t> pt(100, -1);
         int64_t count = 0;
         std::string why;
-        bool ok = !defer_kv_admission(100, 0, 0, 0, 100);
+        bool ok = !Pressure::defer_kv_admission(100, 100, 0, 100, pinned);
         for (int t = 0; t < 400 && ok; ++t)
             ok = arena.prepare_write(pt.data(), 100, count, t, 1, why).ok;
         check(ok && count == 100, "writer at 96/100 reaches 100/100 without readmission");

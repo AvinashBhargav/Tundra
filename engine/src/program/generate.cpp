@@ -1367,6 +1367,7 @@ struct Options {
     /// sent as `BGEN <slot> <max_new> ...` reads its prompt and its first token through the usual path, then
     /// continues in slot <slot> of the batch windows (`BT <slot> <id>` lines, then `BDONE <slot> ...`).
     int batch = 0;
+    bool admit_strict = false;
     /// The --batch slots in this many groups pipelined through the stages of a layer split (stage k
     /// runs one group while stage k+1 runs another).  1 = every slot in one window, stage after stage.
     int batch_groups = 1;
@@ -1728,6 +1729,7 @@ void usage() {
                  "  --batch N / --slots N  --serve (opt-in): up to N requests decode together in batch slots (2..8\n"
                  "                       normally; --batch-mtp waves more through eight-row windows),\n"
                  "                       each slot with its own session (VRAM like the main one); docs/BATCHING.md\n"
+                 "  --admit-strict       reserve the full requested output when admitting shared KV batch slots\n"
                  "  --batch-mtp          --batch (opt-in, needs --mtp and --spec): each slot also verifies one MTP proposal per\n"
                  "                       window (STRATA_BATCH_MTP=1 does the same); works on one GPU and on a layer split (the\n"
                  "                       slot drafters sit on the last stage's GPU; not with --batch-groups); needs VRAM per slot\n"
@@ -4928,6 +4930,7 @@ int main(int argc, char** argv) {
         else if (a == "--prefill-until") o.prefill_until = std::atoll(next("--prefill-until"));
         else if (a == "--dump-final-r") o.dump_final_r = next("--dump-final-r");
         else if (a == "--spec") o.spec = std::atoi(next("--spec"));
+        else if (a == "--admit-strict") o.admit_strict = true;
         else if (a == "--batch") o.batch = std::atoi(next("--batch"));
         else if (a == "--slots") o.batch = std::atoi(next("--slots"));   // the same as --batch
         else if (a == "--trim-stage-weights") { o.trim_stage_weights = true; o.trim_stage_flag = 1; }
@@ -27985,11 +27988,6 @@ int main(int argc, char** argv) {
                     continue;
                 }
                 admit_slot = (int) b;
-                if (hot_prefix && bs[(size_t) b].co_pending)
-                    wait_for_follower = std::count_if(bs.begin(), bs.end(), [](const BSlot& s) {
-                        return s.co_pending && s.cached;
-                    }) > 1;
-                bs[(size_t) b].co_pending = false; // this BGEN consumes the protected co-read, if any
                 admit_max_new = mn;
                 adm_drain_ms = line_drain_ms;
                 if (o.prompt_cache > 0) co_set = std::move(co_pending);
@@ -28526,7 +28524,6 @@ int main(int argc, char** argv) {
                 std::printf("ERR expected: GEN <max_new> <id,id,...> or GENI <max_new> <file> <id,id,...>\n");
                 continue;
             }
-            strata::core::SharedKvMainUse request_main(main_ss_in_use);
             char* endp = bgen_rewritten ? bgen_tail : nullptr;
             const long long max_new = bgen_rewritten ? 1LL : std::strtoll(line.c_str() + (geni ? 5 : 4), &endp, 10);
             // optional sampling keys between max_new and the ids: temperature=F, top_p=F, top_k=N, min_p=F,
@@ -28789,28 +28786,66 @@ int main(int argc, char** argv) {
                 continue;
             }
             const int64_t n = (int64_t) ids.size();
-            // Price only the admitted horizon, capped by the context. Re-evaluate
-            // on a retry after the engine has decoded independently of the client.
+            // The control thread has drained the pipeline. Until this request
+            // takes ownership of main, idle cache entries are reclaimable.
             if (admit_slot >= 0 && ss.shared_kv && ss.shared_kv->arena && n <= o.max_context &&
                 !bs[(size_t) admit_slot].partial && req_hold_use == 0) {
-                const auto stats = ss.shared_kv->arena->stats();
-                const auto pages = [&](int64_t pos, int64_t remaining) {
-                    const int64_t end = pos + std::min<int64_t>(o.max_context - pos, std::max<int64_t>(0, remaining));
-                    return strata::core::SharedKvAdmission::prefix_pages(end, stats.page_size);
-                };
-                int64_t committed = 0, active = 0;
+                auto& arena = *ss.shared_kv->arena;
+                const strata::core::SharedKvPressure pressure{o.max_context, arena.page_size, o.admit_strict};
+                int64_t need = 0, active = 0;
                 for (const auto& slot : bs) if (slot.active) {
                     ++active;
-                    committed += pages(slot.p, slot.max_new - slot.produced);
+                    need += pressure.growth(slot.p, slot.max_new - slot.produced);
                 }
+                const auto& dst = bs[(size_t) admit_slot];
+                const bool cached = dst.cached && dst.normal_cache && !dst.tainted && !dst.img &&
+                                    req_cache_prompt && req_ckpt && !geni && req_imgs.empty() &&
+                                    !dst.ids.empty() && dst.ids.size() < ids.size() &&
+                                    std::equal(dst.ids.begin(), dst.ids.end(), ids.begin());
+                // BCOK leaves n-1 tokens resident. Credit only complete pages,
+                // keeping room for a private copy of a partially filled tail.
+                const auto& binding = bslot_ss[0][(size_t) admit_slot]->shared_kv;
+                const int64_t resident = cached && binding
+                    ? std::min(binding->active_pages, (int64_t) dst.ids.size() / arena.page_size) : 0;
                 const strata::core::SharedKvAdmission incoming(admit_max_new, strata::core::prefix_cow_enabled());
-                const auto reserve = std::max(pages(n, admit_max_new - 1), incoming.pages(n, stats.page_size));
-                if (strata::core::defer_kv_admission(stats.total_pages, stats.used_pages, active, committed, reserve)) {
+                need += pressure.incoming(n, admit_max_new, resident, incoming.clone);
+                if (trace)
+                    std::fprintf(stderr, "strata trace: KV admission slot=%d active=%lld used=%lld/%lld need=%lld resident=%lld pending=%d\n",
+                                 admit_slot, (long long) active, (long long) (arena.total_pages - arena.free_pages()),
+                                 (long long) arena.total_pages, (long long) need, (long long) resident, (int) dst.co_pending);
+                bool fence_failed = false;
+                auto reclaim = [&](int64_t target) {
+                    if (target > arena.total_pages) return false;
+                    if (!ver.wait_commit(err) || (batch_direct_slot && !ver.commit_slot_prefixes_wait(err)) ||
+                        (pmtp && !pmtp_settle())) {
+                        fence_failed = true;
+                        return false;
+                    }
+                    std::string sync_error;
+                    evict_idle_shared_kv(target, cached ? admit_slot : -1, admit_slot, false, true,
+                                         true, nullptr, UINT64_MAX, &sync_error);
+                    if (!sync_error.empty()) {
+                        std::fprintf(stderr, "strata serve: admission fence failed: %s\n", sync_error.c_str());
+                        fence_failed = true;
+                        return false;
+                    }
+                    return arena.free_pages() >= target;
+                };
+                if (pressure.defer_kv_admission(arena.total_pages, arena.free_pages(), active, need, reclaim)) {
+                    if (fence_failed) return 1;
                     co_set.clear();
                     std::printf("ERR pool_busy\n");
                     std::fflush(stdout);
                     continue;
                 }
+            }
+            strata::core::SharedKvMainUse request_main(main_ss_in_use);
+            if (admit_slot >= 0) {
+                if (hot_prefix && bs[(size_t) admit_slot].co_pending)
+                    wait_for_follower = std::count_if(bs.begin(), bs.end(), [](const BSlot& s) {
+                        return s.co_pending && s.cached;
+                    }) > 1;
+                bs[(size_t) admit_slot].co_pending = false;
             }
             // --draft auto: this request's drafter.  Without the DFlash2 drafter loaded every request uses the MTP, as before.
             uint64_t bandit_key = 0;

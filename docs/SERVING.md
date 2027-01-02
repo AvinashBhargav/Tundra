@@ -18,6 +18,8 @@ Check `/health` and `/v1/models`. Send chat to `/v1/chat/completions`. For a LAN
 
 In a two-process test, one worker with 8,250 expert slots improved from 145.3 to 263.1 generated tokens/s and from 1,524 to 2,930 prompt tokens/s. Its measured host scheduling wait dropped from 2,743.1 to 1.4 ms per request. These are contention results for simultaneous servers.
 
+With shared KV on Qwen4, the engine reclaims idle cache entries before pausing new admissions at 92% occupancy. Active requests can keep decoding. The default reserves uncached prompt pages and up to 16 tokens of decode growth per request. Add `--admit-strict` to the native engine's `args` in the profile to reserve the full output limit instead. Omitting `max_tokens` in this mode can limit concurrency on long contexts.
+
 ## Managed keys and the admin console
 
 Run the following commands as the account that will serve the model. Save each new secret in a password manager when it appears. Only its SHA-256 digest and public ID are kept for authentication.

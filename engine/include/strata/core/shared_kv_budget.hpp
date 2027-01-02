@@ -20,11 +20,35 @@ struct SharedKvBudget {
     }
 };
 
-// Consult only at ingress. An admitted writer can consume the last block.
-// At least one writer must make progress even with a full idle cache.
-inline bool defer_kv_admission(int64_t total, int64_t used, int64_t active,
-                               int64_t committed, int64_t incoming) {
-    return active > 0 && (100 * used >= 92 * total || incoming > total - committed);
-}
+// Only reserve growth beyond resident pages. A partial shared page may
+// need a private copy on the next write. Full output reservation is opt-in.
+struct SharedKvPressure {
+    int64_t context, page_size;
+    bool strict;
+
+    int64_t pages(int64_t tokens) const {
+        return tokens > 0 ? 1 + (tokens - 1) / page_size : 0;
+    }
+    int64_t growth(int64_t pos, int64_t remaining) const {
+        const int64_t horizon = strict ? context : 16;
+        const auto extra = std::clamp<int64_t>(remaining, 0, horizon);
+        return std::max<int64_t>(0, pages(std::min(context, pos + extra)) - pages(pos));
+    }
+    int64_t incoming(int64_t prompt, int64_t max_new, int64_t resident, bool clone) const {
+        const int64_t prefix = pages(prompt);
+        const int64_t decode = growth(prompt, max_new - 1);
+        return prefix - resident + std::max(decode, clone ? prefix : 0);
+    }
+
+    // Reclaim idle pages before applying the 92% watermark. Never gate
+    // an existing writer or block the only request capable of progress.
+    template<class Reclaim>
+    static bool defer_kv_admission(int64_t total, int64_t free, int64_t active,
+                                   int64_t need, Reclaim reclaim) {
+        if (!active) return false;
+        const auto target = std::max(need, total * 8 / 100 + 1);
+        return free < target && !reclaim(target);
+    }
+};
 
 }  // namespace strata::core
