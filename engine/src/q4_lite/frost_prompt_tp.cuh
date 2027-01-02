@@ -2,25 +2,26 @@
 // Rank-local prompt operators use the same Q8_0 slices as the verifier.
 // Temporary storage is shared by HC, GDN, attention and FFN in stream order.
 namespace pp = strata::prefill;
-constexpr int PromptRows=2048;
 struct PromptWorkspace {
-    Buffer<float> residual,mix,out,inject,tmp,ple;
+    Buffer<float> residual,mix,out,inject,tmp;
+    int capacity{};
     Buffer<uint16_t> bf,half;
     Buffer<int> steps;
     pp::Gemm gemm;
-    void prepare(cudaStream_t stream) {
+    void prepare(cudaStream_t stream,int rows) {
         if(tmp.ptr) return;
+        capacity=rows;
         std::string error;
         if(!gemm.init(stream,H*8192,error)) throw std::runtime_error(error);
-        residual.alloc(PromptRows*D);
-        mix.alloc(PromptRows*H); out.alloc(PromptRows*H); inject.alloc(PromptRows*4);
-        bf.alloc(PromptRows*H); half.alloc(PromptRows*H); steps.alloc(PromptRows*kStepCount);
-        ple.alloc(PromptRows*H); tmp.alloc(PromptRows*3*D);
+        residual.alloc(capacity*D);
+        mix.alloc(capacity*H); out.alloc(capacity*H); inject.alloc(capacity*4);
+        bf.alloc(capacity*H); half.alloc(capacity*H); steps.alloc(capacity*kStepCount);
+        tmp.alloc(capacity*3*D);
     }
     Prompt view(Prompt p) {
         p.residual=residual.ptr; p.mixed=mix.ptr; p.block=out.ptr; p.inject=inject.ptr;
-        p.bf=bf.ptr; p.half=half.ptr; p.steps=steps.ptr; p.ple=ple.ptr;
-        p.scratch=tmp.ptr; p.gemm=&gemm; p.bytes=PromptRows*3*D*4;
+        p.bf=bf.ptr; p.half=half.ptr; p.steps=steps.ptr; p.ple=out.ptr; // PLE lands after the layer zero block is consumed.
+        p.scratch=tmp.ptr; p.gemm=&gemm; p.bytes=capacity*3*D*4;
         p.tap=p.land=nullptr;
         return p;
     }

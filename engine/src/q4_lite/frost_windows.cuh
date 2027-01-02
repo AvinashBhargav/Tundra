@@ -267,14 +267,14 @@
     void prompt(const Prompt& root,void* stream) override {
         Restore saved;
         int l=root.layer,n=root.rows;
-        if(n<=0 || n>PromptRows) throw std::runtime_error("TP prompt chunk must be 1..2048");
+        if(n<=0 || n>capacity) throw std::runtime_error("TP prompt chunk exceeds the allocated tile");
         auto cs=static_cast<cudaStream_t>(stream);
         cudaStream_t s[]={cs,oracle?cs:peer.stream};
         if(l==0) {
             if(n>=256 && option("STRATA_PF_R16")) {
                 for(int i=1;i>=0;--i) if(!ctx[i].compact.ptr) {
                     check(cudaSetDevice(devices[i]),"compact residual device");
-                    ctx[i].compact.alloc(PromptRows*D);
+                    ctx[i].compact.alloc(capacity*D);
                 }
             }
             fork(cs);
@@ -297,7 +297,7 @@
                 }
             }
             check(cudaSetDevice(devices[1]),"prompt allocation");
-            prompt_peer.prepare(s[1]);
+            prompt_peer.prepare(s[1],capacity);
             check(cudaSetDevice(devices[0]),"prompt inputs");
             stage(root.steps,prompt_peer.steps.ptr,n*kStepCount*4,s);
             stage(root.block,prompt_peer.out.ptr,n*H*4,s);
@@ -306,7 +306,7 @@
             check(cudaSetDevice(devices[0]),"prompt root");
             if(bus) prompt_start=bus->counts();
         }
-        if(l==1) stage(root.ple,prompt_peer.ple.ptr,n*H*4,s);
+        if(l==1) stage(root.ple,prompt_peer.out.ptr,n*H*4,s);
         Prompt views[]={root,prompt_peer.view(root)};
         const int offset=164+8*l;
         float* values[]={root.block,prompt_peer.out.ptr};

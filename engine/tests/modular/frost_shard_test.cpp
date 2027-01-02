@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "qwen4_adapter.hpp"
+#include "../../src/q4_lite/frost_parallel.hpp"
 #include "tundra/parallel/shard_plan.hpp"
 #include <algorithm>
 #include <array>
@@ -14,6 +15,12 @@ static void require(bool value) {
     if (!value) throw std::runtime_error("incorrect Qwen4 shard");
 }
 int main() {
+    using tundra::frost::prompt_rows;
+    require(prompt_rows(24000,false,false)==8192);
+    require(prompt_rows(18000,false,false)==4096);
+    require(prompt_rows(16384,false,false)==2048);
+    require(prompt_rows(24000,true,false)==2048);
+    require(prompt_rows(14000,false,true)==4096);
     for (int degree : {1,2,4}) {
         for (int rank=0;rank<degree;++rank) {
             size_t total=0;

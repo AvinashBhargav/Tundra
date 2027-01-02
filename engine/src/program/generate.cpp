@@ -6493,6 +6493,30 @@ int main(int argc, char** argv) {
         }
     }
 #endif
+#ifdef TUNDRA_FROST_RUNNER
+    if (tundra::frost::tp2 && o.prefill_chunk > 0) {
+        int saved = -1;
+        if (cudaGetDevice(&saved) != cudaSuccess) return 2;
+        int64_t free_mib = INT64_MAX;
+        const int ranks = tundra::frost::option("TUNDRA_TP_VIRTUAL") ? 1 : 2;
+        for (int dev = 0; dev < ranks; ++dev) {
+            size_t available = 0, total = 0;
+            if (cudaSetDevice(dev) != cudaSuccess || cudaMemGetInfo(&available, &total) != cudaSuccess) {
+                cudaSetDevice(saved);
+                std::fprintf(stderr, "FROST TP cannot query CUDA%d memory\n",dev);
+                return 2;
+            }
+            free_mib = std::min(free_mib, int64_t(available >> 20));
+        }
+        if (cudaSetDevice(saved) != cudaSuccess) return 2;
+        const bool compact = o.vram_reserve_given || ranks == 1 || !tundra::frost::local_attention();
+        const int cap = tundra::frost::prompt_rows(free_mib, compact, false);
+        o.prefill_chunk = std::min<int64_t>(o.prefill_chunk, cap);
+        o.prefill_auto = false;
+        std::fprintf(stderr, "FROST prompt capacity=%lld min_free_mib=%lld reserve=%d\n",
+                     (long long)o.prefill_chunk,(long long)free_mib,int(o.vram_reserve_given));
+    }
+#endif
     if (o.prefill_auto && (o.no_prefill_borrow || o.expert_profile.empty())) {
         o.prefill_own_from_auto = !o.prefill_own_keep_chunk;
         o.prefill_auto = false;       // nothing to lend from: the buffers are reserved for the session, so keep them small
@@ -13834,7 +13858,7 @@ int main(int argc, char** argv) {
 #ifdef TUNDRA_FROST_RUNNER
     if (tundra::frost::tp2) {
         try {
-            tensor_group=tundra::frost::load_parallel(o.native_preset,xcache,o.max_context);
+            tensor_group=tundra::frost::load_parallel(o.native_preset,xcache,o.max_context,int(o.prefill_chunk));
             tundra::frost::active=tensor_group.get();
             prefilled=xcache.resident();
         } catch (const std::exception& e) {

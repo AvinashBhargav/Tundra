@@ -7,6 +7,12 @@ constexpr bool local_pair(int g, int d, int64_t n, int64_t f) {
   return pair(g,d,n,512) && (f==512 || f==256 || f==128);
 }
 inline bool tp2 = false;
+// Allow for the resident FP32 journal, vocabulary, draft graph and KV.
+// All ranks use the smallest eligible tile. Manual reserves stay conservative.
+constexpr int prompt_rows(int64_t free_mib, bool reserve, bool hybrid) {
+  if (reserve || free_mib < (hybrid ? 12288 : 17408)) return 2048;
+  return free_mib >= (hybrid ? 14336 : 19456) ? 8192 : 4096;
+}
 }
 
 #include <cstdlib>
@@ -40,5 +46,5 @@ struct Parallel {
 };
 inline Parallel* active = nullptr;
 std::unique_ptr<Parallel> load_parallel(const std::string& gguf,
-                                       strata::core::ExpertCache& cache, int64_t context);
+                                       strata::core::ExpertCache& cache, int64_t context, int rows);
 }

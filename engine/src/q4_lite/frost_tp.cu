@@ -223,7 +223,7 @@ struct Rank {
     Buffer<int> resident;
     const uint8_t* cache_base{};
     strata::tp::Worker aux;
-    void prepare(int device) {
+    void prepare(int device,int rows) {
         id=device;
         aux.open(device);
         inbox.alloc(8*limit*2);
@@ -231,11 +231,11 @@ struct Rank {
         parts.alloc(Chunk*K*H);
         shared.alloc(Chunk*H);
         gu.alloc(Chunk*2*F);
-        slot.alloc(2048*K);
-        src.alloc(2048*K);
-        group.alloc(pf::group_bytes(2048*K,E));
-        xa.alloc(pf::act_bytes(2048,H));
-        ha.alloc(pf::act_bytes(2048*K,F));
+        slot.alloc(rows*K);
+        src.alloc(rows*K);
+        group.alloc(pf::group_bytes(rows*K,E));
+        xa.alloc(pf::act_bytes(rows,H));
+        ha.alloc(pf::act_bytes(rows*K,F));
         xq.alloc(Chunk*H/32*36);
         hq.alloc(Chunk*F/32*36);
         routes.alloc(1);
@@ -294,11 +294,11 @@ struct Rank {
     }
 };
 
-void load_rank(int id,int device,const strata::GgufModel& model,Rank& rank,ExpertCache& cache,bool mixer) {
+void load_rank(int id,int device,const strata::GgufModel& model,Rank& rank,ExpertCache& cache,bool mixer,int capacity) {
     check(cudaSetDevice(device),"select FROST rank");
     local(decode_codebook(),device);
     local(prompt_codebook(),device);
-    rank.prepare(device);
+    rank.prepare(device,capacity);
 #ifdef STRATA_Q4_OPT
     if(!option("TUNDRA_TP_SPLIT_ROUTE") && route_and_plan_256x8_supported()) {
         // The per-layer offset table maps expert ordinal to its verified
@@ -446,6 +446,7 @@ void load_rank(int id,int device,const strata::GgufModel& model,Rank& rank,Exper
 
 struct Native final : Parallel, Recurrent {
     int devices[2]={0,1};
+    const int capacity;
 #include "frost_windows.cuh"
     bool oracle=option("TUNDRA_TP_VIRTUAL");
     std::unique_ptr<mgpu::Transport> bus;
@@ -458,12 +459,13 @@ struct Native final : Parallel, Recurrent {
     Buffer<int> pages;
     size_t cells=0;
     QsaShapes shape{};
-    Native(const std::string& path,ExpertCache& first,int64_t context) {
+    Native(const std::string& path,ExpertCache& first,int64_t context,int rows) : capacity(std::max(2048,rows)) {
+        if(capacity>8192) throw std::invalid_argument("TP prompt tile exceeds 8192");
         Restore restore;
         auto model=strata::GgufModel::open(path);
         if(first.slots()!=Layers*E) throw std::runtime_error("TP2 requires all experts resident");
         if (oracle) devices[1]=0;
-        else bus=std::make_unique<mgpu::Transport>(2,devices,2048*H);
+        else bus=std::make_unique<mgpu::Transport>(2,devices,capacity*H);
         peer.open(devices[1]);
         second=std::make_unique<ExpertCache>();
         std::vector<int64_t> sizes;
@@ -472,7 +474,7 @@ struct Native final : Parallel, Recurrent {
         if(!second->open_sized(sizes,Layers,E,err)) throw std::runtime_error(err);
         for(int i=0;i<2;++i) {
             ranks[i]=std::make_unique<Rank>();
-            load_rank(i,devices[i],model,*ranks[i],i?*second:first,mixer);
+            load_rank(i,devices[i],model,*ranks[i],i?*second:first,mixer,capacity);
         }
         {
             const int copies=mixer?1:2;
@@ -657,7 +659,7 @@ struct Native final : Parallel, Recurrent {
 };
 } // namespace
 
-std::unique_ptr<Parallel> load_parallel(const std::string& gguf,ExpertCache& cache,int64_t context) {
-    return std::make_unique<Native>(gguf,cache,context);
+std::unique_ptr<Parallel> load_parallel(const std::string& gguf,ExpertCache& cache,int64_t context,int rows) {
+    return std::make_unique<Native>(gguf,cache,context,rows);
 }
 } // namespace tundra::frost
