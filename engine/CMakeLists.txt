@@ -1535,6 +1535,12 @@ if(STRATA_BUILD_TESTS)
     target_compile_features(rmsnorm_batch_invariance_test PRIVATE cxx_std_17)
     add_test(NAME rmsnorm_batch_invariance_test COMMAND rmsnorm_batch_invariance_test)
   endif()
+
+  # ---- batch_step_desc_host_test: Fixed-VA 6-domain descriptor ABI host invariants ----
+  add_executable(batch_step_desc_host_test tests/kernels/batch_step_desc_host_test.cpp)
+  target_include_directories(batch_step_desc_host_test PRIVATE include)
+  target_compile_features(batch_step_desc_host_test PRIVATE cxx_std_17)
+  add_test(NAME batch_step_desc_host_test COMMAND batch_step_desc_host_test)
 endif()
 
 # ---- Tundra v2: the modular subsystems (src/modular), each built only when its directory is present ----
