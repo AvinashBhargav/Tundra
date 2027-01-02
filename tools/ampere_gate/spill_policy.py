@@ -16,6 +16,8 @@ UPSTREAM = "5a390ff9c9b4091b4dfa290328e0588fcdf18537"
 BASELINE = ROOT / "downstream/gates/upstream-0243-sm86.json"
 FLASH86 = ROOT / "downstream/gates/upstream-0243-flash-next-sm86.json"
 FLASH86_SHA256 = "841aaea246d2f34fb4bcf80de8b66a52bcac36555de4a67588e7e4fdd625cae9"
+AGNES86 = ROOT / "downstream/gates/upstream-0243-agnes-31-flash-sm86.json"
+AGNES86_SHA256 = "0a459373a2ba0e7c12b8bcf05405bcbc04d682202cbd123216cc5fc2cfaa8177"
 SM80 = ROOT / "downstream/gates/upstream-0243-sm80-audit.json"
 SM80_SHA256 = "58fbc7467899863568e32c824224aa07a710e5cddc885023481ef0b38f0f7723"
 VENDOR = ROOT / "downstream/gates/cublaslt-12.8.4.1-sm86.json"
@@ -229,6 +231,22 @@ def sm86_reference(geometry):
                 or replacements["upstream"] != UPSTREAM or replacements["toolkit"] != lock["toolkit"]):
             raise ValueError("Flash-Next control mismatch")
         # Replace complete TU records. Never union the signatures of two shapes.
+        lock["files"].update(replacements["files"])
+        lock["geometry"] = geometry
+    elif geometry == "agnes_31_flash":
+        raw = AGNES86.read_bytes()
+        if sha256(raw).hexdigest() != AGNES86_SHA256:
+            raise ValueError("unreviewed Agnes-3.1-Flash baseline")
+        replacements = json.loads(raw)
+        if (replacements["geometry"] != geometry or replacements["sm"] != "sm_86"
+                or replacements["upstream"] != UPSTREAM or replacements["toolkit"] != lock["toolkit"]):
+            raise ValueError("Agnes-3.1-Flash control mismatch")
+        # Agnes-3.1-Flash shares the exact MoE/hidden/head shape of q4_lite (only n_layers=48).
+        # Every replaced upstream TU must match the frozen q4_lite spill entries verbatim.
+        for source, tu in replacements["files"].items():
+            original = lock["files"].get(source)
+            if original is None or original["entries"] != tu["entries"]:
+                raise ValueError(f"Agnes-3.1-Flash control adds or alters spill entries: {source}")
         lock["files"].update(replacements["files"])
         lock["geometry"] = geometry
     if lock["geometry"] != geometry:

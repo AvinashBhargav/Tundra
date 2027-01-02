@@ -100,3 +100,15 @@ upstream CUDA sources and their headers untouched. For each named object,
 verify the compiler receipt and SASS resources, hash its Ninja dependencies
 and retain the demangled spill signatures with both byte counts. Never
 derive new exceptions from a candidate build.
+
+### Agnes-3.1-Flash on sm_86
+
+For agnes_31_flash, downstream/gates/upstream-0243-agnes-31-flash-sm86.json
+replaces the 5 upstream translation unit records whose transitive Ninja
+dependencies switch from q4_lite.hpp to agnes_31_flash.hpp (fused_gr.cu,
+iq_kernels.cu, verify_kernels.cu, prefill/moe_fused_iq.cu and
+prefill/moe_fused_iq_q36.cu). Because agnes_31_flash shares q4_lite's
+hidden, head and MoE dimensions, sm86_reference enforces that every
+replaced TU matches the frozen upstream-0243-sm86.json spill signatures
+and byte counts verbatim. All new Agnes, FROST, wide-router and cvec
+kernels require zero spills.

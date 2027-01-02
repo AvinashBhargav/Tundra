@@ -1,0 +1,709 @@
+{
+  "files": {
+    "engine/src/kernels/cuda/fused_gr.cu": {
+      "deps_sha256": "a7f1124960d327464e80a014aa9ac11864803d2e4e015c48d23898e33bd710c1",
+      "entries": {
+        "strata::kernels::(anonymous namespace)::gr_wide_exact_down_kernel(strata::kernels::(anonymous namespace)::GrWideExactArgs, float*, float*)": [
+          796,
+          968
+        ],
+        "strata::kernels::(anonymous namespace)::gr_wide_exact_down_xn_kernel(strata::kernels::(anonymous namespace)::GrWideExactArgs, float const*, float*)": [
+          312,
+          268
+        ],
+        "void strata::kernels::(anonymous namespace)::(anonymous namespace)::gr_down_q8_soa128_kernel<5>(strata::kernels::(anonymous namespace)::GrMulti, float*, float*)": [
+          4,
+          4
+        ],
+        "void strata::kernels::(anonymous namespace)::(anonymous namespace)::gr_down_q8_soa128_kernel<6>(strata::kernels::(anonymous namespace)::GrMulti, float*, float*)": [
+          8,
+          8
+        ],
+        "void strata::kernels::(anonymous namespace)::(anonymous namespace)::gr_down_q8_soa128_kernel<7>(strata::kernels::(anonymous namespace)::GrMulti, float*, float*)": [
+          8,
+          8
+        ],
+        "void strata::kernels::(anonymous namespace)::(anonymous namespace)::gr_down_q8_soa128_kernel<8>(strata::kernels::(anonymous namespace)::GrMulti, float*, float*)": [
+          8,
+          8
+        ],
+        "void strata::kernels::(anonymous namespace)::gr_down_v3_kernel<2, 8, false, 1, 0, false>(strata::kernels::(anonymous namespace)::GrMulti, float*, float*)": [
+          8,
+          4
+        ],
+        "void strata::kernels::(anonymous namespace)::gr_up_v3_kernel<1, 8, true, 0>(strata::kernels::(anonymous namespace)::GrMulti, float const*, float const*)": [
+          8,
+          36
+        ],
+        "void strata::kernels::(anonymous namespace)::hcp::persist_kernel<5, false>(strata::kernels::(anonymous namespace)::hcp::PArgs)": [
+          12,
+          12
+        ]
+      }
+    },
+    "engine/src/kernels/cuda/iq_kernels.cu": {
+      "deps_sha256": "b3536c00131321ebbc155310f88a567222f0030db8b19969cae21253773ae24f",
+      "entries": {
+        "strata::kernels::(anonymous namespace)::sm86_down_iq4nl_clean_kernel(unsigned long long const*, int const*, int const*, int const*, block_q8_1 const*, strata::kernels::NativeExpertLayout, float*)": [
+          4,
+          4
+        ],
+        "void strata::kernels::(anonymous namespace)::expdec_down_kernel<18, 4>(unsigned long long const*, int const*, int const*, int const*, block_q8_1 const*, strata::kernels::NativeExpertLayout, float*, int)": [
+          164,
+          188
+        ],
+        "void strata::kernels::(anonymous namespace)::expdec_down_kernel<20, 2>(unsigned long long const*, int const*, int const*, int const*, block_q8_1 const*, strata::kernels::NativeExpertLayout, float*, int)": [
+          88,
+          124
+        ],
+        "void strata::kernels::(anonymous namespace)::expdec_down_kernel<20, 4>(unsigned long long const*, int const*, int const*, int const*, block_q8_1 const*, strata::kernels::NativeExpertLayout, float*, int)": [
+          444,
+          644
+        ],
+        "void strata::kernels::(anonymous namespace)::expdec_down_kernel<21, 4>(unsigned long long const*, int const*, int const*, int const*, block_q8_1 const*, strata::kernels::NativeExpertLayout, float*, int)": [
+          176,
+          200
+        ],
+        "void strata::kernels::(anonymous namespace)::expdec_down_kernel<22, 4>(unsigned long long const*, int const*, int const*, int const*, block_q8_1 const*, strata::kernels::NativeExpertLayout, float*, int)": [
+          76,
+          104
+        ],
+        "void strata::kernels::(anonymous namespace)::expdec_down_kernel<42, 4>(unsigned long long const*, int const*, int const*, int const*, block_q8_1 const*, strata::kernels::NativeExpertLayout, float*, int)": [
+          52,
+          76
+        ],
+        "void strata::kernels::(anonymous namespace)::expdec_gu_kernel<16, 1, 4>(unsigned long long const*, int const*, int const*, int const*, block_q8_1 const*, strata::kernels::NativeExpertLayout, float*, float*, int)": [
+          4,
+          8
+        ],
+        "void strata::kernels::(anonymous namespace)::expdec_gu_kernel<16, 2, 4>(unsigned long long const*, int const*, int const*, int const*, block_q8_1 const*, strata::kernels::NativeExpertLayout, float*, float*, int)": [
+          56,
+          72
+        ],
+        "void strata::kernels::(anonymous namespace)::expdec_gu_kernel<17, 1, 4>(unsigned long long const*, int const*, int const*, int const*, block_q8_1 const*, strata::kernels::NativeExpertLayout, float*, float*, int)": [
+          4,
+          8
+        ],
+        "void strata::kernels::(anonymous namespace)::expdec_gu_kernel<17, 2, 4>(unsigned long long const*, int const*, int const*, int const*, block_q8_1 const*, strata::kernels::NativeExpertLayout, float*, float*, int)": [
+          60,
+          84
+        ],
+        "void strata::kernels::(anonymous namespace)::expdec_gu_kernel<18, 1, 4>(unsigned long long const*, int const*, int const*, int const*, block_q8_1 const*, strata::kernels::NativeExpertLayout, float*, float*, int)": [
+          4,
+          8
+        ],
+        "void strata::kernels::(anonymous namespace)::expdec_gu_kernel<18, 2, 4>(unsigned long long const*, int const*, int const*, int const*, block_q8_1 const*, strata::kernels::NativeExpertLayout, float*, float*, int)": [
+          48,
+          64
+        ],
+        "void strata::kernels::(anonymous namespace)::expdec_gu_kernel<21, 1, 4>(unsigned long long const*, int const*, int const*, int const*, block_q8_1 const*, strata::kernels::NativeExpertLayout, float*, float*, int)": [
+          4,
+          8
+        ],
+        "void strata::kernels::(anonymous namespace)::expdec_gu_kernel<21, 2, 2>(unsigned long long const*, int const*, int const*, int const*, block_q8_1 const*, strata::kernels::NativeExpertLayout, float*, float*, int)": [
+          4,
+          8
+        ],
+        "void strata::kernels::(anonymous namespace)::expdec_gu_kernel<21, 2, 4>(unsigned long long const*, int const*, int const*, int const*, block_q8_1 const*, strata::kernels::NativeExpertLayout, float*, float*, int)": [
+          48,
+          64
+        ],
+        "void strata::kernels::(anonymous namespace)::expdec_gu_kernel<22, 1, 4>(unsigned long long const*, int const*, int const*, int const*, block_q8_1 const*, strata::kernels::NativeExpertLayout, float*, float*, int)": [
+          4,
+          8
+        ],
+        "void strata::kernels::(anonymous namespace)::expdec_gu_kernel<22, 2, 4>(unsigned long long const*, int const*, int const*, int const*, block_q8_1 const*, strata::kernels::NativeExpertLayout, float*, float*, int)": [
+          52,
+          68
+        ],
+        "void strata::kernels::(anonymous namespace)::i8_kernel<17, false, 4, true, true>(unsigned long long const*, int const*, int const*, int const*, int const*, block_q8_1 const*, block_q8_1*, float*, strata::kernels::NativeExpertLayout, int)": [
+          4,
+          4
+        ],
+        "void strata::kernels::(anonymous namespace)::i8_kernel<23, true, 4, true, false>(unsigned long long const*, int const*, int const*, int const*, int const*, block_q8_1 const*, block_q8_1*, float*, strata::kernels::NativeExpertLayout, int)": [
+          8,
+          36
+        ],
+        "void strata::kernels::(anonymous namespace)::native_down_kernel<21>(unsigned long long const*, int const*, int const*, int const*, block_q8_1 const*, strata::kernels::NativeExpertLayout, float*)": [
+          4,
+          4
+        ],
+        "void strata::kernels::(anonymous namespace)::native_down_kernel<22>(unsigned long long const*, int const*, int const*, int const*, block_q8_1 const*, strata::kernels::NativeExpertLayout, float*)": [
+          4,
+          4
+        ],
+        "void strata::kernels::(anonymous namespace)::native_down_kernel<40>(unsigned long long const*, int const*, int const*, int const*, block_q8_1 const*, strata::kernels::NativeExpertLayout, float*)": [
+          4,
+          4
+        ],
+        "void strata::kernels::(anonymous namespace)::native_down_multi_kernel<12, false, false, false>(unsigned long long const*, int const*, int const*, int const*, block_q8_1 const*, strata::kernels::NativeExpertLayout, float*)": [
+          8,
+          8
+        ],
+        "void strata::kernels::(anonymous namespace)::native_down_multi_kernel<12, true, false, false>(unsigned long long const*, int const*, int const*, int const*, block_q8_1 const*, strata::kernels::NativeExpertLayout, float*)": [
+          8,
+          8
+        ],
+        "void strata::kernels::(anonymous namespace)::native_down_multi_kernel<14, false, false, false>(unsigned long long const*, int const*, int const*, int const*, block_q8_1 const*, strata::kernels::NativeExpertLayout, float*)": [
+          16,
+          16
+        ],
+        "void strata::kernels::(anonymous namespace)::native_down_multi_kernel<144, true, false, false>(unsigned long long const*, int const*, int const*, int const*, block_q8_1 const*, strata::kernels::NativeExpertLayout, float*)": [
+          16,
+          16
+        ],
+        "void strata::kernels::(anonymous namespace)::native_down_multi_kernel<147, false, false, false>(unsigned long long const*, int const*, int const*, int const*, block_q8_1 const*, strata::kernels::NativeExpertLayout, float*)": [
+          16,
+          16
+        ],
+        "void strata::kernels::(anonymous namespace)::native_down_multi_kernel<148, false, false, false>(unsigned long long const*, int const*, int const*, int const*, block_q8_1 const*, strata::kernels::NativeExpertLayout, float*)": [
+          16,
+          16
+        ],
+        "void strata::kernels::(anonymous namespace)::native_down_multi_kernel<149, false, false, false>(unsigned long long const*, int const*, int const*, int const*, block_q8_1 const*, strata::kernels::NativeExpertLayout, float*)": [
+          16,
+          16
+        ],
+        "void strata::kernels::(anonymous namespace)::native_down_multi_kernel<16, false, false, false>(unsigned long long const*, int const*, int const*, int const*, block_q8_1 const*, strata::kernels::NativeExpertLayout, float*)": [
+          16,
+          16
+        ],
+        "void strata::kernels::(anonymous namespace)::native_down_multi_kernel<17, true, false, true>(unsigned long long const*, int const*, int const*, int const*, block_q8_1 const*, strata::kernels::NativeExpertLayout, float*)": [
+          16,
+          32
+        ],
+        "void strata::kernels::(anonymous namespace)::native_down_multi_kernel<17, true, true, true>(unsigned long long const*, int const*, int const*, int const*, block_q8_1 const*, strata::kernels::NativeExpertLayout, float*)": [
+          20,
+          40
+        ],
+        "void strata::kernels::(anonymous namespace)::native_down_multi_kernel<18, false, false, false>(unsigned long long const*, int const*, int const*, int const*, block_q8_1 const*, strata::kernels::NativeExpertLayout, float*)": [
+          16,
+          16
+        ],
+        "void strata::kernels::(anonymous namespace)::native_down_multi_kernel<20, false, false, false>(unsigned long long const*, int const*, int const*, int const*, block_q8_1 const*, strata::kernels::NativeExpertLayout, float*)": [
+          16,
+          16
+        ],
+        "void strata::kernels::(anonymous namespace)::native_down_multi_kernel<23, false, false, false>(unsigned long long const*, int const*, int const*, int const*, block_q8_1 const*, strata::kernels::NativeExpertLayout, float*)": [
+          16,
+          16
+        ],
+        "void strata::kernels::(anonymous namespace)::native_down_multi_kernel<23, true, false, false>(unsigned long long const*, int const*, int const*, int const*, block_q8_1 const*, strata::kernels::NativeExpertLayout, float*)": [
+          12,
+          12
+        ],
+        "void strata::kernels::(anonymous namespace)::native_down_multi_kernel<29, false, false, false>(unsigned long long const*, int const*, int const*, int const*, block_q8_1 const*, strata::kernels::NativeExpertLayout, float*)": [
+          16,
+          16
+        ],
+        "void strata::kernels::(anonymous namespace)::native_down_multi_kernel<42, false, false, false>(unsigned long long const*, int const*, int const*, int const*, block_q8_1 const*, strata::kernels::NativeExpertLayout, float*)": [
+          16,
+          16
+        ],
+        "void strata::kernels::(anonymous namespace)::native_down_multi_kernel<8, true, false, false>(unsigned long long const*, int const*, int const*, int const*, block_q8_1 const*, strata::kernels::NativeExpertLayout, float*)": [
+          32,
+          32
+        ],
+        "void strata::kernels::(anonymous namespace)::native_gu_kernel<144>(unsigned long long const*, int const*, int const*, int const*, block_q8_1 const*, strata::kernels::NativeExpertLayout, float*, float*)": [
+          4,
+          4
+        ],
+        "void strata::kernels::(anonymous namespace)::native_gu_kernel<16>(unsigned long long const*, int const*, int const*, int const*, block_q8_1 const*, strata::kernels::NativeExpertLayout, float*, float*)": [
+          4,
+          4
+        ],
+        "void strata::kernels::(anonymous namespace)::native_gu_kernel<20>(unsigned long long const*, int const*, int const*, int const*, block_q8_1 const*, strata::kernels::NativeExpertLayout, float*, float*)": [
+          4,
+          4
+        ],
+        "void strata::kernels::(anonymous namespace)::native_gu_kernel<2>(unsigned long long const*, int const*, int const*, int const*, block_q8_1 const*, strata::kernels::NativeExpertLayout, float*, float*)": [
+          12,
+          12
+        ],
+        "void strata::kernels::(anonymous namespace)::native_gu_kernel<40>(unsigned long long const*, int const*, int const*, int const*, block_q8_1 const*, strata::kernels::NativeExpertLayout, float*, float*)": [
+          4,
+          4
+        ],
+        "void strata::kernels::(anonymous namespace)::native_gu_kernel<42>(unsigned long long const*, int const*, int const*, int const*, block_q8_1 const*, strata::kernels::NativeExpertLayout, float*, float*)": [
+          12,
+          12
+        ],
+        "void strata::kernels::(anonymous namespace)::native_gu_multi_kernel<12, false, false, false>(unsigned long long const*, int const*, int const*, int const*, block_q8_1 const*, strata::kernels::NativeExpertLayout, float*, float*)": [
+          24,
+          24
+        ],
+        "void strata::kernels::(anonymous namespace)::native_gu_multi_kernel<13, false, false, false>(unsigned long long const*, int const*, int const*, int const*, block_q8_1 const*, strata::kernels::NativeExpertLayout, float*, float*)": [
+          28,
+          28
+        ],
+        "void strata::kernels::(anonymous namespace)::native_gu_multi_kernel<144, true, false, false>(unsigned long long const*, int const*, int const*, int const*, block_q8_1 const*, strata::kernels::NativeExpertLayout, float*, float*)": [
+          28,
+          32
+        ],
+        "void strata::kernels::(anonymous namespace)::native_gu_multi_kernel<144, true, true, false>(unsigned long long const*, int const*, int const*, int const*, block_q8_1 const*, strata::kernels::NativeExpertLayout, float*, float*)": [
+          32,
+          44
+        ],
+        "void strata::kernels::(anonymous namespace)::native_gu_multi_kernel<145, true, false, false>(unsigned long long const*, int const*, int const*, int const*, block_q8_1 const*, strata::kernels::NativeExpertLayout, float*, float*)": [
+          28,
+          32
+        ],
+        "void strata::kernels::(anonymous namespace)::native_gu_multi_kernel<18, false, false, false>(unsigned long long const*, int const*, int const*, int const*, block_q8_1 const*, strata::kernels::NativeExpertLayout, float*, float*)": [
+          24,
+          24
+        ],
+        "void strata::kernels::(anonymous namespace)::native_gu_multi_kernel<21, true, false, false>(unsigned long long const*, int const*, int const*, int const*, block_q8_1 const*, strata::kernels::NativeExpertLayout, float*, float*)": [
+          16,
+          16
+        ],
+        "void strata::kernels::(anonymous namespace)::native_gu_multi_kernel<21, true, true, false>(unsigned long long const*, int const*, int const*, int const*, block_q8_1 const*, strata::kernels::NativeExpertLayout, float*, float*)": [
+          36,
+          52
+        ],
+        "void strata::kernels::(anonymous namespace)::native_gu_multi_kernel<29, true, false, false>(unsigned long long const*, int const*, int const*, int const*, block_q8_1 const*, strata::kernels::NativeExpertLayout, float*, float*)": [
+          20,
+          20
+        ],
+        "void strata::kernels::(anonymous namespace)::native_gu_swiglu_kernel<19, true, 64>(unsigned long long const*, int const*, int const*, int const*, block_q8_1 const*, strata::kernels::NativeExpertLayout, block_q8_1*)": [
+          8,
+          12
+        ],
+        "void strata::kernels::(anonymous namespace)::native_gu_swiglu_kernel<19, true, 80>(unsigned long long const*, int const*, int const*, int const*, block_q8_1 const*, strata::kernels::NativeExpertLayout, block_q8_1*)": [
+          8,
+          12
+        ],
+        "void strata::kernels::(anonymous namespace)::s27_down_kernel<7, true, 4, true>(unsigned long long const*, int const*, int const*, int const*, block_q8_1 const*, strata::kernels::NativeExpertLayout, float*)": [
+          12,
+          12
+        ],
+        "void strata::kernels::native_gu_lds_kernel<21, 0, false>(unsigned long long const*, int const*, int const*, int const*, block_q8_1 const*, strata::kernels::NativeExpertLayout, float*, float*)": [
+          8,
+          4
+        ],
+        "void strata::kernels::native_gu_lds_kernel<21, 1, true>(unsigned long long const*, int const*, int const*, int const*, block_q8_1 const*, strata::kernels::NativeExpertLayout, float*, float*)": [
+          8,
+          8
+        ]
+      }
+    },
+    "engine/src/kernels/cuda/verify_kernels.cu": {
+      "deps_sha256": "c6a668f00091ea2b8d119870b75530571ed4abe7ce60e4ba88f96ab643510353",
+      "entries": {
+        "strata::kernels::(anonymous namespace)::gdn_deferred_kernel(strata::kernels::GdnDeferredGroups, float const*, int, float const*, float const*, float const*, float const*, float, float*, int, int)": [
+          28,
+          28
+        ]
+      }
+    },
+    "engine/src/prefill/moe_fused_iq.cu": {
+      "deps_sha256": "b489675fda2dd5fc6d56b3b7c4afbb1b7b24ff2b95510e5f86ec859ae15b40a0",
+      "entries": {
+        "void strata::prefill::fused::(anonymous namespace)::native_kernel<12, false, 2, 512, false>(std::conditional<(512)==(512), strata::prefill::fused::Batch, strata::prefill::fused::WideBatch>::type, strata::prefill::fused::NativeGeom, strata::prefill::fused::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          84,
+          96
+        ],
+        "void strata::prefill::fused::(anonymous namespace)::native_kernel<12, false, 4, 512, false>(std::conditional<(512)==(512), strata::prefill::fused::Batch, strata::prefill::fused::WideBatch>::type, strata::prefill::fused::NativeGeom, strata::prefill::fused::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          68,
+          76
+        ],
+        "void strata::prefill::fused::(anonymous namespace)::native_kernel<12, true, 2, 512, false>(std::conditional<(512)==(512), strata::prefill::fused::Batch, strata::prefill::fused::WideBatch>::type, strata::prefill::fused::NativeGeom, strata::prefill::fused::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          68,
+          80
+        ],
+        "void strata::prefill::fused::(anonymous namespace)::native_kernel<12, true, 4, 512, false>(std::conditional<(512)==(512), strata::prefill::fused::Batch, strata::prefill::fused::WideBatch>::type, strata::prefill::fused::NativeGeom, strata::prefill::fused::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          68,
+          72
+        ],
+        "void strata::prefill::fused::(anonymous namespace)::native_kernel<13, false, 2, 512, false>(std::conditional<(512)==(512), strata::prefill::fused::Batch, strata::prefill::fused::WideBatch>::type, strata::prefill::fused::NativeGeom, strata::prefill::fused::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          72,
+          68
+        ],
+        "void strata::prefill::fused::(anonymous namespace)::native_kernel<13, false, 4, 512, false>(std::conditional<(512)==(512), strata::prefill::fused::Batch, strata::prefill::fused::WideBatch>::type, strata::prefill::fused::NativeGeom, strata::prefill::fused::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          104,
+          108
+        ],
+        "void strata::prefill::fused::(anonymous namespace)::native_kernel<13, true, 2, 512, false>(std::conditional<(512)==(512), strata::prefill::fused::Batch, strata::prefill::fused::WideBatch>::type, strata::prefill::fused::NativeGeom, strata::prefill::fused::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          64,
+          72
+        ],
+        "void strata::prefill::fused::(anonymous namespace)::native_kernel<13, true, 4, 512, false>(std::conditional<(512)==(512), strata::prefill::fused::Batch, strata::prefill::fused::WideBatch>::type, strata::prefill::fused::NativeGeom, strata::prefill::fused::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          76,
+          84
+        ],
+        "void strata::prefill::fused::(anonymous namespace)::native_kernel<14, false, 2, 512, false>(std::conditional<(512)==(512), strata::prefill::fused::Batch, strata::prefill::fused::WideBatch>::type, strata::prefill::fused::NativeGeom, strata::prefill::fused::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          8,
+          8
+        ],
+        "void strata::prefill::fused::(anonymous namespace)::native_kernel<14, false, 4, 512, false>(std::conditional<(512)==(512), strata::prefill::fused::Batch, strata::prefill::fused::WideBatch>::type, strata::prefill::fused::NativeGeom, strata::prefill::fused::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          40,
+          40
+        ],
+        "void strata::prefill::fused::(anonymous namespace)::native_kernel<14, true, 2, 512, false>(std::conditional<(512)==(512), strata::prefill::fused::Batch, strata::prefill::fused::WideBatch>::type, strata::prefill::fused::NativeGeom, strata::prefill::fused::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          104,
+          120
+        ],
+        "void strata::prefill::fused::(anonymous namespace)::native_kernel<14, true, 4, 512, false>(std::conditional<(512)==(512), strata::prefill::fused::Batch, strata::prefill::fused::WideBatch>::type, strata::prefill::fused::NativeGeom, strata::prefill::fused::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          84,
+          104
+        ],
+        "void strata::prefill::fused::(anonymous namespace)::native_kernel<144, true, 2, 512, false>(std::conditional<(512)==(512), strata::prefill::fused::Batch, strata::prefill::fused::WideBatch>::type, strata::prefill::fused::NativeGeom, strata::prefill::fused::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          12,
+          12
+        ],
+        "void strata::prefill::fused::(anonymous namespace)::native_kernel<144, true, 4, 512, false>(std::conditional<(512)==(512), strata::prefill::fused::Batch, strata::prefill::fused::WideBatch>::type, strata::prefill::fused::NativeGeom, strata::prefill::fused::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          12,
+          12
+        ],
+        "void strata::prefill::fused::(anonymous namespace)::native_kernel<16, true, 2, 256, false>(std::conditional<(256)==(512), strata::prefill::fused::Batch, strata::prefill::fused::WideBatch>::type, strata::prefill::fused::NativeGeom, strata::prefill::fused::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          8,
+          8
+        ],
+        "void strata::prefill::fused::(anonymous namespace)::native_kernel<16, true, 2, 512, false>(std::conditional<(512)==(512), strata::prefill::fused::Batch, strata::prefill::fused::WideBatch>::type, strata::prefill::fused::NativeGeom, strata::prefill::fused::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          8,
+          8
+        ],
+        "void strata::prefill::fused::(anonymous namespace)::native_kernel<16, true, 4, 512, false>(std::conditional<(512)==(512), strata::prefill::fused::Batch, strata::prefill::fused::WideBatch>::type, strata::prefill::fused::NativeGeom, strata::prefill::fused::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          8,
+          8
+        ],
+        "void strata::prefill::fused::(anonymous namespace)::native_kernel<17, false, 2, 512, false>(std::conditional<(512)==(512), strata::prefill::fused::Batch, strata::prefill::fused::WideBatch>::type, strata::prefill::fused::NativeGeom, strata::prefill::fused::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          36,
+          36
+        ],
+        "void strata::prefill::fused::(anonymous namespace)::native_kernel<17, false, 4, 512, false>(std::conditional<(512)==(512), strata::prefill::fused::Batch, strata::prefill::fused::WideBatch>::type, strata::prefill::fused::NativeGeom, strata::prefill::fused::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          36,
+          36
+        ],
+        "void strata::prefill::fused::(anonymous namespace)::native_kernel<17, true, 2, 256, false>(std::conditional<(256)==(512), strata::prefill::fused::Batch, strata::prefill::fused::WideBatch>::type, strata::prefill::fused::NativeGeom, strata::prefill::fused::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          36,
+          32
+        ],
+        "void strata::prefill::fused::(anonymous namespace)::native_kernel<17, true, 2, 512, false>(std::conditional<(512)==(512), strata::prefill::fused::Batch, strata::prefill::fused::WideBatch>::type, strata::prefill::fused::NativeGeom, strata::prefill::fused::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          44,
+          40
+        ],
+        "void strata::prefill::fused::(anonymous namespace)::native_kernel<17, true, 4, 512, false>(std::conditional<(512)==(512), strata::prefill::fused::Batch, strata::prefill::fused::WideBatch>::type, strata::prefill::fused::NativeGeom, strata::prefill::fused::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          44,
+          40
+        ],
+        "void strata::prefill::fused::(anonymous namespace)::native_kernel<18, true, 4, 512, false>(std::conditional<(512)==(512), strata::prefill::fused::Batch, strata::prefill::fused::WideBatch>::type, strata::prefill::fused::NativeGeom, strata::prefill::fused::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          12,
+          12
+        ],
+        "void strata::prefill::fused::(anonymous namespace)::native_kernel<20, false, 4, 512, false>(std::conditional<(512)==(512), strata::prefill::fused::Batch, strata::prefill::fused::WideBatch>::type, strata::prefill::fused::NativeGeom, strata::prefill::fused::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          4,
+          4
+        ],
+        "void strata::prefill::fused::(anonymous namespace)::native_kernel<21, false, 2, 512, false>(std::conditional<(512)==(512), strata::prefill::fused::Batch, strata::prefill::fused::WideBatch>::type, strata::prefill::fused::NativeGeom, strata::prefill::fused::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          8,
+          8
+        ],
+        "void strata::prefill::fused::(anonymous namespace)::native_kernel<21, false, 4, 512, false>(std::conditional<(512)==(512), strata::prefill::fused::Batch, strata::prefill::fused::WideBatch>::type, strata::prefill::fused::NativeGeom, strata::prefill::fused::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          8,
+          8
+        ],
+        "void strata::prefill::fused::(anonymous namespace)::native_kernel<21, true, 2, 512, false>(std::conditional<(512)==(512), strata::prefill::fused::Batch, strata::prefill::fused::WideBatch>::type, strata::prefill::fused::NativeGeom, strata::prefill::fused::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          4,
+          4
+        ],
+        "void strata::prefill::fused::(anonymous namespace)::native_kernel<21, true, 4, 512, false>(std::conditional<(512)==(512), strata::prefill::fused::Batch, strata::prefill::fused::WideBatch>::type, strata::prefill::fused::NativeGeom, strata::prefill::fused::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          16,
+          16
+        ],
+        "void strata::prefill::fused::(anonymous namespace)::native_kernel<22, false, 2, 512, false>(std::conditional<(512)==(512), strata::prefill::fused::Batch, strata::prefill::fused::WideBatch>::type, strata::prefill::fused::NativeGeom, strata::prefill::fused::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          36,
+          36
+        ],
+        "void strata::prefill::fused::(anonymous namespace)::native_kernel<22, false, 4, 512, false>(std::conditional<(512)==(512), strata::prefill::fused::Batch, strata::prefill::fused::WideBatch>::type, strata::prefill::fused::NativeGeom, strata::prefill::fused::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          36,
+          36
+        ],
+        "void strata::prefill::fused::(anonymous namespace)::native_kernel<22, true, 2, 256, false>(std::conditional<(256)==(512), strata::prefill::fused::Batch, strata::prefill::fused::WideBatch>::type, strata::prefill::fused::NativeGeom, strata::prefill::fused::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          40,
+          36
+        ],
+        "void strata::prefill::fused::(anonymous namespace)::native_kernel<22, true, 2, 512, false>(std::conditional<(512)==(512), strata::prefill::fused::Batch, strata::prefill::fused::WideBatch>::type, strata::prefill::fused::NativeGeom, strata::prefill::fused::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          56,
+          96
+        ],
+        "void strata::prefill::fused::(anonymous namespace)::native_kernel<22, true, 4, 512, false>(std::conditional<(512)==(512), strata::prefill::fused::Batch, strata::prefill::fused::WideBatch>::type, strata::prefill::fused::NativeGeom, strata::prefill::fused::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          44,
+          40
+        ],
+        "void strata::prefill::fused::(anonymous namespace)::native_kernel<23, false, 4, 512, false>(std::conditional<(512)==(512), strata::prefill::fused::Batch, strata::prefill::fused::WideBatch>::type, strata::prefill::fused::NativeGeom, strata::prefill::fused::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          8,
+          8
+        ],
+        "void strata::prefill::fused::(anonymous namespace)::native_kernel<23, true, 2, 256, false>(std::conditional<(256)==(512), strata::prefill::fused::Batch, strata::prefill::fused::WideBatch>::type, strata::prefill::fused::NativeGeom, strata::prefill::fused::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          4,
+          4
+        ],
+        "void strata::prefill::fused::(anonymous namespace)::native_kernel<40, false, 2, 512, false>(std::conditional<(512)==(512), strata::prefill::fused::Batch, strata::prefill::fused::WideBatch>::type, strata::prefill::fused::NativeGeom, strata::prefill::fused::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          28,
+          28
+        ],
+        "void strata::prefill::fused::(anonymous namespace)::native_kernel<40, false, 4, 512, false>(std::conditional<(512)==(512), strata::prefill::fused::Batch, strata::prefill::fused::WideBatch>::type, strata::prefill::fused::NativeGeom, strata::prefill::fused::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          28,
+          28
+        ],
+        "void strata::prefill::fused::(anonymous namespace)::native_kernel<40, true, 2, 512, false>(std::conditional<(512)==(512), strata::prefill::fused::Batch, strata::prefill::fused::WideBatch>::type, strata::prefill::fused::NativeGeom, strata::prefill::fused::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          44,
+          36
+        ],
+        "void strata::prefill::fused::(anonymous namespace)::native_kernel<40, true, 4, 512, false>(std::conditional<(512)==(512), strata::prefill::fused::Batch, strata::prefill::fused::WideBatch>::type, strata::prefill::fused::NativeGeom, strata::prefill::fused::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          44,
+          36
+        ],
+        "void strata::prefill::fused::(anonymous namespace)::native_kernel<42, false, 2, 256, false>(std::conditional<(256)==(512), strata::prefill::fused::Batch, strata::prefill::fused::WideBatch>::type, strata::prefill::fused::NativeGeom, strata::prefill::fused::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          4,
+          4
+        ],
+        "void strata::prefill::fused::(anonymous namespace)::native_kernel<42, true, 2, 256, false>(std::conditional<(256)==(512), strata::prefill::fused::Batch, strata::prefill::fused::WideBatch>::type, strata::prefill::fused::NativeGeom, strata::prefill::fused::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          8,
+          8
+        ],
+        "void strata::prefill::fused::(anonymous namespace)::native_kernel<42, true, 2, 512, false>(std::conditional<(512)==(512), strata::prefill::fused::Batch, strata::prefill::fused::WideBatch>::type, strata::prefill::fused::NativeGeom, strata::prefill::fused::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          8,
+          8
+        ],
+        "void strata::prefill::fused::(anonymous namespace)::native_kernel<42, true, 4, 512, false>(std::conditional<(512)==(512), strata::prefill::fused::Batch, strata::prefill::fused::WideBatch>::type, strata::prefill::fused::NativeGeom, strata::prefill::fused::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          8,
+          8
+        ],
+        "void strata::prefill::fused::(anonymous namespace)::native_kernel<6, false, 4, 512, false>(std::conditional<(512)==(512), strata::prefill::fused::Batch, strata::prefill::fused::WideBatch>::type, strata::prefill::fused::NativeGeom, strata::prefill::fused::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          4,
+          4
+        ],
+        "void strata::prefill::fused::(anonymous namespace)::native_kernel<7, false, 2, 512, false>(std::conditional<(512)==(512), strata::prefill::fused::Batch, strata::prefill::fused::WideBatch>::type, strata::prefill::fused::NativeGeom, strata::prefill::fused::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          64,
+          68
+        ],
+        "void strata::prefill::fused::(anonymous namespace)::native_kernel<7, false, 4, 512, false>(std::conditional<(512)==(512), strata::prefill::fused::Batch, strata::prefill::fused::WideBatch>::type, strata::prefill::fused::NativeGeom, strata::prefill::fused::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          64,
+          68
+        ],
+        "void strata::prefill::fused::(anonymous namespace)::native_kernel_dm16<12, 2>(strata::prefill::fused::Batch, strata::prefill::fused::NativeGeom, strata::prefill::fused::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          84,
+          96
+        ],
+        "void strata::prefill::fused::(anonymous namespace)::native_kernel_dm16<12, 4>(strata::prefill::fused::Batch, strata::prefill::fused::NativeGeom, strata::prefill::fused::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          68,
+          76
+        ],
+        "void strata::prefill::fused::(anonymous namespace)::native_kernel_dm16<13, 2>(strata::prefill::fused::Batch, strata::prefill::fused::NativeGeom, strata::prefill::fused::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          72,
+          68
+        ],
+        "void strata::prefill::fused::(anonymous namespace)::native_kernel_dm16<13, 4>(strata::prefill::fused::Batch, strata::prefill::fused::NativeGeom, strata::prefill::fused::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          104,
+          108
+        ],
+        "void strata::prefill::fused::(anonymous namespace)::native_kernel_dm16<14, 2>(strata::prefill::fused::Batch, strata::prefill::fused::NativeGeom, strata::prefill::fused::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          8,
+          8
+        ],
+        "void strata::prefill::fused::(anonymous namespace)::native_kernel_dm16<14, 4>(strata::prefill::fused::Batch, strata::prefill::fused::NativeGeom, strata::prefill::fused::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          40,
+          40
+        ],
+        "void strata::prefill::fused::(anonymous namespace)::queued_kernel<13, false>(strata::prefill::fused::Batch, strata::prefill::fused::NativeGeom, strata::prefill::fused::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          24,
+          24
+        ],
+        "void strata::prefill::fused::(anonymous namespace)::queued_kernel<13, true>(strata::prefill::fused::Batch, strata::prefill::fused::NativeGeom, strata::prefill::fused::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          32,
+          32
+        ],
+        "void strata::prefill::fused::(anonymous namespace)::queued_kernel<14, false>(strata::prefill::fused::Batch, strata::prefill::fused::NativeGeom, strata::prefill::fused::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          36,
+          36
+        ],
+        "void strata::prefill::fused::(anonymous namespace)::whole_stage_kernel<13, false, 2, 2, 512, false>(strata::prefill::fused::Batch, strata::prefill::fused::NativeGeom, strata::prefill::fused::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          44,
+          48
+        ],
+        "void strata::prefill::fused::(anonymous namespace)::whole_stage_kernel<13, true, 2, 2, 512, false>(strata::prefill::fused::Batch, strata::prefill::fused::NativeGeom, strata::prefill::fused::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          16,
+          16
+        ],
+        "void strata::prefill::fused::(anonymous namespace)::whole_stage_kernel<14, false, 2, 2, 512, false>(strata::prefill::fused::Batch, strata::prefill::fused::NativeGeom, strata::prefill::fused::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          60,
+          72
+        ]
+      }
+    },
+    "engine/src/prefill/moe_fused_iq_q36.cu": {
+      "deps_sha256": "806168c3e16835c8217637f3f95bf414f6b29a1d8e815640b0b05a72806d053f",
+      "entries": {
+        "void strata::prefill::fused_q36::(anonymous namespace)::native_kernel<11, true, 2, 512, false>(std::conditional<(512)==(512), strata::prefill::fused_q36::Batch, strata::prefill::fused_q36::WideBatch>::type, strata::prefill::fused_q36::NativeGeom, strata::prefill::fused_q36::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          32,
+          32
+        ],
+        "void strata::prefill::fused_q36::(anonymous namespace)::native_kernel<12, false, 2, 512, false>(std::conditional<(512)==(512), strata::prefill::fused_q36::Batch, strata::prefill::fused_q36::WideBatch>::type, strata::prefill::fused_q36::NativeGeom, strata::prefill::fused_q36::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          84,
+          96
+        ],
+        "void strata::prefill::fused_q36::(anonymous namespace)::native_kernel<12, false, 4, 512, false>(std::conditional<(512)==(512), strata::prefill::fused_q36::Batch, strata::prefill::fused_q36::WideBatch>::type, strata::prefill::fused_q36::NativeGeom, strata::prefill::fused_q36::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          68,
+          76
+        ],
+        "void strata::prefill::fused_q36::(anonymous namespace)::native_kernel<12, true, 2, 512, false>(std::conditional<(512)==(512), strata::prefill::fused_q36::Batch, strata::prefill::fused_q36::WideBatch>::type, strata::prefill::fused_q36::NativeGeom, strata::prefill::fused_q36::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          68,
+          80
+        ],
+        "void strata::prefill::fused_q36::(anonymous namespace)::native_kernel<12, true, 4, 512, false>(std::conditional<(512)==(512), strata::prefill::fused_q36::Batch, strata::prefill::fused_q36::WideBatch>::type, strata::prefill::fused_q36::NativeGeom, strata::prefill::fused_q36::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          68,
+          72
+        ],
+        "void strata::prefill::fused_q36::(anonymous namespace)::native_kernel<13, false, 2, 512, false>(std::conditional<(512)==(512), strata::prefill::fused_q36::Batch, strata::prefill::fused_q36::WideBatch>::type, strata::prefill::fused_q36::NativeGeom, strata::prefill::fused_q36::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          72,
+          68
+        ],
+        "void strata::prefill::fused_q36::(anonymous namespace)::native_kernel<13, false, 4, 512, false>(std::conditional<(512)==(512), strata::prefill::fused_q36::Batch, strata::prefill::fused_q36::WideBatch>::type, strata::prefill::fused_q36::NativeGeom, strata::prefill::fused_q36::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          104,
+          108
+        ],
+        "void strata::prefill::fused_q36::(anonymous namespace)::native_kernel<13, true, 2, 512, false>(std::conditional<(512)==(512), strata::prefill::fused_q36::Batch, strata::prefill::fused_q36::WideBatch>::type, strata::prefill::fused_q36::NativeGeom, strata::prefill::fused_q36::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          64,
+          72
+        ],
+        "void strata::prefill::fused_q36::(anonymous namespace)::native_kernel<13, true, 4, 512, false>(std::conditional<(512)==(512), strata::prefill::fused_q36::Batch, strata::prefill::fused_q36::WideBatch>::type, strata::prefill::fused_q36::NativeGeom, strata::prefill::fused_q36::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          76,
+          84
+        ],
+        "void strata::prefill::fused_q36::(anonymous namespace)::native_kernel<14, false, 2, 512, false>(std::conditional<(512)==(512), strata::prefill::fused_q36::Batch, strata::prefill::fused_q36::WideBatch>::type, strata::prefill::fused_q36::NativeGeom, strata::prefill::fused_q36::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          8,
+          8
+        ],
+        "void strata::prefill::fused_q36::(anonymous namespace)::native_kernel<14, false, 4, 512, false>(std::conditional<(512)==(512), strata::prefill::fused_q36::Batch, strata::prefill::fused_q36::WideBatch>::type, strata::prefill::fused_q36::NativeGeom, strata::prefill::fused_q36::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          40,
+          40
+        ],
+        "void strata::prefill::fused_q36::(anonymous namespace)::native_kernel<14, true, 2, 512, false>(std::conditional<(512)==(512), strata::prefill::fused_q36::Batch, strata::prefill::fused_q36::WideBatch>::type, strata::prefill::fused_q36::NativeGeom, strata::prefill::fused_q36::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          64,
+          76
+        ],
+        "void strata::prefill::fused_q36::(anonymous namespace)::native_kernel<14, true, 4, 512, false>(std::conditional<(512)==(512), strata::prefill::fused_q36::Batch, strata::prefill::fused_q36::WideBatch>::type, strata::prefill::fused_q36::NativeGeom, strata::prefill::fused_q36::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          64,
+          64
+        ],
+        "void strata::prefill::fused_q36::(anonymous namespace)::native_kernel<144, true, 2, 512, false>(std::conditional<(512)==(512), strata::prefill::fused_q36::Batch, strata::prefill::fused_q36::WideBatch>::type, strata::prefill::fused_q36::NativeGeom, strata::prefill::fused_q36::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          8,
+          8
+        ],
+        "void strata::prefill::fused_q36::(anonymous namespace)::native_kernel<144, true, 4, 512, false>(std::conditional<(512)==(512), strata::prefill::fused_q36::Batch, strata::prefill::fused_q36::WideBatch>::type, strata::prefill::fused_q36::NativeGeom, strata::prefill::fused_q36::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          8,
+          8
+        ],
+        "void strata::prefill::fused_q36::(anonymous namespace)::native_kernel<16, true, 2, 256, false>(std::conditional<(256)==(512), strata::prefill::fused_q36::Batch, strata::prefill::fused_q36::WideBatch>::type, strata::prefill::fused_q36::NativeGeom, strata::prefill::fused_q36::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          32,
+          32
+        ],
+        "void strata::prefill::fused_q36::(anonymous namespace)::native_kernel<17, true, 2, 256, false>(std::conditional<(256)==(512), strata::prefill::fused_q36::Batch, strata::prefill::fused_q36::WideBatch>::type, strata::prefill::fused_q36::NativeGeom, strata::prefill::fused_q36::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          48,
+          52
+        ],
+        "void strata::prefill::fused_q36::(anonymous namespace)::native_kernel<17, true, 2, 512, false>(std::conditional<(512)==(512), strata::prefill::fused_q36::Batch, strata::prefill::fused_q36::WideBatch>::type, strata::prefill::fused_q36::NativeGeom, strata::prefill::fused_q36::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          36,
+          52
+        ],
+        "void strata::prefill::fused_q36::(anonymous namespace)::native_kernel<17, true, 4, 512, false>(std::conditional<(512)==(512), strata::prefill::fused_q36::Batch, strata::prefill::fused_q36::WideBatch>::type, strata::prefill::fused_q36::NativeGeom, strata::prefill::fused_q36::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          36,
+          52
+        ],
+        "void strata::prefill::fused_q36::(anonymous namespace)::native_kernel<20, false, 4, 512, false>(std::conditional<(512)==(512), strata::prefill::fused_q36::Batch, strata::prefill::fused_q36::WideBatch>::type, strata::prefill::fused_q36::NativeGeom, strata::prefill::fused_q36::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          4,
+          4
+        ],
+        "void strata::prefill::fused_q36::(anonymous namespace)::native_kernel<21, true, 2, 256, false>(std::conditional<(256)==(512), strata::prefill::fused_q36::Batch, strata::prefill::fused_q36::WideBatch>::type, strata::prefill::fused_q36::NativeGeom, strata::prefill::fused_q36::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          4,
+          4
+        ],
+        "void strata::prefill::fused_q36::(anonymous namespace)::native_kernel<22, true, 2, 256, false>(std::conditional<(256)==(512), strata::prefill::fused_q36::Batch, strata::prefill::fused_q36::WideBatch>::type, strata::prefill::fused_q36::NativeGeom, strata::prefill::fused_q36::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          44,
+          48
+        ],
+        "void strata::prefill::fused_q36::(anonymous namespace)::native_kernel<22, true, 2, 512, false>(std::conditional<(512)==(512), strata::prefill::fused_q36::Batch, strata::prefill::fused_q36::WideBatch>::type, strata::prefill::fused_q36::NativeGeom, strata::prefill::fused_q36::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          56,
+          60
+        ],
+        "void strata::prefill::fused_q36::(anonymous namespace)::native_kernel<22, true, 4, 512, false>(std::conditional<(512)==(512), strata::prefill::fused_q36::Batch, strata::prefill::fused_q36::WideBatch>::type, strata::prefill::fused_q36::NativeGeom, strata::prefill::fused_q36::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          36,
+          52
+        ],
+        "void strata::prefill::fused_q36::(anonymous namespace)::native_kernel<23, false, 4, 512, false>(std::conditional<(512)==(512), strata::prefill::fused_q36::Batch, strata::prefill::fused_q36::WideBatch>::type, strata::prefill::fused_q36::NativeGeom, strata::prefill::fused_q36::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          8,
+          8
+        ],
+        "void strata::prefill::fused_q36::(anonymous namespace)::native_kernel<23, true, 2, 256, false>(std::conditional<(256)==(512), strata::prefill::fused_q36::Batch, strata::prefill::fused_q36::WideBatch>::type, strata::prefill::fused_q36::NativeGeom, strata::prefill::fused_q36::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          4,
+          4
+        ],
+        "void strata::prefill::fused_q36::(anonymous namespace)::native_kernel<40, false, 2, 512, false>(std::conditional<(512)==(512), strata::prefill::fused_q36::Batch, strata::prefill::fused_q36::WideBatch>::type, strata::prefill::fused_q36::NativeGeom, strata::prefill::fused_q36::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          28,
+          28
+        ],
+        "void strata::prefill::fused_q36::(anonymous namespace)::native_kernel<40, false, 4, 512, false>(std::conditional<(512)==(512), strata::prefill::fused_q36::Batch, strata::prefill::fused_q36::WideBatch>::type, strata::prefill::fused_q36::NativeGeom, strata::prefill::fused_q36::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          28,
+          28
+        ],
+        "void strata::prefill::fused_q36::(anonymous namespace)::native_kernel<40, true, 2, 512, false>(std::conditional<(512)==(512), strata::prefill::fused_q36::Batch, strata::prefill::fused_q36::WideBatch>::type, strata::prefill::fused_q36::NativeGeom, strata::prefill::fused_q36::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          44,
+          60
+        ],
+        "void strata::prefill::fused_q36::(anonymous namespace)::native_kernel<40, true, 4, 512, false>(std::conditional<(512)==(512), strata::prefill::fused_q36::Batch, strata::prefill::fused_q36::WideBatch>::type, strata::prefill::fused_q36::NativeGeom, strata::prefill::fused_q36::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          44,
+          60
+        ],
+        "void strata::prefill::fused_q36::(anonymous namespace)::native_kernel<42, false, 2, 256, false>(std::conditional<(256)==(512), strata::prefill::fused_q36::Batch, strata::prefill::fused_q36::WideBatch>::type, strata::prefill::fused_q36::NativeGeom, strata::prefill::fused_q36::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          4,
+          4
+        ],
+        "void strata::prefill::fused_q36::(anonymous namespace)::native_kernel<42, true, 2, 256, false>(std::conditional<(256)==(512), strata::prefill::fused_q36::Batch, strata::prefill::fused_q36::WideBatch>::type, strata::prefill::fused_q36::NativeGeom, strata::prefill::fused_q36::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          16,
+          16
+        ],
+        "void strata::prefill::fused_q36::(anonymous namespace)::native_kernel<6, false, 4, 512, false>(std::conditional<(512)==(512), strata::prefill::fused_q36::Batch, strata::prefill::fused_q36::WideBatch>::type, strata::prefill::fused_q36::NativeGeom, strata::prefill::fused_q36::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          4,
+          4
+        ],
+        "void strata::prefill::fused_q36::(anonymous namespace)::native_kernel<7, false, 2, 512, false>(std::conditional<(512)==(512), strata::prefill::fused_q36::Batch, strata::prefill::fused_q36::WideBatch>::type, strata::prefill::fused_q36::NativeGeom, strata::prefill::fused_q36::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          64,
+          68
+        ],
+        "void strata::prefill::fused_q36::(anonymous namespace)::native_kernel<7, false, 4, 512, false>(std::conditional<(512)==(512), strata::prefill::fused_q36::Batch, strata::prefill::fused_q36::WideBatch>::type, strata::prefill::fused_q36::NativeGeom, strata::prefill::fused_q36::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          64,
+          68
+        ],
+        "void strata::prefill::fused_q36::(anonymous namespace)::native_kernel_dm16<12, 2>(strata::prefill::fused_q36::Batch, strata::prefill::fused_q36::NativeGeom, strata::prefill::fused_q36::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          84,
+          96
+        ],
+        "void strata::prefill::fused_q36::(anonymous namespace)::native_kernel_dm16<12, 4>(strata::prefill::fused_q36::Batch, strata::prefill::fused_q36::NativeGeom, strata::prefill::fused_q36::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          68,
+          76
+        ],
+        "void strata::prefill::fused_q36::(anonymous namespace)::native_kernel_dm16<13, 2>(strata::prefill::fused_q36::Batch, strata::prefill::fused_q36::NativeGeom, strata::prefill::fused_q36::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          72,
+          68
+        ],
+        "void strata::prefill::fused_q36::(anonymous namespace)::native_kernel_dm16<13, 4>(strata::prefill::fused_q36::Batch, strata::prefill::fused_q36::NativeGeom, strata::prefill::fused_q36::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          104,
+          108
+        ],
+        "void strata::prefill::fused_q36::(anonymous namespace)::native_kernel_dm16<14, 2>(strata::prefill::fused_q36::Batch, strata::prefill::fused_q36::NativeGeom, strata::prefill::fused_q36::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          8,
+          8
+        ],
+        "void strata::prefill::fused_q36::(anonymous namespace)::native_kernel_dm16<14, 4>(strata::prefill::fused_q36::Batch, strata::prefill::fused_q36::NativeGeom, strata::prefill::fused_q36::(anonymous namespace)::Tables, unsigned char const*, int const*, unsigned char*, float*)": [
+          40,
+          40
+        ]
+      }
+    }
+  },
+  "geometry": "agnes_31_flash",
+  "sm": "sm_86",
+  "toolkit": "12.8.93",
+  "upstream": "5a390ff9c9b4091b4dfa290328e0588fcdf18537"
+}
