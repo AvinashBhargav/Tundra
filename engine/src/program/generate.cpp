@@ -25979,7 +25979,9 @@ int main(int argc, char** argv) {
             int64_t read_pages = 0;
             if (reading) {
                 reading->count = pcb::prefill_rows(reading->remaining, sp.chunk(), o.max_batched_tokens, S);
-                if (reading->count)
+                // A lone writer must never be evicted to fund the reader.
+                // Its own page demand still goes through normal admission.
+                if (reading->count && A > 1)
                     read_pages = strata::core::shared_kv_estimate_write_pages(ss, reading->pos, reading->count);
             }
             auto batch_evict_or_drop_victim = [&](bool force_victim) -> bool {
@@ -26147,14 +26149,33 @@ int main(int argc, char** argv) {
                         strata::kernels::frost_moe_wide_scratch_bytes, strata::kernels::frost_exact_batch_parity()};
                     if (wide_enabled || ops.exact) frost = &ops;
 #endif
-                    if (!sp.run_suffix_batch(segs, err, &residual, reading->canonical, frost) ||
-                        !ver.sample_packed(rows, S, tok, pos, residual, outb, err)) {
+                    if (!sp.run_suffix_batch(segs, err, &residual, reading->canonical, frost)) {
+                        // KV preparation precedes all recurrent state updates.
+                        // Fence any earlier page copies before reusing a writer
+                        // on the verifier stream. Never retry a sampling error.
+                        if (!strata::core::shared_kv_is_pool_oom_error(err) ||
+                            cudaPeekAtLastError() != cudaSuccess || !sp.idle(err)) {
+                            std::fprintf(stderr, "mixed batch failed: %s\n", err.c_str());
+                            return false;
+                        }
+                        std::fprintf(stderr, "mixed batch: deferring reader under page pressure (%s)\n", err.c_str());
+                        err.clear();
+                        reading->residual = nullptr;
+                        if (A > 1 && skv_retries < (int)bs.size() + 4 && batch_evict_or_drop_victim(true)) {
+                            ++skv_retries;
+                            next_slot = saved_next_slot;
+                            strata::core::progress().busy.store(was_busy);
+                            goto retry_batch_df2;
+                        }
+                        if (batch_fatal_swap || !err.empty()) return false;
+                    } else if (!ver.sample_packed(rows, S, tok, pos, residual, outb, err)) {
                         std::fprintf(stderr, "mixed batch failed: %s\n", err.c_str());
                         return false;
+                    } else {
+                        reading->decode = S;
+                        reading->residual = residual + S * g.hc * g.n_embd;
+                        packed = true;
                     }
-                    reading->decode = S;
-                    reading->residual = residual + S * g.hc * g.n_embd;
-                    packed = true;
                 } else {
                     static bool reported = false;
                     if (!reported) std::fprintf(stderr, "mixed batch unavailable: %s\n", why.c_str());
@@ -34656,7 +34677,7 @@ int main(int argc, char** argv) {
             if (shared_kv_oom_abort) {
                 release_main_shared_kv();
                 std::fprintf(stderr, "strata serve: %s\n", err.c_str());
-                std::printf("ERR %s\n", err.c_str());
+                std::printf("ERR %s\n", channels ? "pool_exhausted" : err.c_str());
                 std::fflush(stdout);
                 continue;
             }
