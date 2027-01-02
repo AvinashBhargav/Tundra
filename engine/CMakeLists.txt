@@ -1494,6 +1494,11 @@ if(STRATA_BUILD_DSV41 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/dsv41/CMakeLis
   add_subdirectory(src/dsv41 dsv41)
 endif()
 
+# ---- Wide fixed-VA GDN conv/step/commit kernels (T <= 32 runs) ----
+if(STRATA_ENABLE_CUDA AND NOT STRATA_ENABLE_HIP AND NOT STRATA_HIP_GFX906 AND TARGET strata_kernels)
+  target_sources(strata_kernels PRIVATE src/kernels/cuda/gdn_wide.cu)
+endif()
+
 # ---- rmsnorm_batch_invariance_test: 0-ULP row-wise RMSNorm invariance across verify widths T=1..16 ----
 if(STRATA_BUILD_TESTS)
   if(STRATA_ENABLE_CUDA AND NOT STRATA_ENABLE_HIP AND NOT STRATA_HIP_GFX906 AND TARGET strata_kernels)
@@ -1541,6 +1546,22 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(batch_step_desc_host_test PRIVATE include)
   target_compile_features(batch_step_desc_host_test PRIVATE cxx_std_17)
   add_test(NAME batch_step_desc_host_test COMMAND batch_step_desc_host_test)
+
+  # ---- pcb_wide_kernels_test: Wide KV append, online paged FlashDecoding, and GDN commit GPU tests ----
+  if(STRATA_ENABLE_CUDA AND NOT STRATA_ENABLE_HIP AND NOT STRATA_HIP_GFX906 AND TARGET strata_kernels)
+    add_executable(pcb_wide_kernels_test tests/cuda/pcb_wide_kernels_test.cpp)
+    target_include_directories(pcb_wide_kernels_test PRIVATE
+      include
+      ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES}
+    )
+    target_compile_features(pcb_wide_kernels_test PRIVATE cxx_std_17)
+    target_link_libraries(pcb_wide_kernels_test PRIVATE strata_kernels CUDA::cudart)
+    if(AMPERE_PROFILE MATCHES "^AMPERE_(FIRST|PAIR|80)$")
+      set_target_properties(pcb_wide_kernels_test PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
+    endif()
+    add_test(NAME pcb_wide_kernels_test COMMAND pcb_wide_kernels_test)
+    set_tests_properties(pcb_wide_kernels_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  endif()
 endif()
 
 # ---- Tundra v2: the modular subsystems (src/modular), each built only when its directory is present ----

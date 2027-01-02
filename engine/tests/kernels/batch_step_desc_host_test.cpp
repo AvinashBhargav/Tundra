@@ -2,6 +2,7 @@
 // Host unit tests for the fixed-VA 6-domain BatchStepDesc ABI, overflow-safe
 // descriptor bounds, split/scratch sizing, and wide kernel descriptor layouts.
 #include "strata/kernels/batch_step_desc.hpp"
+#include "strata/kernels/gdn_wide.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/kernels/route_plan_wide.hpp"
@@ -669,6 +670,31 @@ void test_attn_wide_sizing_ubsan() {
     EXPECT(sk::qsa_decode_attn_wide_scratch_floats_checked(1, qs, INT_MAX) == 0ull);
 }
 
+void test_gdn_snapshot_sizing() {
+    float dummy = 0.0f;
+    sk::GdnPoolDesc pool{};
+    pool.base = &dummy;
+    pool.conv_offset_floats = sk::kGdnQ4LiteConvOffFloats;
+    pool.layer_stride_floats = sk::kGdnQ4LiteLayerFloats;
+    pool.n_gdn_layers = sk::kGdnQ4LiteLayers;
+    pool.slot_stride_floats = sk::kGdnQ4LiteSlotFloats;
+    pool.max_slots = 32;
+    pool.conv_channels = 8192;
+    pool.h_k = 16;
+    pool.h_v = 32;
+    pool.flags = sk::kGdnPoolFlagFp32;
+    pool.total_floats = 32ull * sk::kGdnQ4LiteSlotFloats;
+
+    EXPECT(sk::gdn_self_commit_snapshot_floats(pool, 4, 2) == 8ull * sk::kGdnQ4LiteLayerFloats);
+    EXPECT(sk::gdn_self_commit_snapshot_floats(pool, 0, 2) == 0ull);
+    EXPECT(sk::gdn_self_commit_snapshot_floats(pool, 33, 2) == 0ull);
+    EXPECT(sk::gdn_self_commit_snapshot_floats(pool, 4, 31) == 0ull);
+
+    auto bad = pool;
+    bad.flags = sk::kGdnPoolFlagBf16;
+    EXPECT(sk::gdn_self_commit_snapshot_floats(bad, 4, 2) == 0ull);
+}
+
 }  // namespace
 
 int main() {
@@ -679,6 +705,7 @@ int main() {
     test_batch_step_desc_validation();
     test_kv_append_desc_layout();
     test_attn_wide_sizing_ubsan();
+    test_gdn_snapshot_sizing();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "batch_step_desc_host_test: %d failure(s)\n", g_failures);
