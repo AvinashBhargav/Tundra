@@ -152,11 +152,13 @@ Probe probe(int ranks, const int* devices, TransportConfig config) {
             if (devices[i] == devices[j]) throw std::invalid_argument("duplicate GPU");
         cudaDeviceProp prop{};
         check(cudaGetDeviceProperties(&prop,devices[i]),"transport device");
-        if (prop.kernelExecTimeoutEnabled || !prop.unifiedAddressing) result.spin = false;
+        if (prop.kernelExecTimeoutEnabled || !prop.unifiedAddressing || (off && !prop.canMapHostMemory))
+            result.spin = false;
 #ifdef _WIN32
         if (!prop.tccDriver) result.spin = false;
 #endif
     }
+    if (auto* p = std::getenv("TUNDRA_MGPU_NO_SPIN"); p && std::atoi(p)) result.spin = false;
     if (off) return result;
     // Always verify the mapping in this process, including already-enabled links.
     struct Scratch {

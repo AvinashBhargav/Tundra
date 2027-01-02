@@ -6498,7 +6498,7 @@ int main(int argc, char** argv) {
         int saved = -1;
         if (cudaGetDevice(&saved) != cudaSuccess) return 2;
         int64_t free_mib = INT64_MAX;
-        const int ranks = tundra::frost::option("TUNDRA_TP_VIRTUAL") ? 1 : 2;
+        const int ranks = tundra::frost::hybrid ? 4 : tundra::frost::option("TUNDRA_TP_VIRTUAL") ? 1 : 2;
         for (int dev = 0; dev < ranks; ++dev) {
             size_t available = 0, total = 0;
             if (cudaSetDevice(dev) != cudaSuccess || cudaMemGetInfo(&available, &total) != cudaSuccess) {
@@ -6510,7 +6510,7 @@ int main(int argc, char** argv) {
         }
         if (cudaSetDevice(saved) != cudaSuccess) return 2;
         const bool compact = o.vram_reserve_given || ranks == 1 || !tundra::frost::local_attention();
-        const int cap = tundra::frost::prompt_rows(free_mib, compact, false);
+        const int cap = tundra::frost::prompt_rows(free_mib, compact, tundra::frost::hybrid);
         o.prefill_chunk = std::min<int64_t>(o.prefill_chunk, cap);
         o.prefill_auto = false;
         std::fprintf(stderr, "FROST prompt capacity=%lld min_free_mib=%lld reserve=%d\n",
@@ -12802,15 +12802,31 @@ int main(int argc, char** argv) {
 #endif
     strata::core::ExpertCache xcache;
 #ifdef TUNDRA_FROST_RUNNER
-    std::unique_ptr<tundra::frost::Parallel> tensor_group;
+    std::unique_ptr<tundra::frost::Parallel> tensor_group, final_group;
+    const int first_end = tundra::frost::hybrid ? 20 : 40;
+    auto rank_slots = [&](int begin, int end) {
+        std::vector<int64_t> slots;
+        const auto& layout = strata::kernels::cpu::expert_layout();
+        for (int l = begin; l < end; ++l) {
+            const auto& fmt = layout.fmt.at(l);
+            if (!tundra::frost::pair(fmt.gu_type,fmt.d_type,fmt.n_embd,fmt.n_ff)) return std::vector<int64_t>{};
+            slots.insert(slots.end(),256,fmt.bytes/2);
+        }
+        return slots;
+    };
     if (tundra::frost::tp2) {
         if (g.n_layers != 40 || g.n_expert != 256 || g.n_ff != 512 || o.native_preset.empty() ||
             (o.expert_cache > 0 && o.expert_cache != 10240) || o.batch > 1) {
             std::fprintf(stderr, "FROST TP2 requires a full 40x256 cache and single-slot execution\n");
             return 2;
         }
+        if (tundra::frost::hybrid && (stages.size()!=1 || stages.front()->dev!=2 ||
+            stages.front()->lb!=20 || stages.front()->le!=40 || o.pipeline_windows>0)) {
+            std::fprintf(stderr,"FROST TP2xPP2 requires two stages at layer 20 and a single verifier per stage\n");
+            return 2;
+        }
         o.no_prefill_borrow = true;
-        o.expert_cache = 10240;
+        o.expert_cache = first_end*256;
     }
 #endif
     // THE HEAD BEFORE THE CACHE: the native head and the logits are allocated above, before the expert arena (#620)
@@ -13690,14 +13706,9 @@ int main(int argc, char** argv) {
         // STRATA_TEST_CACHE_FAIL=N: the first N opens fail as an out-of-commit cudaMalloc does (tests the retry)
 #ifdef TUNDRA_FROST_RUNNER
         if (tundra::frost::tp2) {
-            sized_slots.clear();
-            const auto& lay = strata::kernels::cpu::expert_layout();
-            for (int l=0;l<40;++l) {
-                const auto& fmt=lay.fmt.at(l);
-                if (!tundra::frost::pair(fmt.gu_type,fmt.d_type,fmt.n_embd,fmt.n_ff)) return 2;
-                sized_slots.insert(sized_slots.end(),256,fmt.bytes/2);
-            }
-            o.expert_cache=10240;
+            sized_slots=rank_slots(0,first_end);
+            if (sized_slots.empty()) return 2;
+            o.expert_cache=first_end*256;
             o.expert_cache_per_layer=false;
         }
 #endif
@@ -13858,8 +13869,8 @@ int main(int argc, char** argv) {
 #ifdef TUNDRA_FROST_RUNNER
     if (tundra::frost::tp2) {
         try {
-            tensor_group=tundra::frost::load_parallel(o.native_preset,xcache,o.max_context,int(o.prefill_chunk));
-            tundra::frost::active=tensor_group.get();
+            tensor_group=tundra::frost::load_parallel(o.native_preset,xcache,o.max_context,int(o.prefill_chunk),
+                                                      0,first_end,0);
             prefilled=xcache.resident();
         } catch (const std::exception& e) {
             std::fprintf(stderr, "FROST TP2: %s\n", e.what());
@@ -14449,6 +14460,25 @@ int main(int argc, char** argv) {
                                        ? (int64_t) mtp.bind_bytes(st.head.row_bytes(), n_vocab) : 0;
         int64_t room = stage_room(st.dev, true, false) - draft_head;
         const strata::core::OnDevice on(st.dev);
+#ifdef TUNDRA_FROST_RUNNER
+        if (tundra::frost::hybrid) {
+            auto slots = rank_slots(st.lb,st.le);
+            st.cache.set_slot_guard(slot_guard);
+            if (slots.empty() || !st.cache.open_sized(slots,g.n_layers,g.n_expert,err)) {
+                std::fprintf(stderr,"FROST later stage cache: %s\n",err.c_str());
+                return 2;
+            }
+            try {
+                final_group=tundra::frost::load_parallel(o.native_preset,st.cache,o.max_context,int(o.prefill_chunk),
+                                                         st.lb,st.le,st.dev);
+            } catch (const std::exception& e) {
+                std::fprintf(stderr,"FROST later stage: %s\n",e.what());
+                return 2;
+            }
+            nib_st.emplace_back();
+            continue;
+        }
+#endif
 #if defined(STRATA_HAVE_DFLASH2)
         // DFlash2's own draft head and logits (and, in serve, the prompt staging) are bound on its card AFTER the caches, as the single card prices them (mtp_bind above): without
         // this term the last stage ended its load with 130-400 MiB less than the plan kept (the serve check's LOW at 8 and 12 GB).  Not under STRATA_DEFAULTS=026.
@@ -18631,6 +18661,20 @@ int main(int argc, char** argv) {
                 float*& h = hand[si];
                 const int dev_from = si == 0 ? strata::core::primary_device() : stages[si - 1]->dev;
                 const int dev_to = split_same ? dev_from : stages[si]->dev;
+#ifdef TUNDRA_FROST_RUNNER
+                if (tundra::frost::hybrid) {
+                    const strata::core::OnDevice on_dst(dev_to);
+                    const auto rc = tundra::frost::stage_peer ? cudaMalloc((void**)&h,hb)
+                        : cudaHostAlloc((void**)&h,hb,cudaHostAllocPortable);
+                    if (rc != cudaSuccess) {
+                        std::fprintf(stderr,"FROST stage boundary allocation: %s\n",cudaGetErrorString(rc));
+                        return 2;
+                    }
+                    std::fprintf(stderr,"FROST boundary verify_row=%zu prompt_row=%zu bytes\n",
+                                 hb/hrows,size_t(g.hc*g.n_embd*sizeof(float)));
+                    continue;
+                }
+#endif
                 bool p2p_allocated = false;
                 // STRATA_P2P_HANDOFF=1 (opt-in; #6023 did it whenever two cards can reach each other): the hand-off buffer sits in
                 // the next stage's VRAM and the stage before writes it over P2P; unset, it is pinned host memory as before
@@ -18638,7 +18682,11 @@ int main(int argc, char** argv) {
                     const char* v = ::strata::program::RuntimeConfig::value("STRATA_P2P_HANDOFF");
                     return v != nullptr && v[0] != '\0' && v[0] != '0';
                 }();
-                if (p2p_handoff && !split_same && dev_from != dev_to) {
+                if (p2p_handoff && !split_same && dev_from != dev_to
+#ifdef TUNDRA_FROST_RUNNER
+                    && !tundra::frost::force_host
+#endif
+                ) {
                     int can01 = 0, can10 = 0;
                     if (cudaDeviceCanAccessPeer(&can01, dev_from, dev_to) == cudaSuccess &&
                         cudaDeviceCanAccessPeer(&can10, dev_to, dev_from) == cudaSuccess && can01 && can10) {
@@ -18678,6 +18726,9 @@ int main(int argc, char** argv) {
             // writing stage's GPU, so the next stage's window is launched early and the host never syncs between
             // stages (Verifier::set_handoff_flags).  Not for --split-device 0 (both stages on one GPU).
             const bool overlap_asked = [] {
+#ifdef TUNDRA_FROST_RUNNER
+                if (tundra::frost::hybrid) return false;
+#endif
                 const char* v = ::strata::program::RuntimeConfig::value("STRATA_SPLIT_OVERLAP");
                 return v != nullptr && std::atoi(v) != 0;
             }();

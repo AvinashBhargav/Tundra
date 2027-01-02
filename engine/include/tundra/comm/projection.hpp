@@ -36,7 +36,8 @@ struct Projection {
         int available = 0, root = -1;
         check(cudaGetDeviceCount(&available));
         check(cudaGetDevice(&root));
-        if (available != ranks || root != 0 || rows < ranks * 32)
+        const bool pair = staged && available == 4 && root == 2;
+        if ((!pair && (available != ranks || root != 0)) || rows < ranks * 32)
             throw std::invalid_argument("mixed replica pair needs exactly two visible GPUs and logical GPU 0 as root");
         hidden = dim; vocab = rows; type = format; limit = max_batch;
         const char* force = std::getenv("STRATA_PEER_NO_P2P");
@@ -48,8 +49,8 @@ struct Projection {
             p.start = r ? split : 0;
             p.width = r ? rows - split : split;
             const size_t bytes = size_t(p.width) * max_batch * sizeof(float);
-            if (r) p.link.init(r, q, bytes, bounce);
-            Device current(r);
+            if (r) p.link.init(root+r, q, bytes, bounce);
+            Device current(root+r);
             check(cudaMalloc(&p.output, bytes));
             if (r) {
                 check(cudaMalloc(&p.input, q));

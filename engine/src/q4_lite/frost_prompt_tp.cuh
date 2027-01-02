@@ -4,24 +4,25 @@
 namespace pp = strata::prefill;
 struct PromptWorkspace {
     Buffer<float> residual,mix,out,inject,tmp;
-    int capacity{};
+    uint64_t bytes{};
     Buffer<uint16_t> bf,half;
     Buffer<int> steps;
     pp::Gemm gemm;
-    void prepare(cudaStream_t stream,int rows) {
+    void prepare(cudaStream_t stream,int rows,bool sharded) {
         if(tmp.ptr) return;
-        capacity=rows;
+        const int capacity=rows;
+        bytes=prompt_scratch(rows,sharded);
         std::string error;
         if(!gemm.init(stream,H*8192,error)) throw std::runtime_error(error);
         residual.alloc(capacity*D);
         mix.alloc(capacity*H); out.alloc(capacity*H); inject.alloc(capacity*4);
         bf.alloc(capacity*H); half.alloc(capacity*H); steps.alloc(capacity*kStepCount);
-        tmp.alloc(capacity*3*D);
+        tmp.alloc(bytes/sizeof(float));
     }
     Prompt view(Prompt p) {
         p.residual=residual.ptr; p.mixed=mix.ptr; p.block=out.ptr; p.inject=inject.ptr;
         p.bf=bf.ptr; p.half=half.ptr; p.steps=steps.ptr; p.ple=out.ptr; // PLE lands after the layer zero block is consumed.
-        p.scratch=tmp.ptr; p.gemm=&gemm; p.bytes=capacity*3*D*4;
+        p.scratch=tmp.ptr; p.gemm=&gemm; p.bytes=bytes;
         p.tap=p.land=nullptr;
         return p;
     }
@@ -97,7 +98,7 @@ struct LocalPrompt {
         if(auto* r16=compact()) {
             auto* alternate=r.gu.ptr+first*4;
             r16+=first*D;
-            if(half && l==Layers-1) {
+            if(half && l==x.end-1) {
                 pp::gr_write_r16(r16,block,alternate,4,count,s);
                 pp::gr_r16_to_f32(r16,residual,count*D,s);
                 return;
@@ -108,7 +109,7 @@ struct LocalPrompt {
                 throw std::runtime_error("unsupported TP R16 geometry");
             if(half && !p.tap_inputs && (p.tap || p.land))
                 pp::gr_r16_to_f32(r16,residual,count*D,s);
-        } else if(half && (l==0 || l==Layers-1)) {
+        } else if(half && (l==0 || l==x.end-1)) {
             pp::gr_write(residual,block,inject,4,count,s);
         } else {
             const auto& next=x.weights[l+half].hc[1-half];
@@ -122,10 +123,10 @@ struct LocalPrompt {
         auto* lo=reinterpret_cast<float*>(low+n*256);
         auto* rs=lo+n*256;
         auto* gated=rs+n*4;
-        room(gated+n*D);
+        room(rs+n*4);
         reset();
         auto* r16=compact();
-        bool fresh=!half && l<=1;
+        bool fresh=!half && (l<=1 || l==x.begin);
         if(fresh && r16) {
             pp::gr_f32_to_r16(p.residual,r16,n*D,s);
             pp::gr_norm_rs_r16(r16,a.w_norm,epsilon,rs,xn,n,s);
@@ -146,9 +147,15 @@ struct LocalPrompt {
         bool fused=n>=128 && (r16?pp::gr_upmix_r16(low,up,r16,rs,a.w_norm,p.mixed,p.bf,p.half,n,s)
                                   :pp::gr_upmix(low,up,p.residual,rs,a.w_norm,p.mixed,p.bf,p.half,n,s));
         if(!fused) {
-            gemm.bf16(low,up,gated,n,D,256);
-            if(r16) pp::gr_mix_r_r16(r16,rs,a.w_norm,gated,p.mixed,p.bf,n,s,p.half);
-            else pp::gr_mix_r(p.residual,rs,a.w_norm,gated,p.mixed,p.bf,n,s,p.half);
+            const int batch=int((p.bytes/sizeof(float)-(gated-base))/D);
+            if(!batch) throw std::runtime_error("TP HC fallback workspace");
+            for(int t=0;t<n;t+=batch) {
+                int count=std::min(n-t,batch);
+                room(gated+count*D);
+                gemm.bf16(low+t*256,up,gated,count,D,256);
+                if(r16) pp::gr_mix_r_r16(r16+t*D,rs+t*4,a.w_norm,gated,p.mixed+t*H,p.bf+t*H,count,s,p.half+t*H);
+                else pp::gr_mix_r(p.residual+t*D,rs+t*4,a.w_norm,gated,p.mixed+t*H,p.bf+t*H,count,s,p.half+t*H);
+            }
         }
         gemm.set_bf16_nocache(false);
         if(!r16 || fresh) gemm.bf16(xn,a.w_inject,p.inject,n,4,D);
@@ -159,7 +166,7 @@ struct LocalPrompt {
         gemm.native(y,8,layer.mixer.ptr,p.block,n,H,width);
     }
     void gdn() {
-        int c=x.channels,hv=c/256,gi=l-l/4;
+        int c=x.channels,hv=c/256,gi=l-l/4-3*(x.begin/4);
         float *qkv=base,*z=qkv+n*c,*h=z+n*c/2,*ab=h+n*c,*gate=ab+n*2*hv,*beta=gate+n*hv;
         auto* y=reinterpret_cast<uint16_t*>(beta+n*hv);
         room(y+n*c/2);
@@ -173,7 +180,7 @@ struct LocalPrompt {
         project(c/2,y);
     }
     void attention(const QsaAttnPools& pools,const QsaShapes& shape,int cells) {
-        int nh=int(shape.n_head),width=nh*256,kv=width/8,qi=l/4;
+        int nh=int(shape.n_head),width=nh*256,kv=width/8,qi=(l-x.begin)/4;
         float *qg=base,*q=qg+2*n*width,*k=q+n*width,*v=k+n*kv,*ik=v+n*kv,*iq=ik+n*128;
         int* pos=reinterpret_cast<int*>(iq+n*512);
         int* ids=pos+((22*n+3)&~3);
@@ -221,7 +228,9 @@ struct LocalPrompt {
             if(!scored && (old_sel || !qsa_block_scores_tc(idx.pooled,idx.dead,iq+t*512,steps,
                                                             b,x.blocks,shape,scores,s,active)))
                 qsa_block_scores(idx.pooled,idx.dead,iq+t*512,steps,b,x.blocks,shape,scores,s,active);
-            qsa_block_topk(scores,steps,b,x.blocks,x.cap,shape,ids+t*x.cap,s,active);
+            if(!scored || !qsa_block_topk_two_pass(scores,steps,b,tile,x.blocks,x.cap,shape,
+                                                    ids+t*x.cap,scratch,bytes,s))
+                qsa_block_topk(*p.selector,scores,steps,b,x.blocks,x.cap,shape,ids+t*x.cap,s,active);
         }
         // The gated output cannot alias q: other CTAs may still read it.
         auto* gated=reinterpret_cast<uint16_t*>(y);

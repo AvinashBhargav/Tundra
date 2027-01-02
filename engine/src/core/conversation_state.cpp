@@ -514,7 +514,7 @@ bool checkpoint_save(ConversationCheckpoint& c, const SessionState& ss, const Mo
 #endif
     ConversationStateSizes z;
     if (!checkpoint_targets(ss, g, c.ids.size(), z, error)) return false;
-    if (auto* tp=tundra::frost::recurrent) {
+    if (auto* tp=tundra::frost::stage_for(ss.layer_lo)) {
         try { tp->checkpoint(ss); }
         catch (const std::exception& e) { error=e.what(); return false; }
     }
@@ -642,7 +642,7 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
     ConversationStateSizes z;
     if (!conversation_session_sizes(g, ss, z, error)) return false;
     if (!sync(error)) return false;   // the copies below no longer ride the legacy stream's implicit ordering
-    if (auto* tp=tundra::frost::recurrent) tp->next=-1;
+    if (auto* tp=tundra::frost::stage_for(ss.layer_lo)) tp->next=-1;
     if (!prepare_deferred(nullptr, &ss, error)) return false;
     const auto& cgdn = ckpt_gdn(c);
     const auto& cple = ckpt_ple(c);

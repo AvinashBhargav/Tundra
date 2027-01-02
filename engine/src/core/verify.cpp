@@ -1202,7 +1202,8 @@ void Verifier::set_split_tap_forward(float* landing, int landing_device) {
 void Verifier::forward_stage_taps(int rows, bool wait_cs) {
     tap_fwd_rows_ = 0;
     if (tap_fwd_landing_ == nullptr || !tap_on_ || tap_layers_.empty() || device_ == tap_fwd_dev_ || batch_rec_ || rows <= 0) return;
-    if (!strata::core::p2p_topology_safe(device_, tap_fwd_dev_)) return;   // defer to host-staged gather_taps under strict IOMMU / PHB
+    if (tundra::frost::force_host || (tundra::frost::hybrid ? !tundra::frost::stage_peer :
+        !strata::core::p2p_topology_safe(device_, tap_fwd_dev_))) return;   // defer to host-staged gather_taps under strict IOMMU / PHB
     const OnDevice on_stage(device_);
     if (tap_cs_ == nullptr &&
         (cudaStreamCreateWithFlags(&tap_cs_, cudaStreamNonBlocking) != cudaSuccess ||
@@ -1268,7 +1269,9 @@ bool Verifier::gather_taps(float* landing, int landing_device, int row0, int row
             int slot0 = strata::core::tap_plan::slot0(tap_req_, tap_block_ ? strata::core::tap_plan::Style::BlockInput : strata::core::tap_plan::Style::Output,
                                                       (int) v->lb_, (int) g_->n_layers);
             const int64_t nv = (int64_t) v->tap_layers_.size();
-            if (v->device_ != landing_device && !strata::core::p2p_topology_safe(v->device_, landing_device)) {
+            if (v->device_ != landing_device && (tundra::frost::force_host ||
+                (tundra::frost::hybrid ? !tundra::frost::stage_peer :
+                 !strata::core::p2p_topology_safe(v->device_, landing_device)))) {
                 const size_t row_bytes = (size_t) (nv * N) * 4;
                 std::vector<uint8_t> stage((size_t) rows * row_bytes);
                 for (int r = 0; r < rows; ++r) {
@@ -2725,9 +2728,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #else
         if (hflag_in_d_ != nullptr && !batch_rec_) wait_handoff(hflag_in_d_, 1u, herr_d_, g_split_wait_ns, cs);
 #endif
-        copy_from_mapped(R_, hin, (int64_t) T * HC * N, cs);
-        copy_from_mapped(bo_, hin + (size_t) T * HC * N, (int64_t) T * N, cs);
-        copy_from_mapped(inj2_, hin + (size_t) T * (HC + 1) * N, (int64_t) T * HC, cs);
+        if (!tundra::frost::hybrid) {
+            copy_from_mapped(R_, hin, (int64_t) T * HC * N, cs);
+            copy_from_mapped(bo_, hin + (size_t) T * HC * N, (int64_t) T * N, cs);
+            copy_from_mapped(inj2_, hin + (size_t) T * (HC + 1) * N, (int64_t) T * HC, cs);
+        }
 #ifdef STRATA_WITH_LOOP
         // a cyclic visit on a later pass: the previous pass's core output - the residual itself on the wrap into the
         // core's first stage, else relayed after the hand-off (the workspace entry overwrites R, so never an alias)
@@ -5825,8 +5830,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         return true;
     };
 
-    if (auto* ranks=tundra::frost::recurrent) {
-        if (batch_rec_ || tree_rec_ || !ple_on || !ar_on() || T>8 || lb_!=0 || le_!=40) {
+    if (auto* ranks=tundra::frost::stage_for(lb_)) {
+        if (batch_rec_ || tree_rec_ || (ple_stage() && !ple_on) || !ar_on() || T>8) {
             err="TP2 requires a resident, linear 1..8 token window";
             return false;
         }
@@ -5834,6 +5839,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         tundra::frost::Window window{T,max_t_,R_,bo_,inj2_,hist_snap_,idx_raw_L_,tail_snap_,
                                      step_,m_step_,m_tok_,m_ple_,m_flag_,fuse_head_gr};
         window.self_commit=self_commit;
+        window.incoming=hand_in_;
+        window.outgoing=hand_out_;
 #if defined(STRATA_HAVE_DFLASH2)
         if (tap_on_) {
             window.tap_inputs=tap_block_;
@@ -5876,6 +5883,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #else
     if (le_ < g.n_layers) {   // a layer split's earlier stage: hand the residual on, no head
 #endif
+        if (tundra::frost::hybrid) return true; // The pair published its packed boundary.
         float* hout = hand_out_ + (size_t) hrow0 * HB;
         if (hflag_out_d_ != nullptr && !batch_rec_) {   // the overlapped split: payload + the next stage's flag
             handoff_publish(hout, R_, (int64_t) T * HC * N, bo_, (int64_t) T * N, inj2_, (int64_t) T * HC, hcount_d_,
@@ -6212,6 +6220,7 @@ void Verifier::invalidate_solo_graphs() {
     if (device_ < 0 || prelaunched_ != 0) return;
     const OnDevice on_dev(device_);
     if (cs_) (void) cudaStreamSynchronize(cs_);
+    if (auto* ranks=tundra::frost::stage_for(lb_)) ranks->invalidate();
     for (int s = 0; s < 2; ++s) {
         for (int t = 0; t <= strata::kernels::kVerifyLongT; ++t) {
             for (cudaGraphExec_t* e : {&exec_[s][t], &exec_nr_[s][t]})
@@ -6402,7 +6411,7 @@ bool Verifier::record_solo_graph(int T, bool is_tree, bool force_full_logits, cu
     cuda_provider::WindowPlan moe_plan;
     if (!prepare_window(T, false, is_tree, moe_plan, err)) return false;
 #endif
-    if (auto* ranks=tundra::frost::recurrent) {
+    if (auto* ranks=tundra::frost::stage_for(lb_)) {
         try { ranks->bind(*wt_,*ss_,max_t_); }
         catch (const std::exception& e) { err=e.what(); return false; }
     }
@@ -6424,8 +6433,10 @@ bool Verifier::record_solo_graph(int T, bool is_tree, bool force_full_logits, cu
 #endif
     force_full_logits_rec_ = false;
     tree_rec_ = false;
-    if (ok && tundra::frost::recurrent) tundra::frost::recurrent->end_head(cs_);
+    auto* group = tundra::frost::stage_for(lb_);
+    if (ok && group) group->end_head(cs_);
     const cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
+    if (group && (!ok || ce != cudaSuccess)) group->abort_capture();
     if (!ok) {
         if (graph) { cudaGraphDestroy(graph); graph = nullptr; }
         err = rerr;
@@ -6436,9 +6447,9 @@ bool Verifier::record_solo_graph(int T, bool is_tree, bool force_full_logits, cu
         err = std::string("verify: end capture: ") + cudaGetErrorString(ce);
         return false;
     }
-    if (auto* ranks=tundra::frost::recurrent) {
+    if (auto* ranks=tundra::frost::stage_for(lb_)) {
         try { ranks->instantiate(T,ranks->key(ar_off_,sel_long_,force_full_logits)); }
-        catch (const std::exception& e) { cudaGraphDestroy(graph); graph=nullptr; err=e.what(); return false; }
+        catch (const std::exception& e) { ranks->abort_capture(); cudaGraphDestroy(graph); graph=nullptr; err=e.what(); return false; }
     }
     return true;
 }
@@ -6719,7 +6730,7 @@ bool Verifier::capture_commit(std::string& err, const strata::core::FullSoloGrap
                                 (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
     const int64_t TS = (s.idx_block - 1) * ID;
     const int64_t HS = (int64_t) NG_HIST * NG_HC_DIM;
-    if (auto* ranks=tundra::frost::recurrent) {
+    if (auto* ranks=tundra::frost::stage_for(lb_)) {
         try { ranks->bind(*wt_,ss,max_t_); }
         catch (const std::exception& e) { err=e.what(); return false; }
     }
@@ -6731,7 +6742,7 @@ bool Verifier::capture_commit(std::string& err, const strata::core::FullSoloGrap
     try {
         ss.flush_gdn_deferred(cs_);
         copy_i32_from_mapped(commit_, m_commit_, 2 + MT, cs_);
-        if (auto* ranks=tundra::frost::recurrent) ranks->keep(commit_,m_commit_,cs_);
+        if (auto* ranks=tundra::frost::stage_for(lb_)) ranks->keep(commit_,m_commit_,cs_);
         int64_t qsa_index = 0, gdn_index = 0;
         for (int64_t l = 0; l < lb_; ++l) (is_qsa_layer(g, l) ? qsa_index : gdn_index) += 1;
         // engine-latency (STRATA_COMMIT_BATCH, default on; =0 keeps the per-layer loop): every GDN layer's conv history and
@@ -6746,7 +6757,7 @@ bool Verifier::capture_commit(std::string& err, const strata::core::FullSoloGrap
         const bool commit_loop_on = loop_adapter().loaded() && !bypass_loaded_;
         const bool commit_batch_eff = commit_batch && !commit_loop_on;
 #endif
-        bool gdn_batched = tundra::frost::recurrent != nullptr;
+        bool gdn_batched = tundra::frost::stage_for(lb_) != nullptr;
 #ifdef STRATA_WITH_LOOP
         if (commit_batch_eff) {
 #else
@@ -7105,6 +7116,9 @@ bool Verifier::handoff_failed(std::string& err) const {
 }
 
 bool Verifier::chain_overlap() const {
+    // The packed DMA handoff is owned by the producing graph. No flag
+    // or speculative prelaunch may bypass completion of that graph.
+    if (tundra::frost::hybrid) return false;
 #ifdef STRATA_WITH_LOOP
     return next_ != nullptr && !cyclic() && hflag_out_h_ != nullptr && hflag_out_d_ != nullptr && hcount_d_ != nullptr &&
 #else
@@ -7146,7 +7160,10 @@ bool Verifier::prelaunch(int T, const int32_t* tokens, int64_t pos0, std::string
     } else {
         bp_state_.select_solo(/*is_tree=*/false, ar_off_, sel_long_, T);
     }
-    if (auto* ranks=tundra::frost::recurrent) ranks->launch(T,ranks->key(ar_off_,sel_long_,full_entry!=nullptr),cs_);
+    if (auto* ranks=tundra::frost::stage_for(lb_)) {
+        if (ranks->next!=pos0) { err="TP prelaunch requires a restored prefix"; return false; }
+        ranks->launch(T,ranks->key(ar_off_,sel_long_,full_entry!=nullptr),cs_);
+    }
     const cudaError_t le = cudaGraphLaunch(exec_t, cs_);
     trace_ev("LAUNCHED", -1, -1, (int64_t) le);
     if (le != cudaSuccess) { err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
@@ -7302,7 +7319,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             run_full_entry)) {
         return false;
     }
-    if (auto* ranks=tundra::frost::recurrent) {
+    if (auto* ranks=tundra::frost::stage_for(lb_)) {
         if (ranks->next!=pos0) {
             const auto stride=g.ssm_state_size*g.ssm_v_heads*g.ssm_state_size+
                               g.ssm_conv_channels*(g.ssm_d_conv-1);
@@ -7416,7 +7433,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         // 0.1.43: with the all-resident graph the host serves no layer, so nothing can hold a layer back: every copy first
         if (adapt_gate_ != nullptr && adapt_gate_->active.load(std::memory_order_acquire) && (ar_on() || layer_ar_.active) &&
             !adapt_gate_wait((int32_t) g.n_layers, err)) return false;
-        if (auto* ranks=tundra::frost::recurrent) ranks->launch(T,ranks->key(ar_off_,sel_long_,run_has_full),cs_);
+        if (auto* ranks=tundra::frost::stage_for(lb_)) ranks->launch(T,ranks->key(ar_off_,sel_long_,run_has_full),cs_);
 #if defined(STRATA_VERIFY_HGL)
         // A blocking instrumented launch cannot also serve the graph's CPU doorbells.
         static const bool threaded_launch = [] {
@@ -7732,6 +7749,10 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         }
         if (!ok) return false;
         if (se != cudaSuccess) { err = std::string("verify: ") + cudaGetErrorString(se); return false; }
+        if (auto* group=tundra::frost::group_for(lb_)) {
+            try { group->check_faults(); }
+            catch (const std::exception& e) { err=e.what(); return false; }
+        }
         if (handoff_failed(err)) return false;   // a middle stage of three or more: its own hand-in
         if ((ar_on() || layer_ar_.active) && h_plan_err_ != nullptr && *(volatile uint32_t*) h_plan_err_ != 0) {   // #871, as below
             *(volatile uint32_t*) h_plan_err_ = 0;
@@ -7760,10 +7781,10 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     const cudaError_t se = cudaStreamSynchronize(cs_);
     trace_ev("SYNCED", -1, -1, (int64_t) se);
     if (se != cudaSuccess) { err = std::string("verify: ") + cudaGetErrorString(se); return false; }
-    if (auto* tp = tundra::frost::active) {
+    if (auto* tp = tundra::frost::group_for(lb_)) {
         try { tp->check_faults(); }
         catch (const std::exception& e) { err = e.what(); return false; }
-        if (const char* path = std::getenv("TUNDRA_TP_TRACE_LOGITS"); path && *path) {
+        if (const char* path = std::getenv("TUNDRA_TP_TRACE_LOGITS"); le_==g.n_layers && path && *path) {
             std::vector<float> host(size_t(T)*n_vocab_);
             if (cudaMemcpy(host.data(),head_logits_,host.size()*sizeof(float),cudaMemcpyDeviceToHost)!=cudaSuccess) {
                 err="TP logits readback failed";
@@ -8640,7 +8661,7 @@ bool Verifier::commit(int n_keep, std::string& err) {
             commit_pending_ = true;
         }
     }
-    if (auto* ranks=tundra::frost::recurrent) ranks->next=last_pos0_+n_keep;
+    if (auto* ranks=tundra::frost::stage_for(lb_)) ranks->next=last_pos0_+n_keep;
     if (ple_stage())   // stages that share one session must advance it once
         for (int t = 0; t < n_keep; ++t) {
             ss_->ple_prev[0] = ss_->ple_prev[1];
@@ -8691,7 +8712,7 @@ bool Verifier::drop_window(std::string& err) {
         ++qi;
     }
 #endif
-    if (auto* ranks=tundra::frost::recurrent) ranks->rollback(cs_);
+    if (auto* ranks=tundra::frost::stage_for(lb_)) ranks->rollback(cs_);
     if (ss.ple.ready() && ple_stage()) copy_from_mapped(ss.ple.hist, hist_snap_ + (size_t) max_t_ * HS, HS, cs_);
     const cudaError_t e = cudaStreamSynchronize(cs_);
     if (e != cudaSuccess) { err = std::string("verify: drop window: ") + cudaGetErrorString(e); return false; }

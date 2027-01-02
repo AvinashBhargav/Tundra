@@ -60,7 +60,8 @@ struct Local {
     FusedGrArgs output{};
     Buffer<unsigned> counters;
     std::vector<std::unique_ptr<Buffer<uint8_t>>> copies;
-    int device{},rank{},channels{},blocks{},cap{};
+    int device{},root_device{},rank{},channels{},blocks{},cap{};
+    int begin{},end{},gdns{},qsas{};
     Buffer<uint8_t> embed;
     Buffer<uint16_t> hc_matrix,compact;
     int embed_type{};
@@ -75,7 +76,7 @@ struct Local {
 
     template<class T> const T* clone(const T* root,size_t count,int heads=0) {
         if(!root) return nullptr;
-        local(root,0);
+        local(root,root_device);
         if(!rank && !heads) return root;
         std::vector<T> host(count);
         check(cudaMemcpy(host.data(),root,count*sizeof(T),cudaMemcpyDeviceToHost),"read control");
@@ -94,11 +95,16 @@ struct Local {
         local(b->ptr,device);
         return reinterpret_cast<const T*>(b->ptr);
     }
-    void prepare(int id,int dev,int c,int max_rows,SessionState& ss,const WeightTable& wt,const QsaShapes& shape) {
-        rank=id; device=dev; channels=c;
-        blocks=int(ss.qsa_states[0].max_cells/4)+2;
+    void prepare(int id,int dev,int leader,int lb,int le,int c,int max_rows,SessionState& ss,const WeightTable& wt,const QsaShapes& shape) {
+        rank=id; device=dev; root_device=leader; channels=c;
+        begin=lb; end=le;
+        gdns=(end-begin)/4*3;
+        qsas=(end-begin)/4;
+        if(ss.gdn_ord0!=begin/4*3 || ss.qsa_ord0!=begin/4 || ss.gdn_alloc!=gdns || ss.qsa_alloc!=qsas)
+            throw std::runtime_error("TP session range does not match its layer split");
+        blocks=int(ss.qsa_states[ss.qsa_primary()].max_cells/4)+2;
         cap=int(qsa_selection_width(kTopkMaxCells,shape));
-        for(int l=0;l<Layers;++l) {
+        for(int l=begin;l<end;++l) {
             auto& w=weights[l];
             auto ref=[&](std::string key) -> const strata::core::WeightRef& {
                 auto* p=wt.find("blk."+std::to_string(l)+"."+key);
@@ -140,7 +146,7 @@ struct Local {
                 w.dt=fp("ssm_dt.bias",c==4096); w.a=fp("ssm_a",c==4096);
             }
         }
-        if(rank) {
+        if(rank && end==Layers) {
             const auto *norm=wt.find("output_hc_norm.weight"),*down=wt.find("output_hc_down.weight"),
                        *up=wt.find("output_hc_up.weight");
             if(norm && down && up && down->hc_q8 && up->hc_q8) {
@@ -149,12 +155,14 @@ struct Local {
                 output.q8_up=clone(static_cast<const uint8_t*>(up->hc_q8),up->elements/32*34);
             }
         }
-        auto& p=ss.ple.w;
-        pw.key_bf16=clone(p.key_bf16,H*D);
-        pw.value_bf16=clone(p.value_bf16,H*H);
-        pw.norm_key=clone(p.norm_key,D); pw.norm_query=clone(p.norm_query,D);
-        pw.norm_conv=clone(p.norm_conv,D); pw.conv1d_f16=clone(p.conv1d_f16,4*D);
-        if(!pw.key_bf16 || !pw.value_bf16) throw std::runtime_error("TP requires BF16 PLE projections");
+        if(!begin) {
+            auto& p=ss.ple.w;
+            pw.key_bf16=clone(p.key_bf16,H*D);
+            pw.value_bf16=clone(p.value_bf16,H*H);
+            pw.norm_key=clone(p.norm_key,D); pw.norm_query=clone(p.norm_query,D);
+            pw.norm_conv=clone(p.norm_conv,D); pw.conv1d_f16=clone(p.conv1d_f16,4*D);
+            if(!pw.key_bf16 || !pw.value_bf16) throw std::runtime_error("TP requires BF16 PLE projections");
+        }
         Restore restore;
         check(cudaSetDevice(dev),"local workspaces");
         int rows=std::max(max_rows,32);
@@ -165,26 +173,26 @@ struct Local {
         hc_matrix.alloc(256*D);
         R.alloc(MaxT*D); lo.alloc(MaxT*256); rs.alloc(MaxT*4); inj.alloc(MaxT*8);
         mix.alloc(MaxT*H); scratch.alloc(MaxT*4*D); ple.alloc(MaxT*H);
-        memory.alloc(30*stride()); raw.alloc(30*MaxT*c); h.alloc(30*MaxT*c);
-        ab.alloc(60*MaxT*(c/256));
+        memory.alloc(gdns*stride()); raw.alloc(gdns*MaxT*c); h.alloc(gdns*MaxT*c);
+        ab.alloc(2*gdns*MaxT*(c/256));
         step.alloc(MaxT*kStepCount); pos.alloc(MaxT*22); token.alloc(MaxT);
         selected.alloc(MaxT*cap); score.alloc(size_t(64)*blocks);
         attn.alloc(MaxT*qsa_decode_attn_scratch_floats(cap,shape));
         if(rank) {
             hist.alloc(HS); snap.alloc((MaxT+1)*HS);
-            keys.alloc(10*rows*128); tails.alloc(10*Tail);
-            pool.alloc(size_t(10)*blocks*128); tail.alloc(10*Tail); dead.alloc(10*128);
-            block_pos.alloc(10); verdict.alloc(rows+2);
+            keys.alloc(qsas*rows*128); tails.alloc(qsas*Tail);
+            pool.alloc(size_t(qsas)*blocks*128); tail.alloc(qsas*Tail); dead.alloc(qsas*128);
+            block_pos.alloc(qsas); verdict.alloc(rows+2);
         }
-        for(int i=0;i<10;++i) {
-            auto& st=ss.qsa_states[i];
+        for(int i=0;i<qsas;++i) {
+            auto& st=ss.qsa_states[begin/4+i];
             if(st.kv_rot || !st.kv_int8 || st.idx_pooled_shared || st.max_cells/4+2!=blocks)
                 throw std::runtime_error("TP requires linear INT8 KV and an unpaged index");
             auto& b=index[i];
             if(rank) b={tail.ptr+i*Tail,dead.ptr+i*128,pool.ptr+size_t(i)*blocks*128,block_pos.ptr+i,nullptr,0};
             else b={st.idx_tail,st.idx_dead,st.idx_pooled,st.idx_block_pos,nullptr,0};
             if(rank) {
-                journal.gamma[i]=weights[4*i+3].ikn;
+                journal.gamma[i]=weights[begin+4*i+3].ikn;
                 journal.tail_src[i]=tails.ptr+i*Tail;
                 journal.tail[i]=tail.ptr+i*Tail; journal.dead[i]=dead.ptr+i*128;
                 journal.pooled[i]=pool.ptr+size_t(i)*blocks*128;
@@ -220,12 +228,12 @@ struct Local {
         native_ple_postops_batch_snap(key,residual,value,hist0,pw,key+2*n*D,key+3*n*D,lo.ptr,n,snap0,s);
     }
     void gdn(int l,int n,Rank& r,cudaStream_t s,bool commit) {
-        int c=channels,hv=c/256,gi=l-l/4;
+        int c=channels,hv=c/256,gi=l-l/4-3*(begin/4);
         float* state=memory.ptr+gi*stride();
         float* input=raw.ptr+gi*MaxT*c;
         float* activated=h.ptr+gi*MaxT*c;
         float* gate=ab.ptr+gi*MaxT*hv;
-        float* beta=gate+30*MaxT*hv;
+        float* beta=gate+gdns*MaxT*hv;
         const auto& w=weights[l];
         // The two scalar gates read the HC result independently of QKV/Z.
         gdn_ab_multi(mix.ptr,w.alpha,w.beta,w.dt,w.a,gate,beta,H,hv,n,r.branch(s));
@@ -240,20 +248,20 @@ struct Local {
     void commit(const int* keep,cudaStream_t s) {
         int c=channels,hv=c/256;
         if(!gdn_commit_layers(memory.ptr,stride(),c*64,raw.ptr,MaxT*c,h.ptr,MaxT*c,
-                              ab.ptr,ab.ptr+30*MaxT*hv,MaxT*hv,c,hv/2,hv,MaxT,30,keep,s))
+                              ab.ptr,ab.ptr+gdns*MaxT*hv,MaxT*hv,c,hv/2,hv,MaxT,gdns,keep,s))
             throw std::runtime_error("TP requires a batched GDN commit");
     }
     void attention(int l,const Window& win,Rank& r,const QsaAttnPools& pools,
                    const QsaShapes& shape,int cells,cudaStream_t s) {
-        const int n=win.rows,nh=int(shape.n_head),width=nh*256,kv=width/8,qi=l/4;
+        const int n=win.rows,nh=int(shape.n_head),width=nh*256,kv=width/8,qi=(l-begin)/4;
         const auto& w=weights[l];
         float* qg=scratch.ptr;
         float* q=qg+n*2*width;
         float* k=q+n*width;
         float* v=k+n*kv;
         float* iq=v+n*kv;
-        float* ik=(rank?keys.ptr:win.keys)+qi*win.max_rows*128;
-        float* saved=(rank?tails.ptr:win.tails)+qi*Tail;
+        float* ik=rank?keys.ptr+qi*win.max_rows*128:win.keys+(l/4)*win.max_rows*128;
+        float* saved=rank?tails.ptr+qi*Tail:win.tails+(l/4)*Tail;
         const auto* steps=rank?step.ptr:win.steps;
         // The replicated indexer needs only the HC output and step metadata.
         auto ix=r.branch(s);

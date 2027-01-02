@@ -7,6 +7,13 @@ constexpr bool local_pair(int g, int d, int64_t n, int64_t f) {
   return pair(g,d,n,512) && (f==512 || f==256 || f==128);
 }
 inline bool tp2 = false;
+inline bool hybrid = false;
+inline bool stage_peer = false;
+inline bool force_host = false;
+// A watchdog or a device without a usable spin mapping needs a pipeline.
+constexpr bool select_pairs(bool allow_spin, bool peer, bool mapped) {
+  return allow_spin && (peer || mapped);
+}
 // Allow for the resident FP32 journal, vocabulary, draft graph and KV.
 // All ranks use the smallest eligible tile. Manual reserves stay conservative.
 constexpr int prompt_rows(int64_t free_mib, bool reserve, bool hybrid) {
@@ -45,6 +52,10 @@ struct Parallel {
   virtual void check_faults() = 0;
 };
 inline Parallel* active = nullptr;
+inline Parallel* first_stage = nullptr;
+inline Parallel* group_for(int64_t begin) {
+  return begin == 0 && first_stage ? first_stage : active;
+}
 std::unique_ptr<Parallel> load_parallel(const std::string& gguf,
-                                       strata::core::ExpertCache& cache, int64_t context, int rows);
+                                       strata::core::ExpertCache& cache, int64_t context, int rows, int begin, int end, int device);
 }

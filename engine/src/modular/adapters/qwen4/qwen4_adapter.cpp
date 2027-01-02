@@ -517,7 +517,9 @@ bool qwen4_translate_entry_args(std::span<const std::string_view> raw_args,
 #ifdef TUNDRA_FROST_RUNNER
             const bool row_split = c.tp_degree == 2 && c.ep_degree == 1;
             const bool expert_split = c.tp_degree == 1 && c.ep_degree == 2;
-            if (model.empty() || (!row_split && !expert_split) || has("--layer-split") ||
+            if (model.empty() || (!row_split && !expert_split) ||
+                (has("--layer-split") && !(row_split && frost::hybrid && value("--layer-split")=="20" &&
+                                             value("--split-device")=="2")) ||
                 has("--peer-device") || has("--expert-cache-device1") ||
                 has("--expert-cache-device2") || has("--expert-cache-device3"))
                 throw std::invalid_argument("use TP2 or EP2 alone with a native FROST shard");

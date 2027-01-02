@@ -87,7 +87,7 @@ bool NativeHead::ensure_bitplane(uint64_t min_free_bytes) const {
 void NativeHead::unload() {
 #ifdef STRATA_RTX30_CUDA
     for (int i=0; i<2; ++i) if (shard_[i]) {
-        ScopedDev scope(i);
+        ScopedDev scope(device_+i);
         strata::kernels::vhead_bitplane_destroy(shard_[i]);
         shard_[i]=nullptr;
     }
@@ -336,13 +336,13 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
                 cudaPointerAttributes attr{};
                 const auto ptr = i ? tp_->part[i].weights : weights;
                 if (cudaPointerGetAttributes(&attr, ptr) != cudaSuccess ||
-                    attr.type != cudaMemoryTypeDevice || attr.device != i) {
+                    attr.type != cudaMemoryTypeDevice || attr.device != dev0+i) {
                     cudaFree(weights);
                     cudaFree(scratch);
                     throw std::runtime_error("nonlocal TP vocabulary weights");
                 }
                 if (tundra::frost::option("TUNDRA_TP_BITPLANE") && strata::kernels::vhead_bitplane_enabled()) {
-                    ScopedDev scope(i);
+                    ScopedDev scope(dev0+i);
                     shard_[i]=strata::kernels::vhead_bitplane_create(tensor->type,ptr,int(n_in),int(n_out/2));
                     std::fprintf(stderr,"TP greedy head rank=%d bitplane=%d bytes=%zu\n",i,int(shard_[i]!=nullptr),
                                  shard_[i]?strata::kernels::vhead_bitplane_bytes(shard_[i]):0);
@@ -362,7 +362,7 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
             strata::kernels::native_q6_k_pack(weights_, n_in_, n_out_, "output head");
         if (type_ == 8)   // STRATA_Q8_SM60=1 (a no-op otherwise); the MTP draft head reads the same matrix
             strata::kernels::native_q8_0_sm60_pack(weights_, n_in_, n_out_, "output head");
-        if (host_ == nullptr && (type_ == 8 || type_ == 12 || type_ == 13 || type_ == 14) &&
+        if (!frost_tp && host_ == nullptr && (type_ == 8 || type_ == 12 || type_ == 13 || type_ == 14) &&
 #ifdef TUNDRA_WITH_LORA
             !tundra::gpu_plugins::global_lora_bank().has_head() &&
 #endif
@@ -705,8 +705,9 @@ bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, i
 #ifdef STRATA_RTX30_CUDA
                     if (local_required) {
                         cudaPointerAttributes attr{};
-                        if (cudaPointerGetAttributes(&attr,d) != cudaSuccess ||
-                            attr.type != cudaMemoryTypeDevice || attr.device != 0) {
+                        int owner=-1;
+                        if (cudaGetDevice(&owner) != cudaSuccess || cudaPointerGetAttributes(&attr,d) != cudaSuccess ||
+                            attr.type != cudaMemoryTypeDevice || attr.device != owner) {
                             cudaFree(d);
                             err = "native embedding: TP table is not on rank 0";
                             return false;

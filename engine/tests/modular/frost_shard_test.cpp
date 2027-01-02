@@ -16,6 +16,11 @@ static void require(bool value) {
 }
 int main() {
     using tundra::frost::prompt_rows;
+    using tundra::frost::select_pairs;
+    require(select_pairs(true,true,false));
+    require(select_pairs(true,false,true));
+    require(!select_pairs(true,false,false));
+    require(!select_pairs(false,true,true));
     require(prompt_rows(24000,false,false)==8192);
     require(prompt_rows(18000,false,false)==4096);
     require(prompt_rows(16384,false,false)==2048);

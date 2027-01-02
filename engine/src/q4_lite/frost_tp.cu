@@ -294,7 +294,7 @@ struct Rank {
     }
 };
 
-void load_rank(int id,int device,const strata::GgufModel& model,Rank& rank,ExpertCache& cache,bool mixer,int capacity) {
+void load_rank(int id,int device,const strata::GgufModel& model,Rank& rank,ExpertCache& cache,bool mixer,int capacity,int begin,int end) {
     check(cudaSetDevice(device),"select FROST rank");
     local(decode_codebook(),device);
     local(prompt_codebook(),device);
@@ -312,7 +312,7 @@ void load_rank(int id,int device,const strata::GgufModel& model,Rank& rank,Exper
     }
 #endif
     std::string error;
-    for(int l=0;l<Layers;++l) {
+    for(int l=begin;l<end;++l) {
         auto& w=rank.layer[l];
         auto tensor=[&](const char* key,int rows,int cols,bool experts) {
             size_t index=0;
@@ -438,14 +438,15 @@ void load_rank(int id,int device,const strata::GgufModel& model,Rank& rank,Exper
         }
     }
     std::fprintf(stderr,"FROST TP rank=%d slots=%lld cache_mib=%.2f local_expert_ptrs=%d remote=0\n",
-                 id,(long long)cache.resident(),cache.gib()*1024,Layers*E*3);
+                 id,(long long)cache.resident(),cache.gib()*1024,(end-begin)*E*3);
 }
 
 #include "frost_spmd.cuh"
 #include "frost_prompt_tp.cuh"
 
 struct Native final : Parallel, Recurrent {
-    int devices[2]={0,1};
+    const int begin,end;
+    int devices[2];
     const int capacity;
 #include "frost_windows.cuh"
     bool oracle=option("TUNDRA_TP_VIRTUAL");
@@ -459,22 +460,23 @@ struct Native final : Parallel, Recurrent {
     Buffer<int> pages;
     size_t cells=0;
     QsaShapes shape{};
-    Native(const std::string& path,ExpertCache& first,int64_t context,int rows) : capacity(std::max(2048,rows)) {
+    Native(const std::string& path,ExpertCache& first,int64_t context,int rows,int lb,int le,int root)
+        : begin(lb),end(le),devices{root,root+1},capacity(std::max(2048,rows)) {
         if(capacity>8192) throw std::invalid_argument("TP prompt tile exceeds 8192");
         Restore restore;
         auto model=strata::GgufModel::open(path);
-        if(first.slots()!=Layers*E) throw std::runtime_error("TP2 requires all experts resident");
-        if (oracle) devices[1]=0;
+        if(first.slots()!=(end-begin)*E) throw std::runtime_error("TP2 requires all experts resident");
+        if (oracle) devices[1]=devices[0];
         else bus=std::make_unique<mgpu::Transport>(2,devices,capacity*H);
         peer.open(devices[1]);
         second=std::make_unique<ExpertCache>();
         std::vector<int64_t> sizes;
-        for(int i=0;i<Layers*E;++i) sizes.push_back(first.slot_capacity(i));
+        for(int i=0;i<first.slots();++i) sizes.push_back(first.slot_capacity(i));
         std::string err;
         if(!second->open_sized(sizes,Layers,E,err)) throw std::runtime_error(err);
         for(int i=0;i<2;++i) {
             ranks[i]=std::make_unique<Rank>();
-            load_rank(i,devices[i],model,*ranks[i],i?*second:first,mixer,capacity);
+            load_rank(i,devices[i],model,*ranks[i],i?*second:first,mixer,capacity,begin,end);
         }
         {
             const int copies=mixer?1:2;
@@ -489,24 +491,35 @@ struct Native final : Parallel, Recurrent {
             shape.page_size=4;
             cells=(size_t(context)+3)/4*4;
             check(cudaSetDevice(devices[1]),"KV rank");
-            size_t idx=0;
-            auto* table=model.find("token_embd.weight",&idx);
-            if(!table || !model.in_bounds(*table,idx) || !embed_type_supported(table->type) ||
-               table->shape!=std::vector<uint64_t>{H,248320}) throw std::runtime_error("TP embedding layout");
-            ctx[1].embed_type=table->type;
-            ctx[1].embed_row=iq_row_bytes(table->type,H);
-            if (strata::tensor_payload_bytes(*table)!=size_t(248320)*ctx[1].embed_row)
-                throw std::runtime_error("TP embedding size");
-            ctx[1].embed.load(model.shard(idx).tensor_data(*table),size_t(248320)*ctx[1].embed_row);
-            local(ctx[1].embed.ptr,devices[1]);
-            kv.alloc(20*copies*cells*kvdim);
-            scale.alloc(20*copies*cells*(kvdim/64));
+            if(!begin) {
+                size_t idx=0;
+                auto* table=model.find("token_embd.weight",&idx);
+                if(!table || !model.in_bounds(*table,idx) || !embed_type_supported(table->type) ||
+                   table->shape!=std::vector<uint64_t>{H,248320}) throw std::runtime_error("TP embedding layout");
+                ctx[1].embed_type=table->type;
+                ctx[1].embed_row=iq_row_bytes(table->type,H);
+                if (strata::tensor_payload_bytes(*table)!=size_t(248320)*ctx[1].embed_row)
+                    throw std::runtime_error("TP embedding size");
+                ctx[1].embed.load(model.shard(idx).tensor_data(*table),size_t(248320)*ctx[1].embed_row);
+                local(ctx[1].embed.ptr,devices[1]);
+            }
+            const size_t kv_bytes=size_t((end-begin)/2)*copies*cells*kvdim;
+            kv.alloc(kv_bytes);
+            scale.alloc(kv_bytes/64);
             std::vector<int> identity(cells/4);
             for (size_t i=0;i<identity.size();++i) identity[i]=int(i);
             pages.load(identity.data(),identity.size());
-            check(cudaMemset(kv.ptr,0,20*copies*cells*kvdim),"init KV");
-            check(cudaMemset(scale.ptr,0,20*copies*cells*(kvdim/64)*sizeof(uint16_t)),"init scales");
-            recurrent=this;
+            check(cudaMemset(kv.ptr,0,kv_bytes),"init KV");
+            check(cudaMemset(scale.ptr,0,kv_bytes/64*sizeof(uint16_t)),"init scales");
+            if(end==Layers) {
+                recurrent=this;
+                active=this;
+            } else {
+                first_recurrent=this;
+                first_stage=this;
+            }
+            std::fprintf(stderr,"FROST ranks %d,%d layers [%d,%d) KV=%zu MiB per rank\n",
+                         devices[0],devices[1],begin,end,kv_bytes>>20);
         }
         auto x=bus?bus->links():mgpu::Probe{};
         std::fprintf(stderr,"FROST TP virtual=%d mixer_output_sharded=%d reductions_per_layer=%d fp32=%d\n",
@@ -539,8 +552,8 @@ struct Native final : Parallel, Recurrent {
         second.reset();
         cudaSetDevice(devices[0]);
         ranks[0].reset();
-        recurrent=nullptr;
-        active=nullptr;
+        if(first_recurrent==this) { first_recurrent=nullptr; first_stage=nullptr; }
+        if(recurrent==this) { recurrent=nullptr; active=nullptr; }
     }
     void stage(const void* src,void* dest,size_t bytes,cudaStream_t* s) {
         if (bus) bus->transfer(0,src,1,dest,bytes,s);
@@ -563,15 +576,15 @@ struct Native final : Parallel, Recurrent {
         auto& x=ctx[1];
         int c=x.channels;
         int words=x.stride();
-        restore_local<<<dim3((words+255)/256,30),256,0,s[0]>>>(checkpoint,stride,ctx[0].memory.ptr,c,0);
+        restore_local<<<dim3((words+255)/256,x.gdns),256,0,s[0]>>>(checkpoint,stride,ctx[0].memory.ptr,c,0);
         auto* tmp=ranks[0]->parts.ptr;
-        for(int i=0;i<30;++i) {
+        for(int i=0;i<x.gdns;++i) {
             restore_local<<<(words+255)/256,256,0,s[0]>>>(checkpoint+i*stride,stride,tmp,c,1);
             stage(tmp,x.memory.ptr+i*words,words*4,s);
         }
-        stage(session->ple.hist,x.hist.ptr,HS*4,s);
-        for(int i=0;i<10;++i) {
-            auto& st=session->qsa_states[i];
+        if(!begin) stage(session->ple.hist,x.hist.ptr,HS*4,s);
+        for(int i=0;i<x.qsas;++i) {
+            auto& st=session->qsa_states[begin/4+i];
             stage(st.idx_tail,x.tail.ptr+i*Tail,Tail*4,s);
             stage(st.idx_dead,x.dead.ptr+i*128,128*4,s);
             stage(st.idx_block_pos,x.block_pos.ptr+i,4,s);
@@ -586,7 +599,7 @@ struct Native final : Parallel, Recurrent {
         p.storage=strata::memory::KvFormat::Int8;
         p.page_table=pages.ptr;
         const size_t span=cells*kvdim*shape.n_head_kv;
-        const size_t start=(l/4)*2*span;
+        const size_t start=((l-begin)/4)*2*span;
         p.k_q=kv.ptr+start;
         p.v_q=p.k_q+span;
         p.k_scale=scale.ptr+start/64;
@@ -659,7 +672,8 @@ struct Native final : Parallel, Recurrent {
 };
 } // namespace
 
-std::unique_ptr<Parallel> load_parallel(const std::string& gguf,ExpertCache& cache,int64_t context,int rows) {
-    return std::make_unique<Native>(gguf,cache,context,rows);
+std::unique_ptr<Parallel> load_parallel(const std::string& gguf,ExpertCache& cache,int64_t context,int rows,
+                                        int begin,int end,int device) {
+    return std::make_unique<Native>(gguf,cache,context,rows,begin,end,device);
 }
 } // namespace tundra::frost

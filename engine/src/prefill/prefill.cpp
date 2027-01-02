@@ -3487,7 +3487,7 @@ bool Prefill::carve(size_t T, void* alloc) {
         // Both expert caches are fully resident. No streaming ring, staging
         // slots or full-width expert workspaces are used on this path.
         m.ring = m.ring_rule = m.ring_room = m.ring_room_at = 0;
-        m.region_bytes = T * 3 * D * sizeof(float);
+        m.region_bytes = tundra::frost::prompt_scratch(T,tundra::frost::local_attention());
         m.region = o.take<uint8_t>(m.region_bytes, ok);
         m.ple_emb = m.bo;
         m.ple_norm = o.take<float>(strata::kernels::NG_HC_DIM, ok);
@@ -4734,14 +4734,21 @@ uint64_t Prefill::bytes_needed_impl(const core::ModelGeometry& g, const core::Se
         f(T * N); f(T * D); f(T * D);
 #endif
     }
-    const bool hcr = compact || pf_hc_region();
+    const bool hcr = tundra::frost::tp2 || compact || pf_hc_region();
     if (!hcr) { o.take<uint16_t>(T * (D + (hc_pad() ? XN_PAD : 0)), ok); f(T * LR); o.take<uint16_t>(T * LR, ok); f(T * D); }
     f(T * HC); f(T * HC); f(T * N); o.take<uint16_t>(T * N, ok); o.take<uint16_t>(T * N, ok);
-    if (!compact && !emb_reuse_account()) f(T * N);   // bo: aliases emb in carve; still counted unless STRATA_EMB_REUSE_ACCOUNT=1
+    if (!tundra::frost::tp2 && !compact && !emb_reuse_account()) f(T * N);   // bo: aliases emb in carve; still counted unless STRATA_EMB_REUSE_ACCOUNT=1
     const bool f16_io = prompt_f16();   // the current device's mode (the stage's), as Prefill::init will decide it
     if (!hcr && bf16x2_hc(f16_io)) { o.take<uint16_t>(T * D, ok); o.take<uint16_t>(T * LR, ok); }
     if (bf16x2(f16_io)) o.take<uint16_t>(T * N, ok);
     o.take<int32_t>(T * strata::kernels::kStepCount, ok);
+    if (tundra::frost::tp2) {
+        const uint64_t start=o.used;
+        o.take<uint8_t>(tundra::frost::prompt_scratch(T,tundra::frost::local_attention()),ok);
+        if (region_charge) *region_charge=o.used-start;
+        f(strata::kernels::NG_HC_DIM);
+        return o.used+(8u<<20);
+    }
     strata::kernels::QsaShapes s = core::qsa_shapes(g);
     const int64_t cap = strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells, s);
     const int64_t max_blocks = strata::kernels::tilecert_qsa::align_max_blocks(
@@ -6466,10 +6473,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 pt.mark(kPfPle, cs);
                 if (!ple_land()) return false;
             }
-            if (auto* tp=tundra::frost::recurrent) {
+            if (auto* tp=tundra::frost::stage_for(LB)) {
                 tundra::frost::Prompt part{int(l),int(T),int(p0),m.R,m.bo,m.mixed,m.inj,
                                            m.mixed_bf,m.mixed_h,m.steps_dev,m.ple_emb,&m.gemm,
                                            m.region,m.region_bytes};
+                part.selector=&m.selector_op;
 #if defined(STRATA_HAVE_DFLASH2)
                 if ((tap_rows>0 || land_rows>0) && l<int64_t(tap_slot.size()) && tap_slot[l]>=0) {
                     part.tap_inputs=tap_block_;
@@ -6488,7 +6496,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 }
 #endif
                 try {
-                    if (!l) tp->bind(*m.wt,ss,0);
+                    if (l==LB) tp->bind(*m.wt,ss,0);
                     tp->prompt(part,m.cs);
                 } catch (const std::exception& e) { err=e.what(); return false; }
                 if (l==1 && m.ple_copy && m.ple_raw_free) cudaEventRecord(m.ple_raw_free,m.cs);
@@ -10969,9 +10977,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         if (next_ != nullptr) {
             // The current hand-off slot was used two chunks ago.
             float* h = m.hand[hand_buf_];
-            const int hp = m.hand_pieces;
-            bool p2p_stage = false;
-            if (hp == 0 && detail::mmq_tier_sort_requested() && next_->impl_ != nullptr && next_->impl_->device != m.device &&
+            const int hp = tundra::frost::stage_peer ? 0 : m.hand_pieces;
+            bool p2p_stage = tundra::frost::stage_peer && next_->impl_ && next_->impl_->R && T <= next_->impl_->T;
+            if (!tundra::frost::hybrid && !tundra::frost::force_host && hp == 0 && detail::mmq_tier_sort_requested() && next_->impl_ != nullptr && next_->impl_->device != m.device &&
                 next_->impl_->R != nullptr && T <= next_->impl_->T) {
                 int can01 = 0, can10 = 0;
                 if (cudaDeviceCanAccessPeer(&can01, m.device, next_->impl_->device) == cudaSuccess &&
@@ -11036,7 +11044,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     err = std::string("prefill: the layer split's P2P hand-off event: ") + cudaGetErrorString(cudaGetLastError());
                     return false;
                 }
-                if (cudaMemcpyPeerAsync(next_->impl_->R, next_->impl_->device, m.R, m.device, (size_t) T * D * 4, m.cs) != cudaSuccess ||
+                const auto copy = tundra::frost::hybrid
+                    ? cudaMemcpyAsync(next_->impl_->R,m.R,(size_t)T*D*4,cudaMemcpyDeviceToDevice,m.cs)
+                    : cudaMemcpyPeerAsync(next_->impl_->R,next_->impl_->device,m.R,m.device,(size_t)T*D*4,m.cs);
+                if (copy != cudaSuccess ||
                     cudaEventRecord(m.p2p_ev, m.cs) != cudaSuccess) {
                     err = std::string("prefill: the layer split's P2P hand-off copy: ") + cudaGetErrorString(cudaGetLastError());
                     return false;
