@@ -2517,8 +2517,20 @@ class StrataEngine:
                 f = line.split()
                 self._ctl_result = ("badm", len(f) >= 3 and f[2] == "1")
                 return
-            elif line.startswith("BCOK "):               # STRATA_COALESCE_PREFILL: <slot> <tokens>: the slot holds a waiting prompt
-                pass
+            elif line.startswith("BCOK "):               # the slot holds a waiting prompt
+                fields = line.split()
+                if len(fields) == 3 and fields[1].isdigit() and fields[2].isdigit():
+                    slot, count = int(fields[1]), int(fields[2])
+                    with self.slot_cv:
+                        for entry in self.wait_lens:
+                            if (lines_q is self.lines and slot < len(self.slot_held)
+                                    and len(entry) > 4 and entry[3] is not None
+                                    and getattr(entry[4], "_strata_preslot", None) == slot
+                                    and 0 < count < len(entry[3])):
+                                self.slot_held[slot] = list(entry[3][:count])
+                                self.slot_lora_key[slot] = None
+                                self.slot_hold_token[slot] = 0
+                                break
             elif line.startswith("YIELDED "):            # the read gave way (BYIELD): <slot> <tokens read>
                 f = line.split()
                 if len(f) >= 3 and f[1].lstrip("-").isdigit() and f[2].isdigit():
@@ -2830,6 +2842,7 @@ class StrataEngine:
                 self.slot_cv.notify_all()
         threading.Thread(target=wait, daemon=True).start()
 
+    PREEMPT_MAX = 3
     BGEN_REFUSALS_MAX = 6    # #1994: how often one request tries another slot after the engine refused a BGEN
     SLOT_PARK_S = 2.0        # ... and how long a refused slot stays out of the picks
 
@@ -2878,7 +2891,7 @@ class StrataEngine:
     YIELDS_MAX = 2   # #656: how often one request's prompt read gives way to a shorter waiting one
 
     def _take_control(self, cancel, plen: int, after_epoch: int | None = None, new: bool = False, prompt=None,
-                      arrival=None):
+                      arrival=None, pool_retry=False):
         """Waits for the control lines (one prompt read at a time), yielding None heartbeats; False when cancelled.
         `after_epoch`: a request whose read gave way lets the requests waiting then go first.
         `new`: the request's first admission, including retries with the original `arrival` until it gets a slot."""
@@ -2891,7 +2904,7 @@ class StrataEngine:
             if prompt is not None:
                 self.slot_cv.notify_all()
             # Move from the slot wait to the control wait under one lock. A retry isn't another burst arrival.
-            if arrival is None or self._slot_waiters.pop(cancel, None) is None:
+            if not pool_retry and (arrival is None or self._slot_waiters.pop(cancel, None) is None):
                 self.arrivals.append(entry[1])
         beat = time.monotonic()
         try:
@@ -3317,6 +3330,7 @@ class StrataEngine:
         stop_sent = False
         admission_pending, admission_before = False, None   # the admission's DONE is partial until BADM 0 or BDONE
         yields, solo_again, refused, slot_read_so_far = 0, 0, 0, 0
+        preemptions = 0
         solo_leg = None     # Inkling: (the solo leg's prompt, where its tokens begin in `out`, the engine process): slot 0 holds it when this ends
         admit_wait, admit_since, admit_said = False, 0.0, False   # #1603: waiting for a slot, since when, said
         image_drain_held = False
@@ -3531,7 +3545,6 @@ class StrataEngine:
                                     return
                                 holding, born = True, self.gen
                                 lines_q, sq = self.lines, self.slot_q   # (a slot is claimed below, on this engine)
-                    arrival = None   # owns a slot, including any preassigned or yielded read
                     if self._yielded is not None:           # it gave way: the others waiting then go first
                         yielded_read = min(len(prompt), self._yielded[1])
                         slot_read_so_far = max(slot_read_so_far, yielded_read)
@@ -3594,6 +3607,7 @@ class StrataEngine:
                         self._send(command, born=born)
                     else:
                         self._send(command)
+                    was_dispatched = getattr(cancel, "dispatched_to_engine", False)
                     cancel.dispatched_to_engine = True
                     if bgen_had_hold_use:
                         hold_use_sent = True
@@ -3604,13 +3618,14 @@ class StrataEngine:
                     started = getattr(cancel, "_strata_queue_started", None)
                     if started is not None:
                         started()
+                    prior_held, prior_prompt = self.slot_held[slot], self.slot_prompt[slot]
                     self.slot_held[slot] = []               # the admission overwrites what the slot held
                     slot_lkeys = getattr(self, "slot_lora_key", None)
                     if slot_lkeys is not None and slot < len(slot_lkeys):
-                        slot_lkeys[slot] = None
+                        prior_lora, slot_lkeys[slot] = slot_lkeys[slot], None
                     hold_tokens = getattr(self, "slot_hold_token", None)
                     if hold_tokens is not None and slot < len(hold_tokens):
-                        hold_tokens[slot] = 0
+                        prior_hold, hold_tokens[slot] = hold_tokens[slot], 0
                     if not (" ckpt=0" in keys0 and self.inkling_keep_chats() and prompt[:len(self.slot_prompt[slot])] == self.slot_prompt[slot]):
                         self.slot_prompt[slot] = list(prompt)   # (Inkling: valid once the BDONE sets slot_held again; a ckpt=0 pass keeps the first pass's, #7226)
                     adm_from = len(out)                     # (the admission's own token comes after these)
@@ -3655,9 +3670,19 @@ class StrataEngine:
                             # Nothing was admitted. A peer can need the control lines to
                             # resume after a yield, so release both claims before waiting.
                             phase, admission_pending, self._ctl_erred = "none", False, False
+                            # A BCO group is consumed with the first BGEN, even on refusal.
+                            prefix_leader = can_coalesce = False
+                            cancel.dispatched_to_engine = was_dispatched
                             if deadline is not None:
                                 cancel._strata_queue_deadline = deadline
                             with self.slot_cv:
+                                if self.gen != born:
+                                    raise EngineDied("the engine restarted during KV admission")
+                                self.slot_held[slot], self.slot_prompt[slot] = prior_held, prior_prompt
+                                if slot_lkeys is not None and slot < len(slot_lkeys):
+                                    slot_lkeys[slot] = prior_lora
+                                if hold_tokens is not None and slot < len(hold_tokens):
+                                    hold_tokens[slot] = prior_hold
                                 self.slot_live[slot] = None
                                 self.slot_busy[slot] = False
                                 self.slot_claims.discard(slot)
@@ -3672,7 +3697,8 @@ class StrataEngine:
                             if cancel.is_set():
                                 return
                             yield None
-                            ok = yield from self._take_control(cancel, len(prompt), new=True, arrival=arrival)
+                            ok = yield from self._take_control(cancel, len(prompt), new=True, arrival=arrival,
+                                                               pool_retry=True)
                             if not ok:
                                 return
                             holding = True
@@ -3700,6 +3726,7 @@ class StrataEngine:
                         self._park_slot(slot)
                         slot, slot_read_so_far = None, 0
                         continue
+                    arrival = None   # the engine accepted this admission
                     cont = bool(self._ctl_result and self._ctl_result[1])
                     admission_pending = cont
                     phase = "slot" if cont else "none"
@@ -3801,6 +3828,11 @@ class StrataEngine:
                         if (((going_solo and bd_fin == "cancel") or bd_fin == "preempted")
                                 and not cancel.is_set() and len(out) < int(max_new)
                                 and not (out and out[-1] in self.batch_eos_ids)):
+                            if bd_fin == "preempted":
+                                preemptions += 1
+                                if preemptions > self.PREEMPT_MAX:
+                                    raise GpuBusy("preempted: the KV pool could not keep this stream resident",
+                                                  retry_after=5)
                             # the solo path continues it: the engine copies the slot's sessions back (all but the
                             # last token are in them) and decodes with MTP drafts again
                             carry_leg(carry, self.last)         # #1869: the solo path's DONE replaces these figures
@@ -3882,7 +3914,7 @@ class StrataEngine:
                             bdone_invalid = True
                         else:
                             bdone_finish = self._apply_bdone(parsed)
-                            bdone_ok = bdone_finish not in ("nonfinite", "cancel")
+                            bdone_ok = bdone_finish not in ("nonfinite", "cancel", "pool_exhausted", "preempted")
                             bdone_extra_bt = extra_bt
                         admission_pending = False
                 except Exception:  # noqa: BLE001 - never skip releasing ctl or slot ownership below

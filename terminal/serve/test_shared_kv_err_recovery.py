@@ -141,6 +141,16 @@ while True:
         prompt_ids = [int(x) for x in parts[-1].split(",") if x]
         tag = prompt_ids[0] if prompt_ids else 0
 
+        if mode in ("repeat", "end_preempted", "end_pool_exhausted"):
+            print("T 120", flush=True)
+            print("DONE 1 4 1.0 1.0 length 0 0 0", flush=True)
+            print(f"BADM {slot} 1", flush=True)
+            if mode == "repeat":
+                print(f"BDONE {slot} 1 preempted 1.0", flush=True)
+            else:
+                print(f"BT {slot} 130", flush=True)
+                print(f"BDONE {slot} 2 {mode[4:]} 1.0", flush=True)
+            continue
         if mode == "pressure" and tag not in solo_promoted:
             solo_promoted.add(tag)
             if tag == 99:
@@ -262,6 +272,90 @@ class SharedKvErrRecoveryTest(unittest.TestCase):
         self.assertEqual(self._run_req(eng, [20, 1, 2, 3], 2), ([120, 121], None))
         self.assertEqual(eng.slot_claims, {1})
         self.assertEqual(eng.slot_busy, [False, True])
+
+    @mock.patch.object(server, "ADMIT_SHORT_FIRST", 64)
+    def test_pool_busy_keeps_age_and_slot_without_repeating_coalescing(self) -> None:
+        for follower in (False, True):
+            with self.subTest(follower=follower):
+                eng = self._spawn_engine("pressure")
+                eng.info["prefix_page"] = 4
+                cancel = threading.Event()
+                prompt = [99] * 300
+                eng.slot_held[0] = prompt[:-1]
+                eng.slot_prompt[0] = [99]
+                if follower:
+                    cancel._strata_preslot, cancel._strata_co = 0, True
+                    eng.slot_busy[0] = True
+                    eng.slot_claims.add(0)
+                with mock.patch.dict(server.os.environ, STRATA_COALESCE_PREFILL=""), \
+                        mock.patch.object(eng, "_prefix_cohort", return_value=True), \
+                        mock.patch.object(eng, "_coalesce") as coalesce, \
+                        mock.patch.object(eng, "_take_control", wraps=eng._take_control) as take:
+                    stream = eng.generate_batched(prompt, 1, {}, cancel)
+                    self.assertIsNone(next(stream))
+                    self.assertEqual(eng.slot_held[0], prompt[:-1])
+                    self.assertEqual(eng.slot_prompt[0], [99])
+                    self.assertFalse(eng.slot_claims)
+                    self.assertFalse(cancel.dispatched_to_engine)
+                    self.assertEqual(list(stream), [299])
+                    self.assertTrue(cancel.dispatched_to_engine)
+                    self.assertEqual(coalesce.call_count, 0 if follower else 1)
+                    ages = [c.kwargs["arrival"] for c in take.call_args_list]
+                    self.assertIsNotNone(ages[0])
+                    self.assertEqual(ages, [ages[0], ages[0]])
+                    self.assertEqual(list(eng.arrivals), ages[:1])
+
+    def test_bcok_credits_only_the_confirmed_follower_prefix(self) -> None:
+        eng = self._spawn_engine("pressure")
+        follower = threading.Event()
+        follower._strata_preslot = 1
+        prompt = [8, 9, 10, 11]
+        eng.wait_lens.append([4, time.monotonic(), True, prompt, follower, False])
+        eng._ctl_mode = "batch"
+        eng.lines.put("BCOK 1 3")
+        eng.lines.put("BCOK 0 3")
+        eng.lines.put("BCOK 1 4")
+        eng.lines.put("BADM 0 0")
+        list(eng._control(threading.Event(), lambda t: None))
+        self.assertEqual(eng.slot_held, [[], prompt[:-1]])
+
+    def test_repeated_preemption_is_bounded(self) -> None:
+        eng = self._spawn_engine("repeat")
+        eng.slot_busy[1] = True
+        eng.slot_claims.add(1)
+        tokens = []
+        with self.assertRaisesRegex(server.GpuBusy, "preempted: the KV pool") as error:
+            tokens.extend(eng.generate_batched([21, 22, 23], 20, {}, threading.Event()))
+        self.assertEqual(error.exception.retry_after, 5)
+        self.assertEqual(tokens, [120] * 4)
+        self.assertEqual(eng.slot_claims, {1})
+        self.assertFalse(eng.slot_held[0])
+
+    def test_early_close_after_final_token_discards_failed_slot(self) -> None:
+        for finish in ("pool_exhausted", "preempted"):
+            with self.subTest(finish=finish):
+                eng = self._spawn_engine("end_" + finish)
+                eng.slot_busy[1] = True
+                eng.slot_claims.add(1)
+                stream = eng.generate_batched([21, 22, 23], 2, {}, threading.Event())
+                self.assertEqual([next(stream), next(stream)], [120, 130])
+                with mock.patch.object(eng, "_bdone_after_eos", wraps=eng._bdone_after_eos) as drain:
+                    stream.close()
+                    drain.assert_called_once()
+                self.assertEqual(eng.slot_claims, {1})
+                self.assertFalse(eng.slot_held[0])
+
+    def test_metered_requests_never_lead_or_join_a_cohort(self) -> None:
+        eng = self._spawn_engine("pressure")
+        eng.info["prefix_page"] = 4
+        cancel = threading.Event()
+        cancel.meter = mock.Mock()
+        with mock.patch.object(server, "COALESCE_PREFILL", 4), \
+                mock.patch.object(eng, "_take_control", wraps=eng._take_control) as take, \
+                mock.patch.object(eng, "_coalesce") as coalesce:
+            list(eng.generate_batched([99] * 300, 1, {}, cancel))
+            self.assertIsNone(take.call_args_list[0].kwargs["prompt"])
+            coalesce.assert_not_called()
 
     def test_exiting_on_pool_oom_trips_crash_loop_breaker(self) -> None:
         """Reproduces PR #9141: exiting on shared_kv_pool OOM trips CRASH_LOOP_MAX=3 -> 503."""
