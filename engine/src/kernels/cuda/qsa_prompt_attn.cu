@@ -2548,6 +2548,9 @@ __global__ void __launch_bounds__(THREADS, 4) prompt_attn_i8v3_tr_kernel(
                 float sum = ((e0 + e1) + e2) + e3;
 #pragma unroll
                 for (int o = 1; o < 8; o <<= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+                // Each eight-lane group reads the old maximum before its
+                // leader replaces it. Shuffles alone do not order shared memory.
+                __syncwarp();
                 if (sub == 0) {
                     const float a = m_old == -INFINITY ? 0.0f : exp2f(m_old - m_new);
                     S.alpha[r] = a;
