@@ -2409,8 +2409,14 @@ class StrataEngine:
             else:
                 self._send(text, born=born)
             return
+        self._check_pcb_context(prompt)
         gen = self.slot_q[slot].begin() if slot is not None else 1
         self._send(head + " @pcb", born=born, payload=pcb.prompt_frame(gen, prompt))
+
+    def _check_pcb_context(self, prompt):
+        limit = getattr(self, "max_context", 0) or getattr(self, "known_ctx", 0)
+        if limit and len(prompt) > limit:
+            raise ValueError(f"prompt ({len(prompt)} tokens) exceeds the context ({limit})")
 
     def _send(self, text: str, *, born: int | None = None, payload=None, preserve_slot=False):
         btrace("send>", text[:60])
@@ -3293,6 +3299,8 @@ class StrataEngine:
                 self.unhold(hold_use, expected_use_gen)
             raise EngineDied("the engine is unavailable; this request was not sent")
         try:
+            if getattr(self, "pcb_sock", None) is not None:
+                self._check_pcb_context(ids)
             verify_worker_lora_request(self, sampling)
         except Exception:
             if hold_use > 0:

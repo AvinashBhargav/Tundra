@@ -1,6 +1,7 @@
 // Single-device serving. The socket is inherited from the local serving process.
 // Control records remain ordered on stdio. Payload words are little-endian.
 #pragma once
+#include "strata/core/serve_stop_bound.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -177,9 +178,12 @@ inline bool transfer(int fd, void* data, size_t len, bool send_data) {
 #endif
 }
 
-inline bool prompt(int fd, int64_t limit, uint32_t& gen, std::vector<int64_t>& ids) {
+// A context refusal is recoverable. Consume the whole frame before applying
+// request limits, with an independent bound on transport allocations.
+constexpr uint32_t max_frame_tokens = 16u << 20;
+inline bool prompt(int fd, uint32_t& gen, std::vector<int64_t>& ids) {
     uint32_t h[2];
-    if (!transfer(fd, h, sizeof h, false) || h[0] < 8 || h[0] % 4 || h[0]/4 - 1 > limit || !h[1]) return false;
+    if (!transfer(fd, h, sizeof h, false) || h[0] < 8 || h[0] % 4 || h[0]/4 - 1 > max_frame_tokens || !h[1]) return false;
     std::vector<int32_t> raw(h[0]/4 - 1);
     if (!transfer(fd, raw.data(), raw.size()*4, false)) return false;
     if (std::any_of(raw.begin(), raw.end(), [](int32_t t) { return t < 0; })) return false;
@@ -192,9 +196,29 @@ template<size_t N>
 struct Events {
     uint32_t bytes = 0;
     Event rows[N];
-    void push(int b, uint32_t gen, int32_t token) {
+    bool push(int b, uint32_t gen, int32_t token) {
+        if (bytes / sizeof(Event) >= N) return false;
         rows[bytes / sizeof(Event)] = {uint32_t(b), gen, token};
         bytes += sizeof(Event);
+        return true;
+    }
+    // Preview the same terminal boundary as the slot loop. Only that loop
+    // mutates the hold, publishes completion and advances the session.
+    template<class IsEos>
+    bool window(int b, Reservation& credit, const int32_t* tokens, int keep,
+                core::SlotHold hold, bool stop, int64_t produced, int64_t max_new,
+                int64_t pos, int64_t context, IsEos is_eos) {
+        int emitted = 0;
+        while (emitted < keep) {
+            const int32_t y = tokens[emitted++];
+            if (!push(b, credit.gen, y)) return false;
+            if (emitted == keep) break;
+            core::slot_hold_emitted(hold, y);
+            if (core::slot_finish_reason(is_eos(y), stop, hold, produced + emitted,
+                                         max_new, pos + emitted + 1 > context)) break;
+        }
+        credit.commit(emitted);
+        return true;
     }
     bool send_to(int fd) {
         return transfer(fd, this, sizeof(bytes) + bytes, true);

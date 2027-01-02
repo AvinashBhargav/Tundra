@@ -9,6 +9,7 @@ import time
 
 _EVENT = struct.Struct("<IIi")
 _CAPACITY = 64
+_MAX_FRAME_TOKENS = 16 << 20  # same independent limit as pcb::prompt
 
 
 def socket_pair():
@@ -18,9 +19,14 @@ def socket_pair():
 
 
 def prompt_frame(generation, tokens):
-    ids = array.array("i", tokens)
-    if not ids or not generation:
-        raise ValueError("empty prompt or invalid generation")
+    if not 0 < generation <= 0xffffffff or not 0 < len(tokens) <= _MAX_FRAME_TOKENS:
+        raise ValueError("invalid prompt length or generation")
+    try:
+        ids = array.array("i", tokens)
+    except OverflowError as exc:
+        raise ValueError("token ID outside int32 range") from exc
+    if min(ids) < 0:
+        raise ValueError("negative token ID")
     return struct.pack("<II", 4 + 4 * len(ids), generation) + ids.tobytes()
 
 

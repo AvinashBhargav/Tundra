@@ -139,17 +139,48 @@ int main() {
     std::thread sender([&] { require(transfer(fd[0], frame.data(), frame.size()*4, true)); });
     uint32_t gen;
     std::vector<int64_t> ids;
-    require(prompt(fd[1], 32768, gen, ids));
+    require(prompt(fd[1], gen, ids));
     sender.join();
     require(gen == 9 && ids.size() == 32768);
     for (int i = 0; i < 32768; ++i) require(ids[i] == i);
-    Events<8> events;
-    events.push(0, 3, 70000);
-    events.push(1, 2, 19);
+    // Refusing the 32K request in a smaller context leaves the peer aligned.
+    uint32_t next[] = {8, 10, 42};
+    require(transfer(fd[0], next, sizeof next, true));
+    require(prompt(fd[1], gen, ids) && gen == 10 && ids == std::vector<int64_t>{42});
+    Events<2> events;
+    require(events.push(0, 3, 70000));
+    require(events.push(1, 2, 19));
+    require(!events.push(1, 2, 20));
     require(events.send_to(fd[1]));
     uint32_t wire[7] = {};
     require(transfer(fd[0], wire, sizeof wire, false));
     require(wire[0] == 24 && wire[3] == 70000 && wire[6] == 19);
+
+    // Supply an untrimmed accepted window even though the current verifier
+    // also clamps acceptance. Check the wire length and credit refund together.
+    auto window = [&](int eos, int hold_id, bool stop, int context, int expected) {
+        peer.open(8);
+        Reservation credit;
+        require(credit.take(peer, 4));
+        int32_t tokens[] = {11, 12, 13, 14};
+        Events<4> out;
+        auto hold = strata::core::slot_hold_from(7, hold_id, true);
+        require(out.window(0, credit, tokens, 4, hold, stop, 5, 20, 100, context,
+                           [=](int32_t token) { return token == eos; }));
+        require(peer.available() == queue_size - expected);
+        require(out.send_to(fd[1]));
+        uint32_t size;
+        Event result[4];
+        require(transfer(fd[0], &size, sizeof size, false) && size == expected * sizeof(Event));
+        require(transfer(fd[0], result, size, false));
+        for (int i = 0; i < expected; ++i)
+            require(result[i].token == tokens[i] && result[i].generation == 8);
+    };
+    window(12, -1, false, 200, 2); // EOS
+    window(-1, 99, false, 200, 2); // hold
+    window(-1, 12, false, 200, 4); // hold released
+    window(-1, -1, true, 200, 1);  // BSTOP
+    window(-1, -1, false, 102, 2); // context
 #endif
     std::puts("PASS");
 }

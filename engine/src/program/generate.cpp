@@ -26325,9 +26325,15 @@ int main(int argc, char** argv) {
                     const int b = active[t];
                     bool nf = false;
                     for (int j = 0; j < nrow[t]; ++j) nf |= ver.nonfinite_in(first[t] + j);
-                    credits[t].commit(nf ? 0 : keep[b]);
-                    if (!nf) for (int j = 0; j < keep[b]; ++j)
-                        events.push(b, credits[t].gen, outb[first[t] + j]);
+                    const BSlot& sl = bs[b];
+                    if (!events.window(b, credits[t], outb + first[t], nf ? 0 : keep[b],
+                                       sl.hold, sl.stop, sl.produced, sl.max_new, sl.p, o.max_context,
+                                       [&](int32_t y) {
+                                           return std::find(o.eos_ids.begin(), o.eos_ids.end(), y) != o.eos_ids.end();
+                                       })) {
+                        err = "binary token frame capacity exceeded";
+                        return false;
+                    }
                 }
                 if (events.bytes) {
                     // One marker orders this frame before any BDONE, including
@@ -28372,7 +28378,7 @@ int main(int argc, char** argv) {
             uint32_t pcb_gen = 0;
             if (channels && line.size() >= 5 && line.compare(line.size()-5, 5, " @pcb") == 0) {
                 // Drain even refused requests to keep the socket and control pipe aligned.
-                if (!pcb::prompt(o.pcb_fd, o.max_context, pcb_gen, pcb_ids)) {
+                if (!pcb::prompt(o.pcb_fd, pcb_gen, pcb_ids)) {
                     std::printf("ERR invalid binary prompt\n");
                     return 1;
                 }
@@ -28403,6 +28409,7 @@ int main(int argc, char** argv) {
                     cr.req_ckpt = std::strtol(q + 5, &ce, 10) != 0;
                     q = ce;
                 }
+                if (pcb_gen && (int64_t)pcb_ids.size() > o.max_context) continue;
                 if (pcb_gen) cr.ids = std::move(pcb_ids);
                 else for (; q != nullptr && *q != '\0';) {
                     while (*q == ' ' || *q == ',') ++q;
@@ -29265,13 +29272,23 @@ int main(int argc, char** argv) {
                 continue;
             }
             if (pcb_gen) ids = std::move(pcb_ids);
+            // Validate the complete logical request before replay removes its
+            // generated suffix or admission starts reclaiming other sessions.
+            const int64_t logical_n = (int64_t)ids.size();
+            const int64_t requested = replay_count && bgen_rewritten ? admit_max_new : max_new;
+            if (o.max_context < 8 || logical_n > o.max_context - 8 || requested > o.max_context - 8 - logical_n) {
+                std::printf("ERR prompt (%lld tokens) + max_new (%lld) exceeds the context (%lld)\n",
+                            (long long)logical_n, (long long)requested, (long long)o.max_context);
+                std::fflush(stdout);
+                continue;
+            }
             // Rebuild the original prompt on its own arithmetic boundaries.
             // Generated tokens were decode inputs, so replay them as such.
             std::vector<int64_t> replay;
             size_t replay_at = 0;
             if (replay_count) {
                 if (!rotate_slots || use_mtp || use_df2 || geni || replay_count < 0 ||
-                    replay_count >= (int64_t)ids.size() || (int64_t)ids.size() > o.max_context) {
+                    replay_count >= logical_n) {
                     std::printf("ERR invalid replay\n");
                     std::fflush(stdout);
                     continue;
@@ -29393,12 +29410,6 @@ int main(int argc, char** argv) {
             }
             req_imgs.clear();
             if (geni && !o.vision) { std::printf("ERR this engine was started without --vision\n"); continue; }
-            // #6493: validate prompt + max_new before writing mrope_host (overflow-safe).
-            if (n < 0 || max_new < 0 || o.max_context < 8 || n > o.max_context - 8 || max_new > o.max_context - 8 - n) {
-                std::printf("ERR prompt (%lld tokens) + max_new (%lld) exceeds the context (%lld)\n", (long long) n,
-                            (long long) max_new, (long long) o.max_context);
-                continue;
-            }
             if (geni || !mrope_identity) {
                 // positions for every cell this request can reach; the identity again for a text request
                 std::string ve;

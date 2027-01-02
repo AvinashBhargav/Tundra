@@ -120,6 +120,22 @@ class Transport(unittest.TestCase):
         raw = pcb.prompt_frame(3, tokens)
         self.assertEqual(struct.unpack_from("<II", raw), (131076, 3))
         self.assertEqual(list(struct.unpack_from("<32768i", raw, 8)), tokens)
+        for bad in ([-1], [1 << 31], range(1 << 30)):
+            with self.assertRaises(ValueError):
+                pcb.prompt_frame(1, bad)
+
+    def test_context_refusal_precedes_control_and_slot_claim(self):
+        engine = object.__new__(server.StrataEngine)
+        engine.alive = lambda: True
+        engine.max_context = 8
+        engine.pcb_sock = object()
+        engine.slot_q = [pcb.SlotQueue(0, self.fail)]
+        engine._send = self.fail
+        with self.assertRaisesRegex(ValueError, "exceeds the context"):
+            list(engine.generate_batched(range(9), 1, {}, threading.Event()))
+        with self.assertRaisesRegex(ValueError, "exceeds the context"):
+            engine._prompt("BGEN 0 1", range(9), 0)
+        self.assertEqual(engine.slot_q[0].generation, 0)
 
     def test_legacy_and_binary(self):
         engine = object.__new__(server.StrataEngine)
