@@ -1,5 +1,6 @@
 #include "../q4_lite/frost_recurrent.hpp"
 #include "../q4_lite/frost_parallel.hpp"
+#include "strata/quant/frost.hpp"
 #include "../prefill/terminal.hpp"
 #include "strata/core/dispatch_stats.hpp"
 #include <fstream>
@@ -2029,6 +2030,11 @@ struct Prefill::Impl {
     void* fr_xq = nullptr;
     uint8_t* fr_rec = nullptr;
     void* fr_scr = nullptr;
+#ifdef STRATA_RTX30_CUDA
+    uint8_t* packed_moe = nullptr;
+    size_t packed_bytes = 0;
+    std::vector<unsigned long long> packed_offsets;
+#endif
     int64_t fr_xq_rows = 0;
     // OWN-I8 (STRATA_EXPERT_I8=1, native_expert_i8): kI8RecBytes of device memory - the group tables of one launch (blob pointers, row bounds, the
     // group count); the layer's tokens as q8_1 rows live in fr_xq (the same rows the few-row path quantizes), its scratch is the group's GU rows
@@ -2277,6 +2283,9 @@ void Prefill::release() {
     if (impl_->fr_xq) cudaFree(impl_->fr_xq);
     if (impl_->fr_rec) cudaFree(impl_->fr_rec);
     if (impl_->fr_scr) cudaFree(impl_->fr_scr);
+#ifdef STRATA_RTX30_CUDA
+    if (impl_->packed_moe) cudaFree(impl_->packed_moe);
+#endif
     if (impl_->i8_rec) cudaFree(impl_->i8_rec);
     if (impl_->kv_copy) cudaStreamDestroy(impl_->kv_copy);
     if (impl_->ple_copy) (void) cudaStreamDestroy(impl_->ple_copy);
@@ -11968,7 +11977,11 @@ bool Prefill::suffix_batch_can_run(const std::vector<Seg>& segs, std::string* wh
 #endif
 }
 
-bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err, const float** packed_out, bool canonical) {
+bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err, const float** packed_out, bool canonical,
+                               const PackedFrost* frost) {
+#ifndef STRATA_RTX30_CUDA
+    (void) frost;
+#endif
     const bool mixed = packed_out != nullptr;
     if (mixed) *packed_out = nullptr;
     err.clear();
@@ -12127,6 +12140,10 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err, c
         return true;
     };
 
+#ifdef STRATA_RTX30_CUDA
+    uint32_t* step_error = nullptr;
+    uint32_t host_error = 0;
+#endif
     for (const SuffixSuperBatch& sb : batches) {
         if (!mixed && should_stop && should_stop()) { err = "cancelled"; return false; }
         const int64_t T_tot = sb.total_tokens;
@@ -12135,6 +12152,55 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err, c
         const std::vector<SuffixSlice> packed{{0, 0, 0, T_tot, 0}};
         const bool combine = mixed && !canonical;
         const auto& projections = combine ? packed : sb.slices;
+#ifdef STRATA_RTX30_CUDA
+        namespace sk = strata::kernels;
+        constexpr auto format = sk::FrostActFormat::kQ8_1_72B;
+        constexpr int legacy_rows = 8, cap = legacy_rows * 8;
+        constexpr int ptr_offset = (4 + cap + 1 + 2 * cap + 1) & ~1;
+        constexpr size_t legacy_bytes = sk::frost_align16((ptr_offset + 5 * cap + 1) * sizeof(int));
+        void* worklist = nullptr;
+        void* scratch = nullptr;
+        int32_t* resident = nullptr;
+        int32_t* plan = nullptr;
+        sk::FrostCacheView cache{};
+        int packed_layers = 0;
+        if (combine && frost && T_tot > 8 && T_tot <= sk::kRoutePlanWideMaxTok &&
+            K == 8 && NE == 256 && N == 2048 && m.cache->slots() > 0 && m.cache->slots() <= INT32_MAX &&
+            tundra::frost::pair(lay.fmt.front().gu_type, lay.fmt.front().d_type, N, kFF)) {
+            const int slots = (int)m.cache->slots();
+            const size_t res_bytes = sk::frost_align16(L * NE * sizeof(int32_t));
+            const size_t offset_bytes = sk::frost_align16(slots * sizeof(unsigned long long));
+            const size_t list_bytes = sk::frost_worklist_bytes(T_tot);
+            const size_t tmp_bytes = frost->exact ? sk::native_expert_scratch_bytes(T_tot * K, kFF)
+                                                  : frost->scratch_bytes(T_tot * K);
+            const size_t need = 16 + res_bytes + offset_bytes + list_bytes + legacy_bytes + tmp_bytes;
+            if (m.packed_bytes < need) {
+                if (m.packed_moe) cudaFree(m.packed_moe);
+                m.packed_moe = nullptr;
+                m.packed_bytes = 0;
+                if (cudaMalloc(&m.packed_moe, need) != cudaSuccess) {
+                    err = "mixed FROST workspace allocation failed";
+                    return false;
+                }
+                m.packed_bytes = need;
+            }
+            step_error = reinterpret_cast<uint32_t*>(m.packed_moe);
+            resident = reinterpret_cast<int32_t*>(m.packed_moe + 16);
+            auto* offsets = reinterpret_cast<unsigned long long*>(m.packed_moe + 16 + res_bytes);
+            worklist = m.packed_moe + 16 + res_bytes + offset_bytes;
+            plan = reinterpret_cast<int32_t*>(static_cast<uint8_t*>(worklist) + list_bytes);
+            scratch = reinterpret_cast<uint8_t*>(plan) + legacy_bytes;
+            cache = {m.cache->device_slot(0), offsets, slots, 0, (uint64_t)m.cache->bytes()};
+            m.packed_offsets.resize(slots);
+            for (int i = 0; i < slots; ++i) m.packed_offsets[i] = m.cache->slot_offset(i);
+            if (cudaMemsetAsync(step_error, 0, sizeof(uint32_t), cs) != cudaSuccess ||
+                cudaMemcpyAsync(resident, m.host_res, L * NE * sizeof(int32_t), cudaMemcpyHostToDevice, cs) != cudaSuccess ||
+                cudaMemcpyAsync(offsets, m.packed_offsets.data(), slots * sizeof(*offsets), cudaMemcpyHostToDevice, cs) != cudaSuccess) {
+                err = "mixed FROST table upload failed";
+                return false;
+            }
+        }
+#endif
 
         // 1. Embeddings for all packed tokens -> m.R [T_tot, D] (row-independent, 0-ULP).
         bool emb_batched = m.tok_dev != nullptr;
@@ -12552,6 +12618,29 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err, c
                                  m.inj + sl.off * HC))
                     return false;
             }
+            const auto& f = lay.fmt[(size_t) l];
+#ifdef STRATA_RTX30_CUDA
+            bool direct = step_error && tundra::frost::pair(f.gu_type, f.d_type, f.n_embd, f.n_ff);
+            sk::NativeExpertLayout layout;
+            if (direct) {
+                layout = sk::native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
+                if (layout.bytes != size_t(f.bytes) || layout.up_off != size_t(f.up_off) || layout.down_off != size_t(f.down_off)) {
+                    err = "mixed FROST expert extent mismatch";
+                    return false;
+                }
+                cache.blob_bytes = layout.bytes;
+                // A streamed layer needs the existing staging ring. For a
+                // resident layer also check the extent of each individual slot.
+                for (int e = 0; e < NE; ++e) {
+                    const int slot = m.host_res[l * NE + e];
+                    if (slot < 0) { direct = false; break; }
+                    if (slot >= cache.num_slots || m.cache->slot_capacity(slot) < layout.bytes) {
+                        err = "mixed FROST invalid resident slot";
+                        return false;
+                    }
+                }
+            }
+#endif
             // Phase 1b: Router + Shared Expert for each projection group.
             const core::WeightRef *wr = need(v, "ffn_gate_inp.weight", err),
                                   *wgi = need(v, "ffn_gate_inp_shexp.weight", err),
@@ -12565,7 +12654,15 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err, c
                 const uint16_t* mbf_lo_s = m.mixed_bf_lo ? (m.mixed_bf_lo + sl.off * N) : nullptr;
                 const uint16_t* mh_s = m.mixed_h + sl.off * N;
                 if (!bf16_proj(m.gemm, wr, mbf_s, m.logits, sl.n, v.name("ffn_gate_inp.weight"), err, 0, mbf_lo_s)) return false;
-                route(m.logits, m.ids + sl.off * K, m.w + sl.off * K, sl.n, NE, cs);
+#ifdef STRATA_RTX30_CUDA
+                if (direct) {
+                    sk::RoutePlanWideOpts opts;
+                    opts.dev_err = step_error;
+                    opts.flags = sk::kWorklistAuto | sk::frost_act_format_flag(format);
+                    frost->route(m.logits, m.ids, m.w, T_tot, resident + l * NE, cache, worklist, T_tot, cs, opts);
+                } else
+#endif
+                    route(m.logits, m.ids + sl.off * K, m.w + sl.off * K, sl.n, NE, cs);
                 bool sg_done = false;
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
                 if (pf_sg_dot() && !mbf_lo_s && !m.f16_io && wgi->data && wgi->ne0 == N && wgi->ne1 <= 1)
@@ -12588,82 +12685,123 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err, c
                 swiglu_pair(m.sgate, m.sup, m.sh_h, sl.n, cs);
                 if (!native_proj(m.gemm, wsd, m.sh_h, m.shared + sl.off * N, sl.n, v.name("ffn_down_shexp.weight"), err)) return false;
             }
-            // Phase 1c: ONE batched routed-MoE pass across ALL T_tot tokens (reads all 256 experts ONCE!).
-            const auto& f = lay.fmt[(size_t) l];
-            const fused::NativeGeom ng{f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off};
-            const bool fp4_l = !f.tail_off && f.gu_type == (int) strata::quant::Type::NVFP4 &&
-                               f.d_type == (int) strata::quant::Type::NVFP4 && fp4_tc::wanted();
-            const bool fp8_l = !fp4_l && !f.tail_off && fp8_mxf_prefill_wanted(f.gu_type, f.d_type);
-            if (fp4_l) fp4_tc::quantize_act(m.mixed, T_tot, N, m.Xq, cs);
-            else if (fp8_l) fp8_mxf_tc::quantize_act(m.mixed, T_tot, N, m.Xq, cs);
-            else fused::quantize_act_native(m.mixed, T_tot, N, m.Xq, cs);
-            fused::group(m.ids, T_tot * K, (int) K, (int) NE, m.GU, m.slot_dev, m.src_dev, cs);
-            const bool wide_b = !fp4_l && !fp8_l && pf_batch > fused::kMaxBatch && fused::native_wide();
-            const int per_launch = wide_b ? pf_batch : std::min(pf_batch, fused::kMaxBatch);
-            const int max_stream_batch = m.ring >= 2 ? std::max(1, m.ring / 2) : 1;
-            const size_t blob_bytes = (size_t) lay.blob_bytes(l);
-            for (int32_t e = 0; e < NE;) {
-                fused::Batch b;
-                std::optional<fused::WideBatch> wb;
-                if (wide_b) wb.emplace();
-                const uint8_t** blob = wb ? wb->blob : b.blob;
-                b.e0 = e;
-                int staged_in_batch[fused::kBatchRoom];
-                int n_staged = 0;
-                for (; e < NE && e - b.e0 < per_launch; ++e) {
-                    const int32_t res = m.host_res[(size_t) l * (size_t) NE + (size_t) e];
-                    if (res >= 0) {
-                        blob[e - b.e0] = m.cache->device_slot(res);
-                        ++stats_.experts_resident;
-                    } else {
-                        if (n_staged >= max_stream_batch) break;
-                        const int slot = ring_cursor % m.ring;
-                        ++ring_cursor;
-                        if (m.stage_live[slot]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[slot]], 0);
-                        const uint8_t* hblob = m.src->blob_stable(l, e);
-                        if (hblob == nullptr) { err = "prefill (suffix batch): missing expert blob"; return false; }
-                        if (cudaMemcpyAsync(m.stage_dev[slot], hblob, blob_bytes, cudaMemcpyHostToDevice, m.copy) != cudaSuccess ||
-                            cudaEventRecord(m.copied[slot], m.copy) != cudaSuccess) {
-                            err = "prefill (suffix batch): expert staging copy failed";
-                            return false;
-                        }
-                        copy_used = true;
-                        m.stage_live[slot] = true;
-                        blob[e - b.e0] = m.stage_dev[slot];
-                        staged_in_batch[n_staged++] = slot;
-                        ++stats_.experts_streamed;
+#ifdef STRATA_RTX30_CUDA
+            if (direct) {
+                ++packed_layers;
+                const sk::FrostActView act{m.Xq, format, sk::frost_act_row_bytes(format, N), T_tot};
+                const auto* header = static_cast<const sk::FrostWorklistHeader*>(worklist);
+                frost->quantize(m.mixed, T_tot, N, format, m.Xq, cs, step_error);
+                if (frost->exact) {
+                    // Preserve decode's gate/up reduction order. Each plan
+                    // indexes only its local slice of activations and parts.
+                    int* start = plan + 4;
+                    int* dst = start + cap + 1;
+                    const auto* ptr = reinterpret_cast<const unsigned long long*>(plan + ptr_offset);
+                    for (int off = 0; off < T_tot; off += legacy_rows) {
+                        const int entries = std::min<int>(T_tot - off, legacy_rows) * K;
+                        sk::resident_plan(m.ids + off * K, entries, K, resident + l * NE, NE,
+                            cache.base, cache.slot_off, layout.bytes, plan, cap, nullptr, 0, cs, step_error);
+                        const auto* x = static_cast<const uint8_t*>(act.data) + off * act.row_stride_bytes;
+                        sk::native_expert_grouped(layout, ptr, start, plan, dst, dst + cap,
+                            entries, entries, x, scratch, m.Dm + off * K * N, cs);
                     }
-                }
-                b.e1 = e;
-                if (n_staged > 0) cudaStreamWaitEvent(cs, m.copied[staged_in_batch[n_staged - 1]], 0);
-                if (fp4_l) {
-                    fp4_tc::experts(b, ng, (int) NE, T_tot * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, cs);
-                } else if (fp8_l) {
-                    fp8_mxf_tc::want_dm_f16(false);
-                    fp8_mxf_tc::experts(b, ng, (int) NE, T_tot * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, cs);
                 } else {
-                    fused::want_dm_f16(false);
-                    fused::p1a_input(nullptr, 0);
-                    if (wb) {
-                        wb->e0 = b.e0; wb->e1 = b.e1;
-                        fused::experts_native(*wb, ng, (int) NE, T_tot * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, cs);
+                    frost->experts(layout, worklist, T_tot, act, scratch, m.Dm, cs,
+                                   step_error, sk::FrostWidePolicy::kAuto, nullptr);
+                }
+                frost->combine(m.Dm, m.w, m.shared, m.sg, m.bo, N, T_tot, cs, header, step_error);
+            } else
+#endif
+            {
+                const fused::NativeGeom ng{f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off};
+                const bool fp4_l = !f.tail_off && f.gu_type == (int) strata::quant::Type::NVFP4 &&
+                                   f.d_type == (int) strata::quant::Type::NVFP4 && fp4_tc::wanted();
+                const bool fp8_l = !fp4_l && !f.tail_off && fp8_mxf_prefill_wanted(f.gu_type, f.d_type);
+                if (fp4_l) fp4_tc::quantize_act(m.mixed, T_tot, N, m.Xq, cs);
+                else if (fp8_l) fp8_mxf_tc::quantize_act(m.mixed, T_tot, N, m.Xq, cs);
+                else fused::quantize_act_native(m.mixed, T_tot, N, m.Xq, cs);
+                fused::group(m.ids, T_tot * K, (int) K, (int) NE, m.GU, m.slot_dev, m.src_dev, cs);
+                const bool wide_b = !fp4_l && !fp8_l && pf_batch > fused::kMaxBatch && fused::native_wide();
+                const int per_launch = wide_b ? pf_batch : std::min(pf_batch, fused::kMaxBatch);
+                const int max_stream_batch = m.ring >= 2 ? std::max(1, m.ring / 2) : 1;
+                const size_t blob_bytes = (size_t) lay.blob_bytes(l);
+                for (int32_t e = 0; e < NE;) {
+                    fused::Batch b;
+                    std::optional<fused::WideBatch> wb;
+                    if (wide_b) wb.emplace();
+                    const uint8_t** blob = wb ? wb->blob : b.blob;
+                    b.e0 = e;
+                    int staged_in_batch[fused::kBatchRoom];
+                    int n_staged = 0;
+                    for (; e < NE && e - b.e0 < per_launch; ++e) {
+                        const int32_t res = m.host_res[(size_t) l * (size_t) NE + (size_t) e];
+                        if (res >= 0) {
+                            blob[e - b.e0] = m.cache->device_slot(res);
+                            ++stats_.experts_resident;
+                        } else {
+                            if (n_staged >= max_stream_batch) break;
+                            const int slot = ring_cursor % m.ring;
+                            ++ring_cursor;
+                            if (m.stage_live[slot]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[slot]], 0);
+                            const uint8_t* hblob = m.src->blob_stable(l, e);
+                            if (hblob == nullptr) { err = "prefill (suffix batch): missing expert blob"; return false; }
+                            if (cudaMemcpyAsync(m.stage_dev[slot], hblob, blob_bytes, cudaMemcpyHostToDevice, m.copy) != cudaSuccess ||
+                                cudaEventRecord(m.copied[slot], m.copy) != cudaSuccess) {
+                                err = "prefill (suffix batch): expert staging copy failed";
+                                return false;
+                            }
+                            copy_used = true;
+                            m.stage_live[slot] = true;
+                            blob[e - b.e0] = m.stage_dev[slot];
+                            staged_in_batch[n_staged++] = slot;
+                            ++stats_.experts_streamed;
+                        }
+                    }
+                    b.e1 = e;
+                    if (n_staged > 0) cudaStreamWaitEvent(cs, m.copied[staged_in_batch[n_staged - 1]], 0);
+                    if (fp4_l) {
+                        fp4_tc::experts(b, ng, (int) NE, T_tot * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, cs);
+                    } else if (fp8_l) {
+                        fp8_mxf_tc::want_dm_f16(false);
+                        fp8_mxf_tc::experts(b, ng, (int) NE, T_tot * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, cs);
                     } else {
-                        fused::experts_native(b, ng, (int) NE, T_tot * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, cs);
+                        fused::want_dm_f16(false);
+                        fused::p1a_input(nullptr, 0);
+                        if (wb) {
+                            wb->e0 = b.e0; wb->e1 = b.e1;
+                            fused::experts_native(*wb, ng, (int) NE, T_tot * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, cs);
+                        } else {
+                            fused::experts_native(b, ng, (int) NE, T_tot * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, cs);
+                        }
+                    }
+                    for (int si = 0; si < n_staged; ++si) {
+                        cudaEventRecord(m.used[staged_in_batch[si]], cs);
+                        m.used_of[staged_in_batch[si]] = staged_in_batch[si];
                     }
                 }
-                for (int si = 0; si < n_staged; ++si) {
-                    cudaEventRecord(m.used[staged_in_batch[si]], cs);
-                    m.used_of[staged_in_batch[si]] = staged_in_batch[si];
-                }
+                // Exact k=0..K-1 routing-slot combine order (0-ULP bit-identical to run_impl!).
+                moe_combine(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.bo, T_tot, cs, nullptr);
             }
-            // Exact k=0..K-1 routing-slot combine order (0-ULP bit-identical to run_impl!).
-            moe_combine(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.bo, T_tot, cs, nullptr);
             // Phase 1d: HC write per slice back into m.R.
             for (const SuffixSlice& sl : projections) {
                 gr_write(m.R + sl.off * D, m.bo + sl.off * N, m.inj + sl.off * HC, HC, sl.n, cs);
             }
         }
 
+#ifdef STRATA_RTX30_CUDA
+        if (step_error) {
+            if (cudaMemcpyAsync(&host_error, step_error, sizeof(host_error), cudaMemcpyDeviceToHost, cs) != cudaSuccess) {
+                err = "mixed FROST status transfer failed";
+                return false;
+            }
+            static thread_local int last_layers = -1;
+            if (last_layers != packed_layers) {
+                std::fprintf(stderr, "mixed FROST: rows=%lld resident_layers=%d split=%d\n",
+                             (long long)T_tot, packed_layers, frost->exact ? 4 : 1);
+                last_layers = packed_layers;
+            }
+        }
+#endif
         stats_.tokens += T_tot;
         ++stats_.chunks;
         strata::dispatch::note("suffix_batch_prefill");
@@ -12687,6 +12825,12 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err, c
         err = std::string("prefill (suffix batch): ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
+#ifdef STRATA_RTX30_CUDA
+    if (host_error != 0) {
+        err = "mixed FROST plan error " + std::to_string(host_error);
+        return false;
+    }
+#endif
     if (mixed) *packed_out = m.R;
     completed_ok = true;
     for (size_t si = 0; si < segs.size(); ++si) {

@@ -10,6 +10,7 @@
 // Requires the native weights (`--native`): every quantized projection must carry its GGUF blocks.
 #pragma once
 #include "strata/execution/runtime_policy.hpp"
+#include "strata/kernels/frost_moe_wide.hpp"
 
 #include <array>
 #include <atomic>
@@ -33,6 +34,17 @@ namespace strata::kernels { struct LoopVisit; }
 #endif
 
 namespace strata::prefill {
+
+// The native runner supplies these optional kernels. Other builds link
+// the same prefill library without a dependency on the FROST adapter.
+struct PackedFrost {
+    decltype(&kernels::route_plan_wide_launch) route;
+    decltype(&kernels::frost_quantize_act) quantize;
+    decltype(&kernels::frost_moe_wide) experts;
+    decltype(&kernels::frost_moe_combine_wide) combine;
+    decltype(&kernels::frost_moe_wide_scratch_bytes) scratch_bytes;
+    bool exact;
+};
 
 struct PrefillStats {
     int64_t tokens = 0;
@@ -454,7 +466,7 @@ public:
     /// The caller consumes the packed residual before the next use of the workspace.
     /// Greedy cache reads preserve the original per-segment projection sizes.
     bool run_suffix_batch(const std::vector<Seg>& segs, std::string& err, const float** packed_out = nullptr,
-                          bool canonical = false);
+                          bool canonical = false, const PackedFrost* frost = nullptr);
 
     bool layer_major_mid() const {
         const Prefill* p = this;

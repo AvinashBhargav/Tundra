@@ -5898,6 +5898,8 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     if "--batch" in args or "--slots" in args:
         if cfg.get("pcb") and "--pcb" not in args:
             args.append("--pcb")
+        if cfg.get("exact_batch_parity") and "--exact-batch-parity" not in args:
+            args.append("--exact-batch-parity")
         if cfg.get("df2_max_batch") is not None and "--df2-max-batch" not in args:
             args.extend(["--df2-max-batch", str(cfg["df2_max_batch"])])
         if cfg.get("admit_strict") and "--admit-strict" not in args:
@@ -13423,6 +13425,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     ap.add_argument("--shutdown-timeout", type=float, default=None,
                     help="opt-in graceful drain deadline in seconds (0..300) before owned requests are cancelled")
     ap.add_argument("--pcb", action="store_true", help="binary local Qwen4 batch transport (Unix)")
+    ap.add_argument("--exact-batch-parity", action="store_true",
+                    help="use the decode reduction order for packed FROST experts")
     ap.add_argument("--df2-max-batch", type=int, choices=range(1, 5),
                     help="limit DFlash2 to this many configured slots on one device (default 2)")
     ap.add_argument("--max-num-batched-tokens", type=int, help="mixed decode and prefill row budget (64 or 96..2048)")
@@ -13634,6 +13638,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         if muse_kind.is_muse(cfg):
             muse_kind.strip_parallel_flags(cfg)
         cfg["parallel"] = a.parallel
+    if a.exact_batch_parity and (cfg.get("parallel") or 1) > 1:
+        cfg["exact_batch_parity"] = True
     if a.df2_max_batch is not None and (cfg.get("parallel") or 1) > 1:
         cfg["df2_max_batch"] = a.df2_max_batch
     if a.pcb or a.admit_strict or a.max_num_batched_tokens is not None:

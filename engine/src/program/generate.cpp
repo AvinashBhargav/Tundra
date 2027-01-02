@@ -1740,6 +1740,7 @@ void usage() {
                  "                       normally; --batch-mtp waves more through eight-row windows),\n"
                  "                       each slot with its own session (VRAM like the main one); docs/BATCHING.md\n"
                  "  --pcb                binary socket transport for a local server, up to 32 paged slots\n"
+                 "  --exact-batch-parity   use the decode reduction order for packed FROST experts\n"
                  "  --df2-max-batch N   maximum single-device batch size for DFlash2 (1..4, default 2)\n"
                  "  --max-num-batched-tokens N   mixed decode and prompt rows per iteration (default 256)\n"
                  "  --admit-strict       reserve the requested generation horizon at admission\n"
@@ -4959,6 +4960,9 @@ int main(int argc, char** argv) {
                 return 2;
             }
         }
+#ifdef TUNDRA_FROST_RUNNER
+        else if (a == "--exact-batch-parity") strata::kernels::frost_set_exact_batch_parity(true);
+#endif
         else if (a == "--df2-max-batch") {
             o.df2_max_batch = std::atoi(next("--df2-max-batch"));
             if (o.df2_max_batch < 1 || o.df2_max_batch > 4) return 2;
@@ -26117,7 +26121,16 @@ int main(int argc, char** argv) {
                     // Session state advances once inside prefill. No verifier
                     // replay or prefix commit is legal after this point.
                     const float* residual = nullptr;
-                    if (!sp.run_suffix_batch(segs, err, &residual, reading->canonical) ||
+                    const strata::prefill::PackedFrost* frost = nullptr;
+#ifdef TUNDRA_FROST_RUNNER
+                    static const bool wide_enabled = strata::core::rtx30_q4_env_int("STRATA_PCB_WIDE", 1) != 0;
+                    const strata::prefill::PackedFrost ops{
+                        strata::kernels::route_plan_wide_launch, strata::kernels::frost_quantize_act,
+                        strata::kernels::frost_moe_wide, strata::kernels::frost_moe_combine_wide,
+                        strata::kernels::frost_moe_wide_scratch_bytes, strata::kernels::frost_exact_batch_parity()};
+                    if (wide_enabled || ops.exact) frost = &ops;
+#endif
+                    if (!sp.run_suffix_batch(segs, err, &residual, reading->canonical, frost) ||
                         !ver.sample_packed(rows, S, tok, pos, residual, outb, err)) {
                         std::fprintf(stderr, "mixed batch failed: %s\n", err.c_str());
                         return false;
