@@ -2031,6 +2031,8 @@ struct Prefill::Impl {
     uint8_t* fr_rec = nullptr;
     void* fr_scr = nullptr;
 #ifdef STRATA_RTX30_CUDA
+    void* packed_layout = nullptr;
+    uint64_t packed_capacity = 0;
     uint8_t* packed_moe = nullptr;
     size_t packed_bytes = 0;
     std::vector<unsigned long long> packed_offsets;
@@ -3638,8 +3640,12 @@ bool Prefill::carve(size_t T, void* alloc) {
         if (ids_rows == 0) ok = false;
         m.ids_identity = o.take<int32_t>(ids_rows, ok);   // OWN-I8: the identity row table of the int8 groups (no MMQ buffers in this layout)
     }
-    m.ring = m.slab ? std::min(STAGE_GRP, ring_slots(T)) : ring_slots(T);
-    const int nstage = m.slab ? STAGE_GRP : stage_slots(T);   // the staged walk may use STAGE_GRP of them
+    bool compact_ring = m.slab != nullptr;
+#ifdef STRATA_RTX30_CUDA
+    compact_ring |= m.packed_layout && o.base == m.packed_layout;
+#endif
+    m.ring = compact_ring ? std::min(STAGE_GRP, ring_slots(T)) : ring_slots(T);
+    const int nstage = compact_ring ? STAGE_GRP : stage_slots(T);   // the staged walk may use STAGE_GRP of them
     m.ring_rule = m.ring;    // the rule's ring: inside the region, because the loan was sized for it
     m.ring_room = 0;         // THE PROMPT ROOM's slots on top of it (set_ring_room), the lender's own bytes
     m.ring_room_at = nstage; // the room starts past the layout's staging buffers (stage_slots(T) of them)
@@ -3712,6 +3718,29 @@ bool Prefill::carve(size_t T, void* alloc) {
     }
     return ok;
 }
+
+#ifdef STRATA_RTX30_CUDA
+void* Prefill::packed_workspace(int64_t rows, uint64_t keep, uint64_t& bytes) {
+    Impl& m = *impl_;
+    if (!m.borrowed || m.borrow_spill || m.slab || m.persistent || ring_room_base_ || !m.src ||
+        rows <= 0 || rows > m.T_max) return nullptr;
+    bytes = bytes_needed_no_ring(*m.g, *m.ss, rows, true) + uint64_t(STAGE_GRP) * MAXBLOB();
+    if (m.packed_layout) return bytes <= m.packed_capacity ? m.packed_layout : nullptr;
+    size_t free = 0, total = 0;
+    if (cudaMemGetInfo(&free, &total) != cudaSuccess || free < keep || bytes > free - keep) return nullptr;
+    void* mem = nullptr;
+    const auto status = cudaMalloc(&mem, bytes);
+    if (status != cudaSuccess) {
+        if (status == cudaErrorMemoryAllocation) (void)cudaGetLastError();
+        return nullptr;
+    }
+    m.owned.push_back(mem);
+    m.packed_capacity = bytes;
+    m.packed_layout = mem;
+    std::fprintf(stderr, "mixed FROST workspace: %llu bytes, expert cache retained\n", (unsigned long long)bytes);
+    return mem;
+}
+#endif
 
 uint64_t Prefill::prepare_residency(int64_t chunk, execution::ExecutionBudget budget, uint64_t wanted, int64_t tail) {
     Impl& m = *impl_;

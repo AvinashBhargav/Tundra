@@ -32035,7 +32035,7 @@ int main(int argc, char** argv) {
             };
             bool itl_lent_capped = false;
             int64_t seg_lend = 0;   // the loan the last lend left (the largest participant's chunk; 0: none)
-            auto lend = [&](int64_t tokens, std::string& e, int64_t exact) -> bool {
+            auto lend = [&](int64_t tokens, std::string& e, int64_t exact, bool packed_read = false) -> bool {
                 seg_lend = 0;
                 itl_lent_capped = false;
                 if (pf_parts.empty()) return true;                     // its own buffers: nothing to lend
@@ -32113,6 +32113,27 @@ int main(int argc, char** argv) {
                         if (!refill_one(p, e)) return false;
                     }
                     const strata::core::OnDevice on(p.dev);
+#ifdef STRATA_RTX30_CUDA
+                    // A prompt loan displaces experts from many layers. Keep
+                    // all weights available to the packed worklist when the
+                    // device has space for a small independent layout.
+                    if (packed_read && !exact && all_experts_resident && p.cache == &xcache && !kvg.on &&
+                        pf_parts.size() == 1 && !multi_gpu && !peer.valid() && !o.prefill_head_alias &&
+                        !o.vram_elastic && want <= 512 && srcp && !host_res.empty() &&
+                        strata::core::rtx30_q4_env_int("STRATA_PCB_PRIVATE", 1)) {
+                        uint64_t bytes = 0;
+                        const uint64_t keep = (uint64_t(std::max(o.vram_reserve_mib, 512)) + 64) << 20;
+                        if (void* mem = p.sp->packed_workspace(want, keep, bytes)) {
+                            if ((p.first_now >= 0 || p.sp->chunk() != want) &&
+                                !p.sp->relayout(want, mem, bytes, e)) return false;
+                            p.first_now = -1;
+                            p.lent_chunk = want;
+                            continue;
+                        }
+                    }
+#else
+                    (void) packed_read;
+#endif
                     int64_t want_p = want;
                     int64_t tail_p = -1;   // the tail the layout is laid out with (-1: floor - 1)
                     int32_t first = p.first_now;
@@ -34359,7 +34380,10 @@ int main(int argc, char** argv) {
                         }
                     }
                 }
-                if (!win && !lend(scratch_rows, err, plan_lend)) {
+                const bool packed_read = !canonical_read && !greedy_writer && rotate_slots && channels && batch_on() &&
+                    co_set.empty() && req_imgs.empty() && !batch_direct_slot && !batch_sfx_on &&
+                    !slot_kv_elastic && !slot_gdn_elastic && scratch_rows >= 9 && o.prefill_yield_tokens <= 0;
+                if (!win && !lend(scratch_rows, err, plan_lend, packed_read)) {
                     exit_if_gpu_fatal(err);
                     std::printf("ERR lending the prompt path its slots failed: %s\n", err.c_str());
                     std::fflush(stdout);
