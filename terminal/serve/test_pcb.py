@@ -1,9 +1,13 @@
 import io
 import os
 import queue
+import socket
 import struct
+import sys
 import threading
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from serve import pcb, server
 
@@ -86,7 +90,6 @@ class Transport(unittest.TestCase):
 
     def test_slot_planning_and_aging(self):
         from serve.server_parts.engines import parallel_plan
-        from unittest.mock import patch
         with patch("serve.kqp_default.capped_batch", return_value=(False, 0, "")):
             self.assertEqual(parallel_plan({"pcb": True}, [], 16, platform_name="linux")[:2], (16, 16))
             self.assertEqual(parallel_plan({"pcb": True}, [], 32, platform_name="linux")[:2], (32, 32))
@@ -114,6 +117,85 @@ class Transport(unittest.TestCase):
         token.bind(None)
         token.set()
         self.assertTrue(token.is_set())
+
+    def test_cold_cancel_and_high_descriptor_disconnect(self):
+        import fcntl
+        import resource
+
+        svc = SimpleNamespace(cfg={"pcb": True}, engine=None, status_lock=threading.Lock(),
+                              active_cancels=set(), note_client_disconnect=lambda c, _: c.set())
+        handler = object.__new__(server.make_handler(svc))
+        handler.record = None
+        cancel = handler._request_cancel()
+        self.assertIsInstance(cancel, pcb.CancelSignal)
+        limit = resource.getrlimit(resource.RLIMIT_NOFILE)
+        if limit[0] < 1025:
+            if limit[1] != resource.RLIM_INFINITY and limit[1] < 1025:
+                self.skipTest("hard descriptor limit below 1025")
+            resource.setrlimit(resource.RLIMIT_NOFILE, (1025, limit[1]))
+            self.addCleanup(resource.setrlimit, resource.RLIMIT_NOFILE, limit)
+        left, right = pcb.socket_pair()
+        with left, right, socket.socket(fileno=fcntl.fcntl(left, fcntl.F_DUPFD, 1024)) as high:
+            handler.connection = high
+            self.assertFalse(handler._peer_closed())
+            handler._watch_client(cancel)
+            right.shutdown(socket.SHUT_WR)
+            self.assertTrue(cancel.wait(2))
+            self.assertTrue(handler.disconnected)
+            self.assertTrue(handler._peer_closed())
+
+    @patch.object(server, "ADMIT_SHORT_FIRST", 0)
+    def test_pool_retry_and_replay_then_promotion(self):
+        # The child validates both sides of the socket while the real pump
+        # and admission code consume a preemption and a solo handoff.
+        child = r"""
+import os, socket, struct, sys
+sock = socket.socket(fileno=int(os.environ["STRATA_PCB_FD"]))
+print("INFO batch_slots=2")
+print("READY 4096 stop")
+for step, line in enumerate(sys.stdin):
+    if line.startswith("QUIT"):
+        break
+    fields = line.split()
+    assert fields[-1] == "@pcb"
+    size, gen = struct.unpack("<II", sock.recv(8, socket.MSG_WAITALL))
+    ids = struct.unpack("<%di" % (size // 4 - 1), sock.recv(size - 4, socket.MSG_WAITALL))
+    assert ids == (1, 2, 3) + (41, 42)[:max(0, step - 1)]
+    assert [x for x in fields if x.startswith("pcb_replay=")] == (["pcb_replay=1"] if step == 2 else [])
+    if step == 0:
+        print("ERR pool_busy")
+    elif step == 2:
+        assert fields[:2] == ["GEN", "2"]
+        print("T 42")
+        print("DONE 1 4 1.0 1.0 cancel 0 0 0")
+    else:
+        assert fields[0] == "BGEN"
+        b = int(fields[1])
+        if step == 1:
+            print("T 41")
+            print("DONE 1 3 1.0 1.0 length 0 0 0")
+            print(f"BADM {b} 1")
+            print(f"BDONE {b} 1 preempted 1.0 replay=1")
+        else:
+            print("T 43")
+            print("DONE 1 5 1.0 1.0 stop 0 0 0")
+            print(f"BADM {b} 0")
+"""
+        popen = server.subprocess.Popen
+        with patch.object(server.subprocess, "Popen", lambda cmd, **kw: popen(
+                [sys.executable, "-u", "-c", child], **kw)):
+            engine = server.StrataEngine("strata", ["--batch", "2", "--pcb"])
+        self.addCleanup(engine.close)
+        with patch.object(engine, "_turn_in_slot", side_effect=[True, False]), \
+                patch.object(engine, "_take_control", wraps=engine._take_control) as take:
+            stream = engine.generate_batched([1, 2, 3], 3, {}, pcb.CancelSignal())
+            self.assertEqual([t for t in stream if t is not None], [41, 42, 43])
+            ages = [c.kwargs["arrival"] for c in take.call_args_list if c.kwargs.get("new")]
+            self.assertIsNotNone(ages[0])
+            self.assertEqual(ages, [ages[0], ages[0]])
+            self.assertFalse(engine.slot_claims)
+        self.assertFalse(engine._parse_bdone("BDONE 0 1 preempted 1", 0)["replay"])
+        self.assertIsNone(engine._parse_bdone("BDONE 0 1 stop 1 replay=1", 0))
 
     def test_prompt(self):
         tokens = list(range(32768))

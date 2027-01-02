@@ -46,7 +46,7 @@ import platform
 import queue
 import re
 import secrets
-import select
+import selectors
 import signal
 import socket
 import socketserver
@@ -10785,13 +10785,24 @@ def make_handler(svc: Service):
             self.send_header("Connection", "close")
             super().end_headers()
 
-        def _peer_closed(self) -> bool:
+        def _request_cancel(self) -> threading.Event:
+            # A cold request can arrive before the configured engine is loaded.
+            if (getattr(getattr(svc, "engine", None), "pcb_sock", None) is not None
+                    or bool((getattr(svc, "cfg", None) or {}).get("pcb"))):
+                return pcb.CancelSignal()
+            return threading.Event()
+
+        def _peer_closed(self, *, readable=False) -> bool:
             # Before admission the socket may still hold part of the body.
             # Never consume it, and check again after reading the request.
             sock = self.connection
             try:
-                readable, _, _ = select.select([sock], [], [], 0)
-                return bool(readable) and sock.recv(1, socket.MSG_PEEK) == b""
+                if not readable:
+                    with selectors.DefaultSelector() as selector:
+                        selector.register(sock, selectors.EVENT_READ)
+                        if not selector.select(0):
+                            return False
+                return sock.recv(1, socket.MSG_PEEK) == b""
             except (ConnectionError, TimeoutError):
                 return True
             except (OSError, ValueError):
@@ -10815,22 +10826,26 @@ def make_handler(svc: Service):
 
             def watch():
                 fast = isinstance(cancel, pcb.CancelSignal)
-                while not done.wait(0 if fast else 0.5) and not cancel.is_set():
-                    if fast:
-                        try:
-                            if not select.select([self.connection], [], [], 0.5)[0]:
+                try:
+                    with selectors.DefaultSelector() as selector:
+                        selector.register(self.connection, selectors.EVENT_READ)
+                        while not done.is_set() and not cancel.is_set():
+                            if not fast and done.wait(0.5):
+                                return
+                            if not selector.select(0.5 if fast else 0):
                                 continue
-                        except (OSError, ValueError):
+                            if not self._peer_closed(readable=True):
+                                if fast:
+                                    done.wait(0.5)
+                                continue
+                            if not done.is_set() and not cancel.is_set():
+                                self._note(outcome="disconnected")
+                                svc.note_client_disconnect(cancel, "the client closed its connection (seen by the 0.5 s watcher)")
+                                if fast:
+                                    btrace("cancel_ack_ms", cancel.ack_ms)
                             return
-                        if not self._peer_closed():
-                            done.wait(0.5)
-                            continue
-                    if (fast or self._peer_closed()) and not done.is_set():
-                        self._note(outcome="disconnected")
-                        svc.note_client_disconnect(cancel, "the client closed its connection (seen by the 0.5 s watcher)")
-                        if fast:
-                            btrace("cancel_ack_ms", cancel.ack_ms)
-                        return
+                except (OSError, ValueError):
+                    return
 
             threading.Thread(target=watch, daemon=True, name="strata-client-watch").start()
 
@@ -11639,8 +11654,7 @@ def make_handler(svc: Service):
                 raise ValueError("image URLs are disabled")
             job = images_api.parse_request(req, gen.cfg)        # ImageRequestError (a ValueError): 400
             svc.last_request_at = time.time()
-            cancel = (pcb.CancelSignal() if getattr(getattr(svc, "engine", None), "pcb_sock", None) is not None
-                      else threading.Event())
+            cancel = self._request_cancel()
             self._watch_client(cancel)
             print(f"[strata] image: {job['width']}x{job['height']}, n={job['n']}, {job['steps']} steps, "
                   f"seed {job['seed']}", flush=True)
@@ -11909,8 +11923,7 @@ def make_handler(svc: Service):
             if type(reuse) is not bool or type(ignore) is not bool or type(seed) is not int or seed < 0:
                 raise ValueError("invalid cache_prompt, ignore_eos or seed")
             ids = svc.tok.encode(text, parse_special=True)
-            cancel = (pcb.CancelSignal() if getattr(getattr(svc, "engine", None), "pcb_sock", None) is not None
-                      else threading.Event())
+            cancel = self._request_cancel()
             self._watch_client(cancel)
             with svc._turn(cancel):
                 svc.ensure_loaded()
@@ -11989,8 +12002,7 @@ def make_handler(svc: Service):
             svc.reasoning_budget(req)
             stop_strings(req)
             check_request_sampling(req)
-            cancel = (pcb.CancelSignal() if getattr(getattr(svc, "engine", None), "pcb_sock", None) is not None
-                      else threading.Event())
+            cancel = self._request_cancel()
             self._watch_client(cancel)
             svc.load()
             svc.validate_loop_request(req)
@@ -12153,8 +12165,7 @@ def make_handler(svc: Service):
                     req = {**req, "strata_predict": predict}
             svc.validate_loop_request(req)                    # ... and an unsupported loop_passes value
             svc.validate_lora_request(req)                    # ... and per-request lora_scales validation
-            cancel = (pcb.CancelSignal() if getattr(getattr(svc, "engine", None), "pcb_sock", None) is not None
-                      else threading.Event())
+            cancel = self._request_cancel()
             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
             if agent:
                 messages, kw, req = agent.apply(messages, tools, kw, req)
@@ -12257,8 +12268,7 @@ def make_handler(svc: Service):
                 if self.meter:
                     self.meter.finish_reason = "title"
                 return self._responses_ready(req, title)
-            cancel = (pcb.CancelSignal() if getattr(getattr(svc, "engine", None), "pcb_sock", None) is not None
-                      else threading.Event())
+            cancel = self._request_cancel()
             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
             try:
                 ids, thinking, tools, max_new, asm, validator, req, force = self._responses_prepare(req, cancel)
@@ -12571,8 +12581,7 @@ def make_handler(svc: Service):
             check_request_sampling(req)                       # ... and a sampling field of the wrong type
             svc.validate_loop_request(req)                    # ... and an unsupported loop_passes value
             svc.validate_lora_request(req)                    # ... and per-request lora_scales validation
-            cancel = (pcb.CancelSignal() if getattr(getattr(svc, "engine", None), "pcb_sock", None) is not None
-                      else threading.Event())
+            cancel = self._request_cancel()
             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
             if agent:                                         # (the deferred tools count: the model can load and call them)
                 messages, kw, req = agent.apply(messages, callable_tools and req.get("tools"), kw, req)
