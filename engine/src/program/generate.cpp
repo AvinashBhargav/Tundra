@@ -1518,6 +1518,7 @@ struct Options {
     int64_t prefill_yield_tokens = -1;
     int pcb_fd = -1;
     int max_batched_tokens = 256;
+    int df2_max_batch = 2;
     bool prefill_head_alias = false;   // lend the native output head's VRAM to prompt buffers between request phases
     /// --pipeline-windows N (--serve, a layer split on exactly two GPUs; opt-in): 1 = a prompt's short reads through
     /// the verify windows run with the stages overlapped (stage 0 reads window K+1 while stage 1 reads window K);
@@ -1739,6 +1740,7 @@ void usage() {
                  "                       normally; --batch-mtp waves more through eight-row windows),\n"
                  "                       each slot with its own session (VRAM like the main one); docs/BATCHING.md\n"
                  "  --pcb                binary socket transport for a local server, up to 32 paged slots\n"
+                 "  --df2-max-batch N   maximum single-device batch size for DFlash2 (1..4, default 2)\n"
                  "  --max-num-batched-tokens N   mixed decode and prompt rows per iteration (default 256)\n"
                  "  --admit-strict       reserve the requested generation horizon at admission\n"
                  "  --batch-mtp          --batch (opt-in, needs --mtp and --spec): each slot also verifies one MTP proposal per\n"
@@ -4957,9 +4959,13 @@ int main(int argc, char** argv) {
                 return 2;
             }
         }
+        else if (a == "--df2-max-batch") {
+            o.df2_max_batch = std::atoi(next("--df2-max-batch"));
+            if (o.df2_max_batch < 1 || o.df2_max_batch > 4) return 2;
+        }
         else if (a == "--max-num-batched-tokens") {
             o.max_batched_tokens = std::atoi(next("--max-num-batched-tokens"));
-            if (o.max_batched_tokens < 96 || o.max_batched_tokens > 2048) return 2;
+            if ((o.max_batched_tokens != 64 && o.max_batched_tokens < 96) || o.max_batched_tokens > 2048) return 2;
         }
         else if (a == "--admit-strict") o.admit_strict = true;
         else if (a == "--batch") o.batch = std::atoi(next("--batch"));
@@ -6394,6 +6400,22 @@ int main(int argc, char** argv) {
         }
     }
     bool multi_gpu = !split_devs.empty() && !split_same;   // cleared by --split-skip-if-fits before any stage loads
+    bool adaptive_df2 = false;
+#ifdef STRATA_RTX30_CUDA
+    // Decide before the memory planner, verifier and drafter reserve storage.
+    if (o.serve && o.batch > 1 && o.layer_split.empty() && o.draft == "dflash2") {
+        if (o.batch > o.df2_max_batch) {
+            std::fprintf(stderr, "strata serve: DFlash2 off for %d slots (limit %d), no draft allocations\n",
+                         o.batch, o.df2_max_batch);
+            o.draft.clear();
+            o.draft_model.clear();
+            o.draft_auto = false;
+            if (o.mtp.empty()) o.spec = 2;
+        } else {
+            adaptive_df2 = !o.draft_auto;
+        }
+    }
+#endif
     // STRATA_PRIMARY_DEVICE: a later stage's list (`--split-device` values must be > 0) still assumes the
     // primary is device 0 - refuse the combination rather than mis-place a stage.  The peer tier takes the
     // primary into account (peer_experts.cpp).
@@ -19216,7 +19238,8 @@ int main(int argc, char** argv) {
         };
         if (batch_df2 && use_df2) {   // the slot drafters bind to the solo drafter's head and embedding and capture their graphs on their own landing
             const int df2_maxx_env = [] { const char* e = std::getenv("STRATA_BATCH_DF2_MAXX"); return e != nullptr && e[0] != '\0' ? std::max(1, std::atoi(e)) : 99; }();
-            const int slot_nd = std::max(1, std::min((o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec) - 1, df2_maxx_env));
+            const int slot_nd = std::max(1, std::min((o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec) - 1,
+                                                       adaptive_df2 ? std::min(4, df2_maxx_env) : df2_maxx_env));
             for (size_t b = 0; b < slot_df2.size(); ++b) {
                 auto& d = *slot_df2[b];
                 if (!d.clone_bind(df2, err)) { std::fprintf(stderr, "strata serve: STRATA_BATCH_DF2: slot %zu: %s\n", b, err.c_str()); return 1; }
@@ -23598,6 +23621,7 @@ int main(int argc, char** argv) {
             uint64_t caps = 0;             ///< Verifier::graphs_made() then (a round across a capture is not timed)
             int64_t p = 0;                 ///< its position
             int64_t produced = 0, max_new = 0;
+            pcb::CurveK curve;
             int64_t drafts_off = 0, drafts_acc = 0;   ///< --batch-mtp: the proposals its windows checked / kept since the admission (BDONE's drafts=, #5890)
             strata::core::SlotHold hold;   ///< GEN / BGEN hold=N:ID (the server's thinking budget): the slot ends with BDONE "hold" after N emitted tokens unless ID came first
             Clock::time_point t0;
@@ -23659,7 +23683,9 @@ int main(int argc, char** argv) {
         // STRATA_BATCH_DF2_CONF=P (default: --draft-conf, else 0.35; 0 off): a slot's draft rows stop where the product of the selector's probabilities falls below P;
         // STRATA_BATCH_DF2_MAXX=N: at most N draft rows a slot and window (default kDrafts)
         const double df2_conf = [&] { const char* e = ::strata::program::RuntimeConfig::value("STRATA_BATCH_DF2_CONF"); return e != nullptr && e[0] != '\0' ? std::atof(e) : (o.draft_conf_set ? o.draft_conf : (strata::core::r9700_q4_active() ? 0.0 : 0.35)); }();
-        const int df2_cap = [] { const char* e = ::strata::program::RuntimeConfig::value("STRATA_BATCH_DF2_MAXX"); return e != nullptr && e[0] != '\0' ? std::max(0, std::atoi(e)) : 99; }();
+        std::array<pcb::DraftCost, 5> draft_cost{};
+        int df2_cap = [] { const char* e = ::strata::program::RuntimeConfig::value("STRATA_BATCH_DF2_MAXX"); return e != nullptr && e[0] != '\0' ? std::max(0, std::atoi(e)) : 99; }();
+        if (adaptive_df2) df2_cap = std::min(4, df2_cap);
         const bool batch_df2_defer = [] { const char* e = ::strata::program::RuntimeConfig::value("STRATA_BATCH_DF2_DEFER"); return !(e != nullptr && e[0] == '0'); }();
         // STRATA_DF2_MAX_ACTIVE_SLOTS=<N> / STRATA_DF2_BATCH_AUTO=1 (opt-in, #8956): back off batch DFlash2 drafting
         // cleanly when active slots exceed threshold (default 4 for GGUF native experts), keeping B=1..N at full DF2
@@ -25146,6 +25172,7 @@ int main(int argc, char** argv) {
         };
         MixedRead* reading = nullptr;
         auto batch_step = [&]() -> bool {
+            const auto cost_start = adaptive_df2 ? Clock::now() : Clock::time_point{};
             reap_expired_holds(!in_conc_prompt_read);
             int skv_retries = 0;
             bool allow_fixed = !reading;
@@ -25229,6 +25256,8 @@ int main(int argc, char** argv) {
             int nact_all = 0;
             for (size_t i = 0; i < bs.size(); ++i) if (bs[i].active) ++nact_all;
             bool df2_backoff = false;
+            bool measure_draft = false;
+            if (adaptive_df2 && batch_df2) win_cap = std::min(win_cap, 16);
 #if defined(STRATA_GPU_METAL)
             // On Apple Silicon M5 Max (40 GPU cores), MoE expert fan-out makes T=4->12 (2.52x) and T=8->16 (1.77x)
             // more expensive than plain 1-row-per-slot batching for C>=2, while C1 retains full MTP+Suffix speed.
@@ -25281,9 +25310,14 @@ int main(int argc, char** argv) {
                     if (bs[b].active) act_ids[nact++] = (int) b;
                 nact_all = nact;
                 df2_backoff = strata::program::batch_groups::df2_batch_backoff(nact, batch_df2_max_active);
+                if (adaptive_df2 && nact > 1 && nact <= 4 && !df2_backoff && !skv_no_drafts) {
+                    double mean_useful = 0;
+                    for (int k = 0; k < nact; ++k) mean_useful += bs[act_ids[k]].curve.useful() / nact;
+                    measure_draft = draft_cost[nact].choose(mean_useful);
+                }
                 if (df2_backoff) {
                     ++bt_df2_backoff_windows;
-                } else if (!skv_no_drafts) {
+                } else if (!skv_no_drafts && (!adaptive_df2 || nact <= 1 || measure_draft)) {
                 const int spare = std::max(0, win_cap - nact);
                 for (int k = 0; k < nact && nact > 0; ++k) {
                     const int b = act_ids[k];
@@ -25312,7 +25346,10 @@ int main(int argc, char** argv) {
                         (int64_t) o.max_context - q.p - 2, df2_cap);
                     int df2_want = df2_max;
 #if defined(STRATA_HAVE_DFLASH2)
-                    if (q.draft_ready && !slot_df2[b]->ensure_drafts(df2_max, q.draft.data(), q.dprob.data(), err)) return false;
+                    if (q.draft_ready && df2_max > 0) {
+                        auto* drafter = df2_for_slot(b);
+                        if (!drafter || !drafter->ensure_drafts(df2_max, q.draft.data(), q.dprob.data(), err)) return false;
+                    }
 #endif
                     if (q.draft_ready && df2_conf > 0.0) {
                         double chain = 1.0;
@@ -26205,6 +26242,8 @@ int main(int argc, char** argv) {
             ++co_windows;
             int64_t step_off = 0, step_acc = 0;
             for (int a = 0; a < A; ++a) {
+                if (batch_df2 && (measure_draft || !adaptive_df2 || nact_all == 1))
+                    bs[active[a]].curve.observe(nrow[a] - 1, keep[active[a]] - 1);
                 bt_rows += keep[active[a]];
                 bt_accepted += keep[active[a]] - 1;
                 if (nrow[a] > 1) {
@@ -26714,6 +26753,9 @@ int main(int argc, char** argv) {
                 }
                 bt_commit += msd(w3, Clock::now());
             }
+            if (adaptive_df2 && batch_df2 && !reading && !df2_backoff && !skv_no_drafts &&
+                A == nact_all && A > 1 && A <= 4)
+                draft_cost[A].observe(measure_draft, msd(cost_start, Clock::now()));
             for (const int b_rel : shared_kv_pending_release) release_slot_shared_kv(b_rel);
             if (bucket_graph && !in_prompt_read && !batch_on()) {
                 for (size_t bi = 0; bi < bs.size(); ++bi) {
@@ -26782,6 +26824,18 @@ int main(int argc, char** argv) {
                 }
 #if defined(STRATA_HAVE_DFLASH2)
                 if (batch_df2) {
+                    for (size_t i = 0; i < bs.size(); ++i) {
+                        const auto& c = bs[i].curve;
+                        for (int j = 0; j < pcb::CurveK::depth && c.offered[j]; ++j)
+                            std::fprintf(stderr, "strata batch: CurveK slot=%zu depth=%d offered=%llu accepted=%llu at_risk=%llu survival=%.4f%%\n",
+                                         i, j + 1, (unsigned long long)c.offered[j], (unsigned long long)c.accepted[j],
+                                         (unsigned long long)c.at_risk[j], 100 * c.survival(j));
+                    }
+                    for (size_t b = 2; b < draft_cost.size(); ++b) {
+                        const auto& c = draft_cost[b];
+                        if (c.drafted) std::fprintf(stderr, "strata batch: DFlash2 B=%zu plain=%llu round=%llu plain_ms=%.3f round_ms=%.3f\n",
+                            b, (unsigned long long)c.plain, (unsigned long long)c.drafted, c.plain_ms, c.round_ms);
+                    }
                     int64_t cu = 0, cr = 0, dr = 0;
                     double cm = 0;
                     for (const auto& dsl : slot_df2) { cu += dsl->n_catchups; cr += dsl->n_catchup_rows; dr += dsl->n_deferred_rows; cm += dsl->ms_catchup; }

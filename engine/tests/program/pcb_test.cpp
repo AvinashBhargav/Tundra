@@ -9,6 +9,23 @@ using namespace strata::program::pcb;
 static void require(bool ok) { if (!ok) std::abort(); }
 
 int main() {
+    require(prefill_rows(8192, 2048, 64, 8) == 56);
+    CurveK curve;
+    curve.observe(3, 1);
+    curve.observe(1, 1);
+    curve.observe(3, 3);
+    curve.observe(2, 0);
+    require(curve.offered[1] == 3 && curve.accepted[1] == 1 && curve.at_risk[1] == 2);
+    require(curve.survival(0) == .75 && curve.survival(1) == .375 && curve.survival(2) == .375);
+    require(curve.survival(3) == 0 && curve.useful() > 2 && curve.useful() < 3);
+    DraftCost cost;
+    for (int i = 0; i < 32; ++i) {
+        const bool draft = cost.choose(1);
+        require(draft == (i < 16));
+        cost.observe(draft, draft ? 20 : 10);
+    }
+    require(!cost.choose(2.1) && cost.choose(2.2));
+    require(cost.gain(2.2) == 1.1);
     require(prefill_rows(8192, 2048, 256, 8) == 248);
     require(prefill_rows(8192, 2048, 256, 0) == 2048);
     require(prefill_rows(63, 256, 128, 8) == 63);

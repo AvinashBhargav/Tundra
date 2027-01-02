@@ -20,15 +20,72 @@ constexpr int max_slots = 32;
 constexpr int queue_size = 64;
 constexpr int min_chunk = 64;
 
+// An offer that stops before depth j is right censored there. Only chains
+// that reached j are at risk of rejection at that depth.
+struct CurveK {
+    static constexpr int depth = 8;
+    uint64_t rounds = 0;
+    std::array<uint64_t, depth> offered{}, accepted{}, at_risk{};
+
+    void observe(int proposals, int kept) {
+        ++rounds;
+        for (int j = 0; j < std::min(depth, proposals); ++j) {
+            ++offered[j];
+            at_risk[j] += kept >= j;
+            accepted[j] += kept > j;
+        }
+    }
+
+    double survival(int j) const {
+        double p = 1;
+        for (int d = 0; d <= j; ++d) {
+            if (!at_risk[d]) return 0;
+            p *= double(accepted[d]) / at_risk[d];
+        }
+        return p;
+    }
+
+    double useful() const {
+        double total = 1;
+        for (int j = 0; j < depth && offered[j]; ++j)
+            total += survival(j) * double(offered[j]) / rounds;
+        return total;
+    }
+};
+
+struct DraftCost {
+    double plain_ms = 0, round_ms = 0;
+    uint64_t plain = 0, drafted = 0;
+    void observe(bool draft, double ms) {
+        auto& cost = draft ? round_ms : plain_ms;
+        auto& count = draft ? drafted : plain;
+        cost += (ms - cost) / std::min<uint64_t>(++count, 16);
+    }
+    double gain(double mean_useful) const {
+        return round_ms > 0 ? mean_useful * plain_ms / round_ms : 0;
+    }
+    bool choose(double mean_useful) const {
+        // Calibrate both paths, then take occasional measurements of the
+        // alternate path so that changes in cost can reverse the decision.
+        if (drafted < 16) return true;
+        if (plain < 16) return false;
+        const bool enabled = gain(mean_useful) > 1.05;
+        return (plain + drafted) % 128 ? enabled : !enabled;
+    }
+};
+
 // A short tail is legal only when it completes the scheduled prompt.
 inline int64_t prefill_rows(int64_t remaining, int64_t capacity, int budget, int decode) {
     const auto limit = decode ? std::min<int64_t>(capacity, budget) : capacity;
     const auto n = std::min(remaining, limit - decode);
-    if (n <= 0 || (n < remaining && n < min_chunk)) return 0;
+    // At the explicit 64-row setting the minimum applies to the whole
+    // packed iteration. The regular budgets keep a 64-row prompt floor.
+    const int floor = budget == min_chunk ? std::max(1, min_chunk - decode) : min_chunk;
+    if (n <= 0 || (n < remaining && n < floor)) return 0;
     // A checkpoint can cut a prompt at exactly the iteration budget. Leave
     // room for the next slice instead of creating a one-row read there.
-    if (decode && n < remaining && remaining - n < min_chunk && remaining >= 2 * min_chunk)
-        return remaining - min_chunk;
+    if (decode && n < remaining && remaining - n < floor && remaining >= 2 * floor)
+        return remaining - floor;
     return n;
 }
 

@@ -5898,6 +5898,8 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     if "--batch" in args or "--slots" in args:
         if cfg.get("pcb") and "--pcb" not in args:
             args.append("--pcb")
+        if cfg.get("df2_max_batch") is not None and "--df2-max-batch" not in args:
+            args.extend(["--df2-max-batch", str(cfg["df2_max_batch"])])
         if cfg.get("admit_strict") and "--admit-strict" not in args:
             args.append("--admit-strict")
         if cfg.get("max_num_batched_tokens") is not None and "--max-num-batched-tokens" not in args:
@@ -13421,7 +13423,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     ap.add_argument("--shutdown-timeout", type=float, default=None,
                     help="opt-in graceful drain deadline in seconds (0..300) before owned requests are cancelled")
     ap.add_argument("--pcb", action="store_true", help="binary local Qwen4 batch transport (Unix)")
-    ap.add_argument("--max-num-batched-tokens", type=int, help="mixed decode and prefill row budget (96..2048)")
+    ap.add_argument("--df2-max-batch", type=int, choices=range(1, 5),
+                    help="limit DFlash2 to this many configured slots on one device (default 2)")
+    ap.add_argument("--max-num-batched-tokens", type=int, help="mixed decode and prefill row budget (64 or 96..2048)")
     ap.add_argument("--admit-strict", action="store_true", help="reserve the full generation at admission")
     ap.add_argument("--parallel", type=int, default=None,
                     help="request this many simultaneous engine slots without changing the saved config")
@@ -13630,9 +13634,11 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         if muse_kind.is_muse(cfg):
             muse_kind.strip_parallel_flags(cfg)
         cfg["parallel"] = a.parallel
+    if a.df2_max_batch is not None and (cfg.get("parallel") or 1) > 1:
+        cfg["df2_max_batch"] = a.df2_max_batch
     if a.pcb or a.admit_strict or a.max_num_batched_tokens is not None:
-        if a.max_num_batched_tokens is not None and not 96 <= a.max_num_batched_tokens <= 2048:
-            ap.error("--max-num-batched-tokens must be in 96..2048")
+        if a.max_num_batched_tokens not in (None, 64) and not 96 <= a.max_num_batched_tokens <= 2048:
+            ap.error("--max-num-batched-tokens must be in 64 or 96..2048")
         if (cfg.get("parallel") or 1) > 1:
             if a.pcb and (sys.platform == "win32" or cfg["parallel"] > 32 or layer_split_of(cfg)):
                 ap.error("--pcb supports up to 32 slots on one Unix device")
