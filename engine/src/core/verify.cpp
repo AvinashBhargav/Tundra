@@ -10304,8 +10304,23 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
             strata_store_fence();
             *flag = 1;
         }
-        const cudaError_t se = cudaStreamSynchronize(cs_);
-        if (se != cudaSuccess) { err = std::string("verify batch: ") + cudaGetErrorString(se); return false; }
+        // The resident graph and the draws share a stream. When all
+        // rows draw from logits, the sampler's fence also retires the graph.
+        bool sampled = false;
+#ifdef STRATA_RTX30_CUDA
+        if (le_ == g.n_layers && !next_ && !prof_on_ && simple_draws(rows, S)) {
+            if (!sample_rows(S, err)) {
+                (void) cudaStreamSynchronize(cs_);
+                (void) cudaStreamSynchronize(copy_);
+                return false;
+            }
+            sampled = true;
+        }
+#endif
+        if (!sampled) {
+            const cudaError_t se = cudaStreamSynchronize(cs_);
+            if (se != cudaSuccess) { err = std::string("verify batch: ") + cudaGetErrorString(se); return false; }
+        }
         cudaStreamSynchronize(copy_);
         if (h_plan_err_ != nullptr && *(volatile uint32_t*) h_plan_err_ != 0) {
             *(volatile uint32_t*) h_plan_err_ = 0;
@@ -10315,7 +10330,7 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
         if (prof_on_) collect_profile();
         ++windows;
         if (le_ < g.n_layers) return next_ == nullptr || next_->run_slot_rows(rows, S, tokens, pos, pool, next_user_, out, err);
-        if (!sample_rows(S, err)) return false;
+        if (!sampled && !sample_rows(S, err)) return false;
         for (int t = 0; t < S; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
         note_nonfinite(S, last_pos_b_);
         progress_at("decode");
@@ -10617,6 +10632,18 @@ bool Verifier::packed_head_ready() const {
            head_mixed_ && head_logits_ && xq_ && !next_ && !lb_ && !released_.load();
 }
 
+bool Verifier::simple_draws(const int* rows, int S) const {
+    if (!S) return false;
+    for (int t = 0; t < S; ++t) {
+        if ((size_t)rows[t] >= slot_sp_.size()) return false;
+        const auto& sp = slot_sp_[rows[t]];
+        if (sp.greedy || !(sp.temperature > 0) || sp.logit_bias ||
+            (sp.penalty_last_n > 0 && (sp.penalty_repeat != 1.0f || sp.penalty_freq != 0 || sp.penalty_present != 0)))
+            return false;
+    }
+    return true;
+}
+
 bool Verifier::sample_packed(const int* rows, int S, const int32_t* tokens, const int64_t* pos,
                              const float* packed, int32_t* out, std::string& err) {
     const OnDevice on_device(device_);
@@ -10638,10 +10665,11 @@ bool Verifier::sample_packed(const int* rows, int S, const int32_t* tokens, cons
         bb.mixed = head_mixed_ + t * N;
         if (!lm_head_mix(*wt_, *g_, bb, cs_, err)) return false;
     }
+    const bool draw_all = simple_draws(rows, S);
     try {
         strata::kernels::native_quantize_q8_1(head_mixed_, xq_, N, S, cs_);
         strata::kernels::native_mmvq(head_->type(), head_->weights(), xq_, head_logits_, N, (int)n_vocab_, S, cs_);
-        strata::kernels::argmax_rows(head_logits_, S, (int)n_vocab_, arg_scratch_, m_out_, cs_);
+        if (!draw_all) strata::kernels::argmax_rows(head_logits_, S, (int)n_vocab_, arg_scratch_, m_out_, cs_);
         if (nan_guard_on())
             strata::kernels::logits_nonfinite_rows(head_logits_, S, (int)n_vocab_, m_nf_, cs_);
     } catch (const std::exception& ex) {
@@ -10650,8 +10678,10 @@ bool Verifier::sample_packed(const int* rows, int S, const int32_t* tokens, cons
     }
     bp_state_.mark_materialized();
     split_logits_materialized_ = true;
-    const auto status = cudaStreamSynchronize(cs_);
-    if (status != cudaSuccess) { err = cudaGetErrorString(status); return false; }
+    if (!draw_all) {
+        const auto status = cudaStreamSynchronize(cs_);
+        if (status != cudaSuccess) { err = cudaGetErrorString(status); return false; }
+    }
     if (!sample_rows(S, err)) return false;
     for (int t = 0; t < S; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
     note_nonfinite(S, last_pos_b_);
