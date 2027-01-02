@@ -23839,6 +23839,7 @@ int main(int argc, char** argv) {
         double bt_wait0 = 0, bt_pool0 = 0;
         int64_t bt_miss0 = 0, bt_hits0 = 0, bt_pcie0 = 0;
         int64_t bt_windows = 0, bt_rows = 0, bt_tokens = 0, bt_accepted = 0;   // bt_accepted: --batch-mtp proposals taken
+        int64_t bt_offered = 0;
         int64_t pipe_rows = 0;   // the pipelined groups' rows, never reset (bt_rows restarts when the slots go idle)
         // per stage (0 = CUDA0's verifier): the GPU-reach wait and pool time when the timed windows began; and the routed
         // (token, expert) entries the CPU and the PCIe share had served by then (bt_hits0 holds the VRAM entries)
@@ -26215,6 +26216,7 @@ int main(int argc, char** argv) {
                     bs[(size_t) active[a]].drafts_acc += keep[active[a]] - 1;
                 }
             }
+            bt_offered += step_off;
             if (kqp_ring_batch_mtp && step_off > 0) {
                 const double r_acc = (double) step_acc / (double) step_off;
                 kqp_spec_acc_ema = (kqp_spec_obs == 0) ? r_acc : (0.75 * kqp_spec_acc_ema + 0.25 * r_acc);
@@ -26792,10 +26794,10 @@ int main(int argc, char** argv) {
                     bt_df2_backoff_windows = 0;
                 }
 #endif
-                if (batch_mtp)   // each slot-window offers one proposal and yields 1 + (accepted) tokens
+                if (batch_mtp)   // Each staged slot can offer zero or several proposals.
                     std::fprintf(stderr, "strata batch: MTP proposals accepted %lld of %lld (%.1f%%)\n",
-                                 (long long) bt_accepted, (long long) (bt_rows - bt_accepted),
-                                 100.0 * (double) bt_accepted / (double) std::max<int64_t>(bt_rows - bt_accepted, 1));
+                                 (long long) bt_accepted, (long long) bt_offered,
+                                 100.0 * (double) bt_accepted / (double) std::max<int64_t>(bt_offered, 1));
                 if (g.n_qsa_layers() > 0 && !bslot_ss.empty()) {
                     const auto tot = sample_batch_kv_stream();
                     if (tot.any_streamed) {
@@ -26815,7 +26817,7 @@ int main(int argc, char** argv) {
                     linear_slots[slot].totals.report(linear_source, (int)slot);
                     linear_slots[slot] = {};
                 }
-                bt_windows = bt_rows = bt_tokens = bt_accepted = bt_adapt_rounds = bt_adapt_swaps = 0;
+                bt_windows = bt_rows = bt_tokens = bt_accepted = bt_offered = bt_adapt_rounds = bt_adapt_swaps = 0;
             }
             return true;
         };
@@ -28404,10 +28406,11 @@ int main(int argc, char** argv) {
             if (line == "QUIT") {
                 if (piped) (void) pmtp_settle();
                 flush_pending_shared_kv_releases(true);
-                if (hot_prefix) {
-                    // Retire all remaining owners before reporting the live page count.
+                if (hot_prefix || (channels && ss.shared_kv && ss.shared_kv->arena)) {
+                    // A drafter can keep ordinary slot caches even when the
+                    // shared prefix cache is disabled. Count after retirement.
                     if (cudaDeviceSynchronize() != cudaSuccess) return 1;
-                    hot_prefix->evict(INT64_MAX);
+                    if (hot_prefix) hot_prefix->evict(INT64_MAX);
                     for (int b = 0; b < (int) bs.size(); ++b) release_slot_shared_kv(b);
                     release_main_shared_kv();
                 }
