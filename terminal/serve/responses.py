@@ -565,9 +565,10 @@ def thread_title_events(req: dict, model: str):
 _KEPT_PROMPT_TOOLS_MAX = 64
 _KEPT_PROMPT_TOOLS_MAX_BYTES = 16 * 1024 * 1024
 _kept_prompt_tools = (None, None)                    # latest ((session_id, thread_id), its prompt's tools as JSON or None)
-_kept_prompt_tools_lru: OrderedDict[tuple[str, str], str | None] = OrderedDict()
+_kept_prompt_tools_lru: OrderedDict[tuple[str, ...], str | None] = OrderedDict()
 _kept_prompt_tools_bytes = 0
 _kept_prompt_tools_lock = threading.Lock()
+tenant = threading.local()
 
 
 def _kept_entry_bytes(kept: str | None) -> int:
@@ -594,7 +595,11 @@ def _codex_turn(req: dict):
     if not isinstance(turn, dict):
         return None, None
     conversation = (turn.get("session_id"), turn.get("thread_id"))
-    return turn.get("request_kind"), conversation if all(isinstance(x, str) and x for x in conversation) else None
+    if not all(isinstance(x, str) and x for x in conversation):
+        conversation = None
+    elif getattr(tenant, "key_id", None):
+        conversation = (tenant.key_id, *conversation)
+    return turn.get("request_kind"), conversation
 
 
 def prompt_tools(req: dict, tools):

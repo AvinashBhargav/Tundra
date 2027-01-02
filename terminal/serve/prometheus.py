@@ -159,3 +159,17 @@ def strata(m: dict, out: list, lab: str):
     metric("cpu", "gauge", "CPU busy, percent (hardware.cpu).", hw.get("cpu"))
     metric("ram_used_bytes", "gauge", "RAM in use (hardware.ram_used).", hw.get("ram_used"))
     metric("ram_total_bytes", "gauge", "RAM (hardware.ram_total).", hw.get("ram_total"))
+
+
+def managed_metrics(health):
+    return [
+        ("tundra:auth_keys_active", "gauge", "Active API keys", health["auth_keys_active"]),
+        ("tundra:auth_rejected_total", "counter", "Rejected requests", health["auth_rejected_total"]),
+        ("tundra:metering_queue_depth", "gauge", "Queued usage records", health["metering"].get("queue_depth", 0)),
+        ("tundra:metering_dropped_total", "counter", "Lost usage totals", health["totals_dropped_db_error"]),
+    ]
+
+
+def managed_text(health):
+    return "".join(f"# HELP {name} {desc}\n# TYPE {name} {kind}\n{name} {value}\n"
+                   for name, kind, desc, value in managed_metrics(health))

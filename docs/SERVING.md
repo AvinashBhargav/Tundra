@@ -18,6 +18,100 @@ Check `/health` and `/v1/models`. Send chat to `/v1/chat/completions`. For a LAN
 
 In a two-process test, one worker with 8,250 expert slots improved from 145.3 to 263.1 generated tokens/s and from 1,524 to 2,930 prompt tokens/s. Its measured host scheduling wait dropped from 2,743.1 to 1.4 ms per request. These are contention results for simultaneous servers.
 
+## Managed keys and the admin console
+
+Run the following commands as the account that will serve the model. Save each new secret in a password manager when it appears. Only its SHA-256 digest and public ID are kept for authentication.
+
+```sh
+bin/tundra keys create --name operator --scope admin
+bin/tundra keys create --name notebook --scope inference,read
+bin/tundra serve --config qwen4.json --auth --admin-ui --host 127.0.0.1 --port 8080
+```
+
+Open [the console](http://127.0.0.1:8080/admin) with the operator key. **Keys** lets you issue, edit, rotate and revoke keys. **Overview** and **Usage** show token counts, outcomes and individual request IDs. **Audit events** lists key changes. Use the notebook key in your client with base URL `http://127.0.0.1:8080/v1`. For example, in a second terminal with the key in `TUNDRA_CLIENT_KEY`, run
+
+```sh
+curl -fsS http://127.0.0.1:8080/v1/chat/completions \
+  -H "Authorization: Bearer $TUNDRA_CLIENT_KEY" -H 'Content-Type: application/json' \
+  -d '{"messages":[{"role":"user","content":"Say hello"}]}'
+```
+
+Choose scopes independently. A key can have several.
+
+| Scope | Access |
+| --- | --- |
+| `inference` | Generate, list models, tokenize and look up this key's own requests by ID. |
+| `read` | Read server metrics and sign in to see this key's usage and exports. |
+| `admin` | Manage all keys, inspect usage and audit events, read live request data and change server settings. Add `inference` for generation or server-side MCP tools. |
+
+Send one Bearer credential or one `x-api-key` header. HTTP 401 means the credential was missing, invalid, expired or revoked. HTTP 403 indicates insufficient access. A session cookie works only under `/v1/admin`. Sessions expire after 15 idle minutes or eight hours total. Browser keys stay in memory.
+
+### Configure access
+
+**Creating a key does not enable authentication.** Enable it explicitly with `--auth`, `--auth-dir PATH`, `TUNDRA_AUTH=1`, `TUNDRA_AUTH_DIR` or `auth.enabled`. An ordinary launch ignores the key store. Use foreground `serve` for managed keys. Supervised runtime launches and the dedicated Glimmer SM86 service do not support this mode.
+
+The default directory is `auth` under the account's state directory. Use a dedicated private directory on local storage. The CLI accepts `--dir` or `--auth-dir` and `--config`. The directory flag takes precedence over `TUNDRA_AUTH_DIR` and then the config. Relative config paths resolve beside the config file. To save these options, add an `auth` object to your existing server config and use the same `--config` for key administration.
+
+```json
+{
+  "auth": {
+    "enabled": true,
+    "state_dir": "./private-auth",
+    "admin_ui": true,
+    "admin_remote": false,
+    "metering": true,
+    "strict_metering": false,
+    "image_urls": true
+  }
+}
+```
+
+`--no-admin-ui` hides the console while leaving the authenticated API available. Anyone with a generated image URL can fetch that image. Set `image_urls` to `false` to require inline image responses.
+
+By default, only loopback peers (`127.0.0.0/8`, including IPv4-mapped addresses, and `::1`) can reach the console and admin API. For access from another computer, use `ssh -N -L 8080:127.0.0.1:8080 user@server` and open the same localhost URL. Keep the browser and server ports identical.
+
+**Remote administration uses plain HTTP.** On a trusted LAN, `--auth --admin-ui --admin-remote --host 0.0.0.0` permits remote peers only while an active admin key exists. Startup fails with exit code 2 without one. Network observers can read secrets and sessions. The server checks the exact Host and port, ignores wildcard hosts and forbids cross-origin admin access. Browsers can omit Fetch Metadata on plain LAN HTTP. With `--admin-remote`, the server accepts a missing `Sec-Fetch-Site` header and requires `same-origin` whenever it is present. Browser sign-in, changes and exports require an exact HTTP origin and JSON content type. Session cookies use `SameSite=Strict`, and changes and exports also require the session CSRF token.
+
+For a temporary administrator, inject `TUNDRA_ADMIN_KEY` into the server environment before launch. Use 24 to 512 printable ASCII characters valid in a Bearer token. This key lives in memory and changing it requires a restart. The variable alone does not enable authentication.
+
+To migrate static credentials, run `bin/tundra keys import-config --config qwen4.json` once. Import leaves the source file unchanged. Remove `api_key`, `api_keys` and `telemetry_read_key` from it, clear static credentials from the environment and launch with `--auth`. Static `--api-key` and `--no-api-key` conflict with managed authentication.
+
+### Manage clients
+
+Use the public ID from `keys list` as `KEY_ID`. Rotation revokes the old key and prints a new ID and secret. Rotate to change admin membership. Use `--expires-at` with Unix seconds or `none`. Reservations set aside engine slots for a key, and their sum must fit the service's capacity.
+
+```sh
+bin/tundra keys list
+bin/tundra keys show "$KEY_ID" --output json
+bin/tundra keys update "$KEY_ID" --max-concurrent 1 --reserved-capacity 1
+bin/tundra keys rotate "$KEY_ID"
+bin/tundra keys revoke "$OTHER_KEY_ID"
+```
+
+Local commands work offline. The server checks for changes every half second and stops accepting authenticated traffic if its key data stays stale for 15 seconds. For synchronous changes on a running server, supply `--url` and set `TUNDRA_ADMIN_KEY` in the client environment to an authorized key. The client follows no redirects and never falls back to local files. Use `-q` for just the new secret on creation or rotation, or `--output json` for structured output.
+
+```sh
+bin/tundra keys list --url http://127.0.0.1:8080
+bin/tundra usage summary --url http://127.0.0.1:8080 --output json
+```
+
+### Inspect and maintain usage
+
+```sh
+bin/tundra usage summary --interval day
+bin/tundra usage requests --key-id "$KEY_ID" --limit 25 --output json
+bin/tundra usage requests --request-id "$REQUEST_ID"
+bin/tundra usage export --format csv > usage.csv
+bin/tundra usage export --format jsonl > usage.jsonl
+bin/tundra usage verify
+```
+
+Use the response's `X-Request-Id` for a lookup and `--cursor` with `next_cursor` for older records. With `--url`, an inference key can look up its own request by ID. Lists and additional filters require read or admin scope. Filter queries and exports by `--key-id`, `--model`, inclusive `--from` and exclusive `--to` in Unix seconds. Summary filters select UTC bucket starts, hourly by default. The ledger omits prompts and responses. Cached input and reasoning tokens are subsets of input and output respectively. Interrupted prefill can have unknown measured input. Native speed uses completed native measurements with positive decode time.
+
+Metering normally flushes within 250 ms or after 64 events. Last-use timestamps update at most once per minute per key. During a storage stall, inference continues and overflow contributes to aggregate totals only. If the 4,096 overflow buckets fill, check `totals_dropped_db_error` in `/v1/admin/health` and the server warnings. Exports flag missing detail with `incomplete`. Verification checks retained complete hours against raw rows plus folded totals and reports missing intervals. Set `strict_metering` to `true` to reject new requests with HTTP 503 `metering_unavailable` when the writer cannot keep up. Use `--no-metering` to disable usage collection entirely.
+
+Keep `auth.db` and `usage.db` together. Stop the server before copying the private directory, including any WAL files. Automatic retention keeps raw rows for up to 30 days or 1 GiB, hourly totals for 400 days and daily totals indefinitely. Local maintenance commands include `bin/tundra usage prune --days 30 --hourly-days 400` and `bin/tundra usage vacuum` to reclaim disk space. Run vacuum with the server stopped.
+
 ## Cache, images and clients
 
 Keep prefix caching on for repeated turns. On engines with a conversation archive, `--kv-archive-gb 4` sets a 4 GiB pinned host-memory budget per engine. Budget separately for host weights and n-gram tables. The archive holds reusable conversation state. Streaming a live context uses a separate `--kv-resident` setting on Qwen4.

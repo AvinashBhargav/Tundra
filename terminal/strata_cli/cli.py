@@ -100,6 +100,13 @@ def parser(shared=None) -> argparse.ArgumentParser:
     sp = ap.add_subparsers(dest="command", required=True)
     serve = sp.add_parser("serve", help=f"start the {brand.APP_NAME} inference server in the foreground",
                           **(shared.parser_options() if shared else {}))
+    from serve import auth_config
+    from strata_cli import keys_cmd, usage_cmd
+    keys_cmd.register(sp)
+    usage_cmd.register(sp)
+    auth_config.add_options(serve)
+    serve.add_argument("--api-key")
+    serve.add_argument("--no-api-key", action="store_true")
     serve.add_argument("--profile", "--config", dest="config", required=True, metavar="CONFIG.json")
     serve.add_argument("--engine", type=_engine_name, choices=("strata", "mock"), metavar=f"{{{brand.CLI_PROG},strata,mock}}", default="strata",
                        help=f"{brand.CLI_PROG} runs the configured engine (default). Use mock for client tests with "
@@ -1186,17 +1193,19 @@ def _validate_glimmer_sm86_args(words: list[str], kv: str | None = None, kv_word
         raise ProfileError("Glimmer SM86 control vector options require --cvec", 2)
 
 
-def _launch_plan(ref: str, cli: argparse.Namespace | None = None) -> tuple[dict, list[str]]:
+def _launch_plan(ref: str, cli: argparse.Namespace | None = None, *, supervised: bool = False) -> tuple[dict, list[str]]:
     path, saved, revision, cfg = _source(ref, launch_env=os.environ)
     moved_notes = io.StringIO()
     if _move_saved_q4lite(path, cfg, moved_notes) is not cfg:
         path, saved, revision, cfg = _source(ref, launch_env=os.environ)   # validate the moved config again
     if cli is not None and getattr(cli, "engine", "strata") == "strata":
         cfg = _glimmer_runner(cfg)
+    from serve import auth_config
+    auth_config.resolve(cfg, cli, supervised=supervised)
     values, origins = _effective(cfg, saved, cli)
     host = values["host"]
     from serve.server import api_key_of, explicit_no_key, key_list
-    raw_key = os.environ.get("STRATA_API_KEY") or cfg.get("api_key", "")
+    raw_key = getattr(cli, "api_key", None) or os.environ.get("STRATA_API_KEY") or cfg.get("api_key", "")
     if not explicit_no_key(raw_key):
         try:
             key_list(api_key_of(raw_key))
@@ -1207,6 +1216,13 @@ def _launch_plan(ref: str, cli: argparse.Namespace | None = None) -> tuple[dict,
                    "--port", str(values["port"])]
     if cli is not None:
         server_args += ["--shutdown-timeout", str(cli.shutdown_timeout)]
+        for flag in ("auth", "admin_remote", "no_metering", "no_api_key"):
+            if getattr(cli, flag, False):
+                server_args.append("--" + flag.replace("_", "-"))
+        if getattr(cli, "auth_dir", None) is not None:
+            server_args.extend(["--auth-dir", cli.auth_dir])
+        if getattr(cli, "admin_ui", None) is not None:
+            server_args.append("--admin-ui" if cli.admin_ui else "--no-admin-ui")
         for option in ("gpu", "replicas", "split", "kv_archive_gb", "vision_mode"):
             value = getattr(cli, option, None)
             if value is not None:
@@ -1337,6 +1353,8 @@ def _launch_plan(ref: str, cli: argparse.Namespace | None = None) -> tuple[dict,
         server_args = [str(frontend), "serve", "--runner", cfg["exe"], *words,
                        "--host", host, "--port", str(values["port"]), *modular_env.agent_argv(effective_cfg)]
         plan["server_argv"] = server_args
+    if getattr(cli, "api_key", None) is not None:
+        server_args = [*server_args, "--api-key", cli.api_key]
     return plan, server_args
 
 
@@ -2726,6 +2744,9 @@ def _repair_access(a: argparse.Namespace) -> int:
 
 def _run(a: argparse.Namespace) -> int:
     try:
+        if a.command in ("keys", "usage"):
+            from strata_cli import keys_cmd
+            return keys_cmd.run(a)
         if a.command == "serve":
             return _serve(a)
         if a.command == "install":
@@ -2889,6 +2910,8 @@ def main(argv: list[str] | None = None) -> int:
         if a.output == "jsonl":
             return _serve_error(a, "--json is one-shot only; use --output jsonl for foreground events")
         a.output = "json"
+    if a.command in ("keys", "usage"):
+        return _run(a)
     if not getattr(a, "quiet", False) or getattr(a, "output", "human") in ("json", "jsonl"):
         return _run(a)
     if a.command in ("status", "monitor", "logs", "connection", "config") or \

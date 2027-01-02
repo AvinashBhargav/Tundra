@@ -192,7 +192,8 @@ function normalizeApiKey(raw) {
     .replace(/^["']+|["']+$/g, "")
     .trim();
 }
-let apiKey = normalizeApiKey(store.get("apikey", ""));
+const managedAuth = globalThis.document?.documentElement?.dataset?.managed === "true";
+let apiKey = managedAuth ? "" : normalizeApiKey(store.get("apikey", ""));
 function headers(json = false) {
   const h = {};
   if (apiKey) h.Authorization = "Bearer " + apiKey;
@@ -212,6 +213,10 @@ function saveApiKey(notify = false) {
     $("monitor-age").hidden = false;
   }
   if (notify) refreshMetrics();
+  if (managedAuth) {
+    if (notify) toast("success", "API key set", "Kept in memory until this page closes.");
+    return;
+  }
   const saved = store.set("apikey", apiKey);
   if (notify) {
     if (saved) toast("success", "API key saved", "Kept in this browser only.");
@@ -478,7 +483,17 @@ async function poll() {
     const r = await fetch(reqShowAll && tab === "monitor" ? "metrics?requests=all" : "metrics",
                           {headers: headers(), signal: controller.signal, cache: "no-store"});
     if (credentials !== apiKey) return;
-    if (r.status === 401 || r.status === 403) {
+    if (r.status === 403 && managedAuth) {
+      if (authBlocked || lastMetrics) {
+        clearProtectedReadings();
+        authBlocked = false;
+        loadHealth();
+      }
+      metricsFailures = 0;
+      stale("Monitoring requires read scope.");
+      setPill("idle", "Chat");
+      $("cfg-card").hidden = true;
+    } else if (r.status === 401 || r.status === 403) {
       clearProtectedReadings();
       metricsFailures++;
       stale("Enter your API key under About to see current readings.");

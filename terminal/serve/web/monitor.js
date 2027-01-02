@@ -4,7 +4,8 @@ const theme = matchMedia("(prefers-color-scheme: dark)");
 const narrow = matchMedia("(max-width: 880px)");
 const keyName = "tundra.monitor.key";
 let apiKey = "", preference = "";
-try { apiKey = sessionStorage.getItem(keyName) || ""; } catch {}
+const managedAuth = globalThis.document?.documentElement?.dataset?.managed === "true";
+if (!managedAuth) try { apiKey = sessionStorage.getItem(keyName) || ""; } catch {}
 try { preference = localStorage.getItem("tundra.theme") || localStorage.getItem("strata.theme"); } catch {}
 function applyTheme() {
   const dark = preference === "dark" || (preference === "system" && theme.matches);
@@ -19,7 +20,13 @@ applyTheme();
 let records = [], selected = null, detail = null, pane = "input";
 let operating = false, actionError = "", timer, polling, reading, copyTimer;
 let unavailable = false, listStatus = "Connecting…";
-const denied = error => error.status === 401 || error.status === 403;
+const denied = error => error.status === 401 || (!managedAuth && error.status === 403);
+function forbidden(error) {
+  if (!managedAuth || error.status !== 403) return false;
+  clearReadings("Insufficient scope", "Restricted");
+  notice("Request history requires admin scope and status requires read scope.");
+  return true;
+}
 const seconds = n => Number.isFinite(n) && n >= 0 ? n.toFixed(2) + " s" : "—";
 const speed = n => Number.isFinite(n) && n >= 0 ? n.toFixed(1) : "—";
 const active = r => !["completed", "error", "disconnected"].includes(r.state);
@@ -200,6 +207,7 @@ async function showDetail() {
     if (first) $("content").scrollTop = 0;
   } catch (error) {
     if (request !== reading) return;
+    if (forbidden(error)) return;
     if (denied(error)) return disconnected(true);
     if ($("detail-body").contains(document.activeElement)) $("close-detail").focus();
     clearBody();
@@ -255,7 +263,7 @@ async function refresh() {
     text("updated","Updated " + time.format(Date.now()));
     notice(actionError);
     timer = setTimeout(refresh, 2000);
-  } catch (error) { if (polling === request) disconnected(denied(error)); }
+  } catch (error) { if (polling === request && !forbidden(error)) disconnected(denied(error)); }
 }
 
 async function control(load) {
@@ -286,7 +294,7 @@ $("auth").onsubmit = event => {
   if (operating) return;
   apiKey = $("api-key").value.trim().replace(/^Bearer\s+/i,"").trim();
   actionError = "";
-  try { if (apiKey) sessionStorage.setItem(keyName, apiKey); else sessionStorage.removeItem(keyName); }
+  if (!managedAuth) try { if (apiKey) sessionStorage.setItem(keyName, apiKey); else sessionStorage.removeItem(keyName); }
   catch { if (apiKey) actionError = "Browser storage is unavailable. Re-enter the key after reloading."; }
   auth(false); $("key").focus();
   clearReadings("Connecting…","Connecting…");

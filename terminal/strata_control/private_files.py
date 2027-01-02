@@ -167,11 +167,12 @@ def dacl_sddl(path: str | os.PathLike) -> str:
         _kernel.LocalFree(descriptor)
 
 
-def is_private(path: str | os.PathLike) -> bool:
+def is_private(path: str | os.PathLike, *, allow_inherited: bool = False) -> bool:
     """True when only the current user can reach ``path``.
 
     POSIX: no group or other permission bits. Windows: the DACL is protected (no inherited entries)
-    and consists of exactly one allow entry for the current user.
+    and consists of exactly one allow entry for the current user. For temporary files created by
+    SQLite, allow_inherited also accepts that single entry inherited from a protected parent.
     """
     if not WINDOWS:
         return not (os.lstat(path).st_mode & 0o077)
@@ -180,10 +181,14 @@ def is_private(path: str | os.PathLike) -> bool:
     sddl = dacl_sddl(path)
     head = sddl.split("(", 1)[0]
     entries = re.findall(r"\(([^()]*)\)", sddl)
-    if not head.startswith("D:") or "P" not in head[2:] or len(entries) != 1:
+    if not head.startswith("D:") or len(entries) != 1:
         return False
     fields = entries[0].split(";")
-    return len(fields) >= 6 and fields[0] == "A" and _same_sid(fields[5], current_user_sid())
+    if len(fields) != 6 or fields[0] != "A" or not _same_sid(fields[5], current_user_sid()):
+        return False
+    if "P" in head[2:]:
+        return True
+    return allow_inherited and fields[1] == "ID" and is_private(Path(path).parent)
 
 
 def is_unshared(path: str | os.PathLike) -> bool:

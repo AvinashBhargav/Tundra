@@ -57,7 +57,9 @@ jobs:
             tests/terminal/test_feed_aarch64.py tests/terminal/test_childenv_arenas.py \
             tests/terminal/test_update_feed_memory.py tools/test_setup_pins.py \
             tools/test_setup_hotfix_tag.py tools/vision/test_vision_packaging.py \
-            serve/test_modular_env.py tests/test_modular_cli.py
+            serve/test_modular_env.py tests/test_modular_cli.py \
+            serve/test_auth_store.py serve/test_metering.py serve/test_admin_api.py \
+            serve/test_admin_ui.py serve/test_route_policy.py tests/test_keys_cli.py
       - name: Modular host tests
         if: matrix.geometry == 'q4_lite'
         working-directory: engine

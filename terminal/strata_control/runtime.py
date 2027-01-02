@@ -504,7 +504,7 @@ def status(name: str) -> dict:
 
 def _start_candidate(name: str) -> tuple[dict, str]:
     from strata_cli.cli import _launch_plan
-    plan, _ = _launch_plan(name)
+    plan, _ = _launch_plan(name, supervised=True)
     digest = hashlib.sha256(Path(plan["source_config"]).read_bytes()).hexdigest()
     return plan, digest
 
@@ -1007,7 +1007,7 @@ class Host:
 
     def _plan(self) -> tuple[dict, list[str], Path, bytes]:
         from strata_cli.cli import _launch_plan
-        plan, args = _launch_plan(self.name)
+        plan, args = _launch_plan(self.name, supervised=True)
         source = Path(plan["source_config"])
         return plan, args, source, source.read_bytes()
 

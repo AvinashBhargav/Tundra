@@ -139,6 +139,8 @@ class StdioTransport:
     def start(self):
         env = dict(os.environ)
         env.update({str(k): str(v) for k, v in (self.cfg.get("env") or {}).items()})
+        env.pop("TUNDRA_ADMIN_KEY", None)
+        env.pop("STRATA_ADMIN_KEY", None)
         command = str(self.cfg["command"])
         # On Windows `npx`, `uvx` and friends are .cmd files that CreateProcess finds only with their extension
         exe = shutil.which(command, path=env.get("PATH")) or command
