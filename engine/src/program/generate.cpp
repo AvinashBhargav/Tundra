@@ -29919,6 +29919,7 @@ int main(int argc, char** argv) {
                     sl.cvec = held_cvec;
                     sl.cvec_key = held_cvec_key;
                     sl.active = true;
+                    sl.greedy = rd_sp.greedy;
                     sl.cached_tick = ++slot_cache_clock;
                     sl.req_gen = next_batch_gen++;
                     sl.prompt_len = (size_t) n;
@@ -30025,6 +30026,7 @@ int main(int argc, char** argv) {
                     sl.cvec = held_cvec;
                     sl.cvec_key = held_cvec_key;
                     sl.active = true;
+                    sl.greedy = rd_sp.greedy;
                     sl.cached_tick = ++slot_cache_clock;
                     sl.req_gen = next_batch_gen++;
                     sl.prompt_len = (size_t) n;
@@ -33342,11 +33344,15 @@ int main(int argc, char** argv) {
                     b0 - a0 + batch_win_cap > std::min<int64_t>(C, o.max_batched_tokens))) &&
                     batch_on() && !piped && !planned && co_set.empty() && req_imgs.empty() &&
                     !batch_direct_slot && !kvg.on && !slot_kv_elastic && !slot_gdn_elastic) {
-                    share_gate();
-                    in_prompt_read = true;
-                    const bool ok = batch_step();
-                    in_prompt_read = false;
-                    if (!ok) { batch_fatal = true; e = err; return false; }
+                    // The reader may borrow expert slots. Running a verifier
+                    // while those weights are evicted changes greedy rounding.
+                    if (!greedy_writer) {
+                        share_gate();
+                        in_prompt_read = true;
+                        const bool ok = batch_step();
+                        in_prompt_read = false;
+                        if (!ok) { batch_fatal = true; e = err; return false; }
+                    }
                     return prepare_piece(a0, b0, false) && run(a0, b0);
                 }
                 if (!greedy_writer && rotate_slots && channels && !batch_sfx_on && !slot_kv_elastic && !slot_gdn_elastic &&
