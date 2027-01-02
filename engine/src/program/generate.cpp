@@ -32242,8 +32242,9 @@ int main(int argc, char** argv) {
             // Greedy prefix snapshots depend on the exact projection shapes
             // at the original turn and page boundaries. A packed projection
             // can change the selected token even without sampling.
-            const bool canonical_read = channels && rotate_slots && (replay_count || req_temperature <= 0 ||
-                std::any_of(bs.begin(), bs.end(), [](const BSlot& slot) { return slot.active && slot.greedy; }));
+            const bool canonical_read = channels && rotate_slots && (replay_count || req_temperature <= 0);
+            const bool greedy_writer = channels && rotate_slots &&
+                std::any_of(bs.begin(), bs.end(), [](const BSlot& slot) { return slot.active && slot.greedy; });
             auto read_part = [&](int64_t a0, int64_t b0, std::string& e) -> bool {
                 // --prefill-pipe on a layer split: the segment's chunk is planned ONCE, on its whole length (or taken
                 // from the read it goes on from: resume_plan), and every run of it reads in that chunk (force_chunk) -
@@ -33335,8 +33336,11 @@ int main(int argc, char** argv) {
 #ifdef STRATA_RTX30_CUDA
                 // For ordinary admissions the last prompt token joins the
                 // final chunk. Earlier chunks have no prompt logits.
-                if (canonical_read && (b0 - a0 + batch_win_cap > std::min<int64_t>(C, o.max_batched_tokens) ||
-                    replay_count) && batch_on() && !piped && !planned && co_set.empty() && req_imgs.empty() &&
+                // One-row prompt projections round differently from the
+                // decode verifier. Keep greedy writers on the verifier path.
+                if ((greedy_writer || replay_count || (canonical_read &&
+                    b0 - a0 + batch_win_cap > std::min<int64_t>(C, o.max_batched_tokens))) &&
+                    batch_on() && !piped && !planned && co_set.empty() && req_imgs.empty() &&
                     !batch_direct_slot && !kvg.on && !slot_kv_elastic && !slot_gdn_elastic) {
                     share_gate();
                     in_prompt_read = true;
@@ -33345,7 +33349,7 @@ int main(int argc, char** argv) {
                     if (!ok) { batch_fatal = true; e = err; return false; }
                     return prepare_piece(a0, b0, false) && run(a0, b0);
                 }
-                if (rotate_slots && channels && !batch_sfx_on && !slot_kv_elastic && !slot_gdn_elastic &&
+                if (!greedy_writer && rotate_slots && channels && !batch_sfx_on && !slot_kv_elastic && !slot_gdn_elastic &&
                     !piped && !planned && req_imgs.empty() && co_set.empty() && !kvg.on &&
                     !batch_direct_slot && o.prefill_yield_tokens <= 0 && ver.packed_head_ready()) {
                     int64_t steps = 0, decode_rows = 0, prompt_rows = 0;
@@ -34261,7 +34265,7 @@ int main(int argc, char** argv) {
                 // Keep the lead's token count, cut and state unchanged. The normal loan
                 // rules can shrink the request before packing if the cache cannot cover it.
                 int64_t scratch_rows = to - at;
-                if ((!canonical_read || scratch_rows + batch_win_cap <= o.max_batched_tokens) &&
+                if (!greedy_writer && (!canonical_read || scratch_rows + batch_win_cap <= o.max_batched_tokens) &&
                     rotate_slots && channels && batch_on() && co_set.empty() && req_imgs.empty() && !win)
                     scratch_rows = std::min<int64_t>(o.max_batched_tokens, scratch_rows + batch_win_cap);
                 if (sb_needs_part && !plan_lend && ((at == 0 && co_lcp_cut <= 0) ||
