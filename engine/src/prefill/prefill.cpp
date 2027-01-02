@@ -4550,7 +4550,11 @@ double pipe_value() {
     if (g_pipe >= 0.0) return g_pipe;
     static const double env = [] {
         const char* v = std::getenv("STRATA_PREFILL_PIPE");
-        return v != nullptr && v[0] != '\0' ? std::max(0.0, std::atof(v)) : 0.0;
+        // The resident 20+20 split needs more than one tile to overlap.
+        // Four 2K tiles fill the two stages at 8K. The same cost model
+        // retains full 8K tiles for long prompts. Explicit settings win.
+        if (v && *v) return std::max(0.0, std::atof(v));
+        return tundra::frost::hybrid ? 512.0 : 0.0;
     }();
     return env;
 }
