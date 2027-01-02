@@ -657,6 +657,10 @@ void set_native_embed(const NativeEmbed* e) { g_embed = e; }
 const NativeEmbed* native_embed() { return g_embed; }
 
 NativeEmbed::~NativeEmbed() {
+    if (replica_) {
+        ScopedDev on(replica_device_);
+        cudaFree(replica_);
+    }
     if (host_) cudaFreeHost(host_);
     else if (dev_) cudaFree(const_cast<void*>(dev_));   // the VRAM fallback below
 }
@@ -711,6 +715,23 @@ bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, i
                             cudaFree(d);
                             err = "native embedding: TP table is not on rank 0";
                             return false;
+                        }
+                        if (tundra::frost::hybrid) {
+                            // The final stage runs the draft graph on its own
+                            // leader. Upload once from the same GGUF mapping.
+                            replica_device_ = 2;
+                            ScopedDev on(replica_device_);
+                            if (cudaMalloc(&replica_, bytes_) != cudaSuccess ||
+                                cudaMemcpy(replica_,gguf.tensor_data(*t),bytes_,cudaMemcpyHostToDevice) != cudaSuccess ||
+                                cudaPointerGetAttributes(&attr,replica_) != cudaSuccess ||
+                                attr.type != cudaMemoryTypeDevice || attr.device != replica_device_) {
+                                ScopedDev reset(owner);
+                                cudaFree(d);
+                                err = "native embedding: cannot place the draft table on the final stage";
+                                return false;
+                            }
+                            std::fprintf(stderr,"FROST local embedding replica CUDA%d remote=0 bytes=%llu\n",
+                                         replica_device_,(unsigned long long)bytes_);
                         }
                     }
 #endif
@@ -794,12 +815,20 @@ bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, i
     }
 }
 
+const void* NativeEmbed::local_table() const {
+    if (!replica_) return dev_;
+    int device = -1;
+    if (cudaGetDevice(&device) != cudaSuccess || (device != 0 && !has_replica(device)))
+        throw std::runtime_error("native embedding: no local weight table");
+    return has_replica(device) ? replica_ : dev_;
+}
+
 void NativeEmbed::gather_dev(const int32_t* tokens, int64_t n_tok, float* out, void* stream) const {
-    strata::kernels::iq_embed_rows(type_, dev_, row_, tokens, n_tok, n_embd_, out, stream);
+    strata::kernels::iq_embed_rows(type_, local_table(), row_, tokens, n_tok, n_embd_, out, stream);
 }
 
 void NativeEmbed::gather_one(int64_t token, float* out, void* stream) const {
-    strata::kernels::iq_dequant_f32(type_, (const uint8_t*) dev_ + (size_t) token * row_, n_embd_, out, stream);
+    strata::kernels::iq_dequant_f32(type_, (const uint8_t*) local_table() + (size_t) token * row_, n_embd_, out, stream);
 }
 
 }  // namespace strata::core

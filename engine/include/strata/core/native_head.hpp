@@ -118,9 +118,13 @@ public:
     int type() const { return type_; }
     /// The table was placed in VRAM (STRATA_EMBED_VRAM=1, or the pinned / alias fallbacks) rather than mapped.
     bool in_vram() const { return dev_ != nullptr && host_ == nullptr; }
+    bool has_replica(int device) const { return replica_ && device == replica_device_; }
 
 private:
     void* host_ = nullptr;
+    const void* local_table() const;
+    void* replica_ = nullptr;
+    int replica_device_ = -1;
     const void* dev_ = nullptr;
     uint64_t bytes_ = 0;
     size_t row_ = 0;
