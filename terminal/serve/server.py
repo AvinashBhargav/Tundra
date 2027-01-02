@@ -2698,6 +2698,7 @@ class StrataEngine:
             return None
         read_ms = None
         drafts = None
+        replay = False
         extra = f[5:]
         if getattr(self, "split_engine", False) is True and len(extra) == 3 and all(map(count, extra)):
             # sfnx: accepted, offered, rounds (positional rather than drafts=offered:accepted).
@@ -2715,6 +2716,8 @@ class StrataEngine:
                 if not math.isfinite(rv) or rv < 0.0:
                     return None
                 read_ms = rv
+            elif tok == "replay=1" and finish == "preempted" and not replay:
+                replay = True
             elif key == "drafts" and drafts is None:
                 offered, colon, accepted = value.partition(":")
                 if not (colon and count(offered) and count(accepted)):
@@ -2729,6 +2732,7 @@ class StrataEngine:
             "slot_ms": slot_ms,
             "read_ms": read_ms,
             "drafts": drafts,
+            "replay": replay,
         }
 
     def _invalidate_bdone_last(self) -> None:
@@ -3359,7 +3363,7 @@ class StrataEngine:
         reused0 = None      # the first read's reused tokens: a continued leg's count includes this request's own output
         carry = {}          # #1869: the figures of the legs that ended in a hand-back to the solo path (the final DONE adds to them)
         yielded_legs = []    # prompt reads that gave way before producing output
-        arrival = time.monotonic() if ADMIT_SHORT_FIRST > 0 else None
+        arrival = time.monotonic() if ADMIT_SHORT_FIRST > 0 or getattr(self, "pcb_sock", None) is not None else None
         # BCO carries only a slot and ids, never a private request's flags or continuation token.
         share_prefill = " ckpt=0" not in keys0 and " cache_prompt=0" not in keys0 and hold_use == 0
         eligible = not getattr(cancel, "meter", None) and not embeddings and not getattr(self, "muse_engine", False) and share_prefill and lora_key is None
@@ -3542,6 +3546,7 @@ class StrataEngine:
                             self.slot_cv.notify_all()
                         reserved = None
                     if slot is None:
+                        replay_count = 0
                         finish = (self.last or {}).get("finish") if isinstance(self.last, dict) else None
                         left = int(max_new) - len(out)
                         if cancel.is_set() or left <= 0 or finish in ("stop", "length", "hold") or (out and out[-1] in self.batch_eos_ids):
@@ -3809,6 +3814,7 @@ class StrataEngine:
                     if not cont and self._yielded is not None and self._yielded[0] == slot and not cancel.is_set():
                         yielded_legs.append(self.last)
                         continue                            # gave way: again once the shorter request is in
+                    replay_count = 0
                     break
                 self.progress, self.progress_ms = None, 0
                 self.ctl.release()
@@ -3918,7 +3924,9 @@ class StrataEngine:
                             if reused0 is None:
                                 reused0 = (self.last or {}).get("reused")
                             prompt, left = list(ids) + out, int(max_new) - len(out)
-                            replay_count = len(out) if bd_fin == "preempted" and getattr(self, "pcb_sock", None) else 0
+                            # Only the text scheduler can rebuild a decode suffix.
+                            # Other preemptions resume with an ordinary full read.
+                            replay_count = len(out) if parsed["replay"] and not embeddings and getattr(self, "pcb_sock", None) else 0
                             solo_again += 1
                             btrace("back to the solo path")
                             break

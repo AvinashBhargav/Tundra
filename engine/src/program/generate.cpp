@@ -25107,6 +25107,7 @@ int main(int argc, char** argv) {
         int suspended_count = 0;
 #ifdef STRATA_RTX30_CUDA
         std::vector<std::unique_ptr<pcb::SwapImage>> swap_images(bs.size());
+        const bool replay_enabled = rotate_slots && !use_mtp && !use_df2;
         const size_t swap_limit = (size_t)std::clamp(strata::core::rtx30_q4_env_int("STRATA_PCB_SWAP_MIB", 2048), 0, 16384) << 20;
         size_t swap_bytes = 0;
         auto suspend_slot = [&](int b) {
@@ -25157,8 +25158,9 @@ int main(int argc, char** argv) {
             } else {
                 // The client replays prompt + every committed output, keeping
                 // the pending anchor and original sampling position.
-                std::printf("BDONE %d %lld preempted %.1f\n", b, (long long)sl.produced,
-                            std::chrono::duration<double,std::milli>(Clock::now()-sl.t0).count());
+                std::printf("BDONE %d %lld preempted %.1f%s\n", b, (long long)sl.produced,
+                            std::chrono::duration<double,std::milli>(Clock::now()-sl.t0).count(),
+                            channels ? " replay=1" : "");
                 std::fflush(stdout);
                 sl.ids.clear();
             }
@@ -26054,12 +26056,13 @@ int main(int argc, char** argv) {
                     acands.push_back({b, true, false, false, bs[(size_t) b].cached_tick, hp, slot_need[(size_t) a], excl});
                 }
 #ifdef STRATA_RTX30_CUDA
-                if (rotate_slots && !in_conc_prompt_read && !slot_kv_elastic && !slot_gdn_elastic &&
+                if (replay_enabled && !in_conc_prompt_read && !slot_kv_elastic && !slot_gdn_elastic &&
                     (nact_all > 1 || in_prompt_read)) {
                     // Include credit-blocked slots and writers in later windows.
                     int youngest = -1;
                     for (int b = 0; b < (int)bs.size(); ++b) {
-                        if (!bs[b].active || strata::core::shared_kv_exclusive_pages(*bslot_ss[0][b]) <= 0) continue;
+                        if (!bs[b].active || bs[b].img ||
+                            strata::core::shared_kv_exclusive_pages(*bslot_ss[0][b]) <= 0) continue;
                         if (youngest < 0 || bs[b].req_gen > bs[youngest].req_gen) youngest = b;
                     }
                     if (youngest >= 0) {
@@ -38519,7 +38522,7 @@ int main(int argc, char** argv) {
                     }
                     sl.cvec = cvec_cached;
                     sl.cvec_key = cvec_key_cached;
-                    sl.img = !live_imgs.empty();   // pictures: not matched again by tokens alone, so not cached
+                    sl.img = geni || !live_imgs.empty();   // image requests cannot be reconstructed from tokens alone
                     ConvCheckpoint* best = nullptr;
                     size_t best_at = 0;   // its place in `checks` (STRATA_SLOT_CKPT_MOVE)
                     for (size_t i = 0; i < checks.size(); ++i) {
