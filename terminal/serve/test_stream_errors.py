@@ -140,7 +140,7 @@ class StreamErrors(unittest.TestCase):
             raise BrokenPipeError()
         for send in (lambda h, s: h._chat_failed(s, "x"), lambda h, s: h._anthropic_failed(s, "x", "api_error")):
             noted = {}
-            fake = types.SimpleNamespace(wfile=types.SimpleNamespace(write=refuses),
+            fake = types.SimpleNamespace(meter=None, wfile=types.SimpleNamespace(write=refuses),
                                          _note=lambda **values: noted.update(values))
             send(self.httpd.RequestHandlerClass, fake)
             self.assertEqual(noted["outcome"], "disconnected")

@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import threading
 import unittest
 import urllib.error
 import urllib.request
@@ -352,7 +353,7 @@ class JsonAndInklingHoldAndMinFloor(unittest.TestCase):
         svc.parser_cls = JsonOutputParser
         evs = []
         done = None
-        for kind, payload in svc.run([1, 2, 3], True, TOOLS, 4000, {}, cancel=mock.MagicMock(is_set=lambda: False), declared_only=True):
+        for kind, payload in svc.run([1, 2, 3], True, TOOLS, 4000, {}, cancel=threading.Event(), declared_only=True):
             if kind == "event":
                 evs.append(payload)
             elif kind == "done":
@@ -384,7 +385,7 @@ class JsonAndInklingHoldAndMinFloor(unittest.TestCase):
         svc = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
         svc.family = "qwen4"
         evs, done = [], None
-        for kind, payload in svc.run([1, 2, 3], True, TOOLS, 4000, {}, cancel=mock.MagicMock(is_set=lambda: False), declared_only=True):
+        for kind, payload in svc.run([1, 2, 3], True, TOOLS, 4000, {}, cancel=threading.Event(), declared_only=True):
             if kind == "event":
                 evs.append(payload)
             elif kind == "done":
