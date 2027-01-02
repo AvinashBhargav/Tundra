@@ -3332,11 +3332,14 @@ class StrataEngine:
                 first_at = time.time()
             pending.append(t)
         prompt, left = list(ids), int(max_new)
+        replay_count = 0
 
         def leg_keys() -> str:
             """The budget's hold counts what this pass still has: a leg that starts after `out` tokens of it holds the rest (at least one);
             once </think> is in `out` the hold is over and no key goes. One-shot hold_use goes only on the pass's initial leg."""
             extra = keys0
+            if replay_count:
+                extra += f" pcb_replay={replay_count}"
             if isinstance(hold, tuple) and len(hold) == 2 and hold[0] > 0 and hold[1] >= 0 and hold[1] not in out:
                 extra += f" hold={max(1, hold[0] - len(out))}:{hold[1]}"
                 if hold_token > 0:
@@ -3907,6 +3910,7 @@ class StrataEngine:
                             if reused0 is None:
                                 reused0 = (self.last or {}).get("reused")
                             prompt, left = list(ids) + out, int(max_new) - len(out)
+                            replay_count = len(out) if bd_fin == "preempted" and getattr(self, "pcb_sock", None) else 0
                             solo_again += 1
                             btrace("back to the solo path")
                             break

@@ -23573,6 +23573,7 @@ int main(int argc, char** argv) {
         // ---- --batch: the slots of the batch windows
         struct BSlot {
             bool active = false, stop = false;
+            bool greedy = false;
             uint64_t req_gen = 0;          ///< monotonic request identity for recycled-slot suffix isolation
             size_t prompt_len = 0;         ///< prompt boundary in `ids` (preserved across suffix fallback resets)
             int32_t x = 0;                 ///< the token the next window feeds (not yet in the slot's state)
@@ -25140,6 +25141,7 @@ int main(int argc, char** argv) {
             int64_t pos = 0, remaining = 0, count = 0;
             const float* residual = nullptr;
             int decode = 0;
+            bool canonical = false;
         };
         MixedRead* reading = nullptr;
         auto batch_step = [&]() -> bool {
@@ -26077,7 +26079,7 @@ int main(int argc, char** argv) {
                     // Session state advances once inside prefill. No verifier
                     // replay or prefix commit is legal after this point.
                     const float* residual = nullptr;
-                    if (!sp.run_suffix_batch(segs, err, &residual) ||
+                    if (!sp.run_suffix_batch(segs, err, &residual, reading->canonical) ||
                         !ver.sample_packed(rows, S, tok, pos, residual, outb, err)) {
                         std::fprintf(stderr, "mixed batch failed: %s\n", err.c_str());
                         return false;
@@ -28927,6 +28929,7 @@ int main(int argc, char** argv) {
             // penalty_last_n=N, penalty_repeat=F, penalty_freq=F, penalty_present=F, seed=N (text requests
             // only).  Absent keys keep today's behavior: greedy, no penalties.
             float req_temperature = 0.0f, req_top_p = 1.0f;
+            int64_t replay_count = 0;
             int req_top_k = 20;   // the sampler's own default; the sampled path REQUIRES top_k in 1..64
             unsigned long long req_seed = 0;
             float req_min_p = 0.0f, req_penalty_repeat = 1.0f, req_penalty_freq = 0.0f, req_penalty_present = 0.0f;
@@ -29058,6 +29061,7 @@ int main(int argc, char** argv) {
                     else if (key == "hold_id") req_hold_token = strata::core::parse_hold_token(tok.c_str() + eq + 1);
                     else if (key == "hold_use") req_hold_use = strata::core::parse_hold_token(tok.c_str() + eq + 1);
                     else if (key == "temperature") req_temperature = fv;
+                    else if (key == "pcb_replay" && pcb_gen) replay_count = std::strtoll(tok.c_str() + eq + 1, nullptr, 10);
                     else if (key == "top_p") req_top_p = fv;
                     else if (key == "top_k") req_top_k = std::atoi(tok.c_str() + eq + 1);
                     else if (key == "logprobs") req_logprobs = std::atoi(tok.c_str() + eq + 1);
@@ -29183,6 +29187,23 @@ int main(int argc, char** argv) {
                 continue;
             }
             if (pcb_gen) ids = std::move(pcb_ids);
+            // Rebuild the original prompt on its own arithmetic boundaries.
+            // Generated tokens were decode inputs, so replay them as such.
+            std::vector<int64_t> replay;
+            size_t replay_at = 0;
+            if (replay_count) {
+                if (!rotate_slots || use_mtp || use_df2 || geni || replay_count < 0 ||
+                    replay_count >= (int64_t)ids.size() || (int64_t)ids.size() > o.max_context) {
+                    std::printf("ERR invalid replay\n");
+                    std::fflush(stdout);
+                    continue;
+                }
+                replay.assign(ids.end() - replay_count, ids.end());
+                ids.resize(ids.size() - replay_count);
+                req_cache_prompt = false;
+                req_ckpt = 0;
+                co_set.clear();
+            }
             const int64_t n = (int64_t) ids.size();
             // The control thread has drained the pipeline. Until this request
             // takes ownership of main, idle cache entries are reclaimable.
@@ -29206,13 +29227,14 @@ int main(int argc, char** argv) {
                 const int64_t resident = cached && binding
                     ? std::min(binding->active_pages, (int64_t) dst.ids.size() / arena.page_size) : 0;
                 const strata::core::SharedKvAdmission incoming(admit_max_new, strata::core::prefix_cow_enabled());
-                if (pressure.pages(n) + pressure.growth(n, admit_max_new - 1) > arena.total_pages) {
+                const int64_t logical = n + replay_count;
+                if (pressure.pages(logical) + pressure.growth(logical, admit_max_new - 1) > arena.total_pages) {
                     co_set.clear();
                     std::printf("ERR pool_exhausted\n");
                     std::fflush(stdout);
                     continue;
                 }
-                need += pressure.incoming(n, admit_max_new, resident, incoming.clone);
+                need += pressure.incoming(logical, admit_max_new, resident, incoming.clone);
                 if (trace)
                     std::fprintf(stderr, "strata trace: KV admission slot=%d active=%lld used=%lld/%lld need=%lld resident=%lld pending=%d\n",
                                  admit_slot, (long long) active, (long long) (arena.total_pages - arena.free_pages()),
@@ -32217,6 +32239,11 @@ int main(int argc, char** argv) {
             bool hot_cohort = false;
             bool co_suffix_done = false;
             int32_t packed_first = -1;
+            // Greedy prefix snapshots depend on the exact projection shapes
+            // at the original turn and page boundaries. A packed projection
+            // can change the selected token even without sampling.
+            const bool canonical_read = channels && rotate_slots && (replay_count || req_temperature <= 0 ||
+                std::any_of(bs.begin(), bs.end(), [](const BSlot& slot) { return slot.active && slot.greedy; }));
             auto read_part = [&](int64_t a0, int64_t b0, std::string& e) -> bool {
                 // --prefill-pipe on a layer split: the segment's chunk is planned ONCE, on its whole length (or taken
                 // from the read it goes on from: resume_plan), and every run of it reads in that chunk (force_chunk) -
@@ -33308,6 +33335,16 @@ int main(int argc, char** argv) {
 #ifdef STRATA_RTX30_CUDA
                 // For ordinary admissions the last prompt token joins the
                 // final chunk. Earlier chunks have no prompt logits.
+                if (canonical_read && (b0 - a0 + batch_win_cap > std::min<int64_t>(C, o.max_batched_tokens) ||
+                    replay_count) && batch_on() && !piped && !planned && co_set.empty() && req_imgs.empty() &&
+                    !batch_direct_slot && !kvg.on && !slot_kv_elastic && !slot_gdn_elastic) {
+                    share_gate();
+                    in_prompt_read = true;
+                    const bool ok = batch_step();
+                    in_prompt_read = false;
+                    if (!ok) { batch_fatal = true; e = err; return false; }
+                    return prepare_piece(a0, b0, false) && run(a0, b0);
+                }
                 if (rotate_slots && channels && !batch_sfx_on && !slot_kv_elastic && !slot_gdn_elastic &&
                     !piped && !planned && req_imgs.empty() && co_set.empty() && !kvg.on &&
                     !batch_direct_slot && o.prefill_yield_tokens <= 0 && ver.packed_head_ready()) {
@@ -33315,13 +33352,14 @@ int main(int argc, char** argv) {
                     const auto sampling = request_sampling();
                     const bool penalties = sampling.penalty_last_n > 0 &&
                         (sampling.penalty_repeat != 1 || sampling.penalty_freq != 0 || sampling.penalty_present != 0);
-                    const bool include_anchor = admit_slot >= 0 && b0 == n - 1 && max_new == 1 && !use_mtp && !use_df2 &&
+                    const bool include_anchor = !canonical_read && admit_slot >= 0 && b0 == n - 1 && max_new == 1 && !use_mtp && !use_df2 &&
                         !batch_capture && !req_mask && !penalties && req_logprobs < 0 && req_bias.empty() &&
                         !g_q4_add_cvec_loaded && !o.lookup_chain && !o.suffix_draft && !clone_admission &&
                         (!o.prompt_cache_every || pp_next_check > b0) && !std::getenv("STRATA_FOLLOW");
                     while (a0 < b0 && batch_on()) {
                         if (sp.should_stop && sp.should_stop()) { e = "cancelled"; return false; }
                         MixedRead step{ids.data() + a0, a0, b0 - a0 + int(include_anchor)};
+                        step.canonical = canonical_read;
                         share_gate();
                         in_prompt_read = true;
                         reading = &step;
@@ -34223,7 +34261,8 @@ int main(int argc, char** argv) {
                 // Keep the lead's token count, cut and state unchanged. The normal loan
                 // rules can shrink the request before packing if the cache cannot cover it.
                 int64_t scratch_rows = to - at;
-                if (rotate_slots && channels && batch_on() && co_set.empty() && req_imgs.empty() && !win)
+                if ((!canonical_read || scratch_rows + batch_win_cap <= o.max_batched_tokens) &&
+                    rotate_slots && channels && batch_on() && co_set.empty() && req_imgs.empty() && !win)
                     scratch_rows = std::min<int64_t>(o.max_batched_tokens, scratch_rows + batch_win_cap);
                 if (sb_needs_part && !plan_lend && ((at == 0 && co_lcp_cut <= 0) ||
                     (co_lcp_cut > 0 && at == co_lcp_cut)) && !kvg.on &&
@@ -37455,6 +37494,11 @@ int main(int argc, char** argv) {
                 const auto gen_before=produced_n;
                 int32_t emit_toks_gpu[64];
                 for (int i = merged ? a : 0; i <= a && produced_n < cap_now() && !eos; ++i) {   // (merged: row T-1 only)
+                    if (replay_at < replay.size()) {
+                        outv[(size_t)i] = (int32_t)replay[replay_at++];
+                        strata::core::progress_beat();
+                        continue;
+                    }
                     if (batch_capture && admit_slot >= 0) {
                         if (clone_admission) {
                             capture_copy_row(ver, i, admit_slot, produced_n, p + i, outv[(size_t) i],
@@ -38224,6 +38268,7 @@ int main(int argc, char** argv) {
                     sl.active = true;
                     sl.cached_tick = ++slot_cache_clock;
                     sl.req_gen = next_batch_gen++;
+                    sl.greedy = req_temperature <= 0;
                     sl.prompt_len = live.size();
                     sl.x = x;
                     sl.p = p;

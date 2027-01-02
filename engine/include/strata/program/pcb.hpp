@@ -24,7 +24,12 @@ constexpr int min_chunk = 64;
 inline int64_t prefill_rows(int64_t remaining, int64_t capacity, int budget, int decode) {
     const auto limit = decode ? std::min<int64_t>(capacity, budget) : capacity;
     const auto n = std::min(remaining, limit - decode);
-    return n > 0 && (n == remaining || n >= min_chunk) ? n : 0;
+    if (n <= 0 || (n < remaining && n < min_chunk)) return 0;
+    // A checkpoint can cut a prompt at exactly the iteration budget. Leave
+    // room for the next slice instead of creating a one-row read there.
+    if (decode && n < remaining && remaining - n < min_chunk && remaining >= 2 * min_chunk)
+        return remaining - min_chunk;
+    return n;
 }
 
 // One scheduler owns all launches. The input thread can only return consumed

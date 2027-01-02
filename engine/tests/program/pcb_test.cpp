@@ -13,6 +13,8 @@ int main() {
     require(prefill_rows(8192, 2048, 256, 0) == 2048);
     require(prefill_rows(63, 256, 128, 8) == 63);
     require(prefill_rows(65, 70, 128, 8) == 0);
+    require(prefill_rows(256, 256, 256, 1) == 192);
+    require(prefill_rows(64, 256, 256, 1) == 64);
     for (int budget : {128, 256, 512}) {
         for (int b = 1; b <= 32; ++b) {
             int64_t left = 32768;

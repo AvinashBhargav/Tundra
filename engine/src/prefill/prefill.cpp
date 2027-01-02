@@ -11968,7 +11968,7 @@ bool Prefill::suffix_batch_can_run(const std::vector<Seg>& segs, std::string* wh
 #endif
 }
 
-bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err, const float** packed_out) {
+bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err, const float** packed_out, bool canonical) {
     const bool mixed = packed_out != nullptr;
     if (mixed) *packed_out = nullptr;
     err.clear();
@@ -12133,7 +12133,8 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err, c
         // Suffix-only reads keep their original projection shapes. A mixed step
         // shares every row-independent projection across the entire iteration.
         const std::vector<SuffixSlice> packed{{0, 0, 0, T_tot, 0}};
-        const auto& projections = mixed ? packed : sb.slices;
+        const bool combine = mixed && !canonical;
+        const auto& projections = combine ? packed : sb.slices;
 
         // 1. Embeddings for all packed tokens -> m.R [T_tot, D] (row-independent, 0-ULP).
         bool emb_batched = m.tok_dev != nullptr;
@@ -12314,8 +12315,8 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err, c
                                       *wsa = need(v, "ssm_a", err);
                 if (!wqkv || !wg || !wo || !wa || !wb || !wc || !wnm || !wdt || !wsa) return false;
                 for (const SuffixSlice& group : projections) {
-                    const auto* begin = mixed ? sb.slices.data() : &group;
-                    const auto* end = begin + (mixed ? sb.slices.size() : 1);
+                    const auto* begin = combine ? sb.slices.data() : &group;
+                    const auto* end = begin + (combine ? sb.slices.size() : 1);
                     float* R_s = m.R + group.off * D;
                     if (!run_hc_read(l, 0, v, R_s, group.n, nullptr, m.mixed_h, m.mixed_bf, m.mixed_bf_lo, m.inj)) return false;
                     if (!native_proj(m.gemm, wqkv, m.mixed_h, m.qkv, group.n, v.name("attn_qkv.weight"), err)) return false;
@@ -12323,7 +12324,7 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err, c
                     if (!bf16_proj(m.gemm, wa, m.mixed_bf, m.ab, group.n, v.name("ssm_alpha.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
                     if (!bf16_proj(m.gemm, wb, m.mixed_bf, m.ab + HV, group.n, v.name("ssm_beta.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
                     gdn_gates(m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta, group.n, cs);
-                    const int64_t ld_y = !mixed && pf_pad() && group.n >= std::max<int64_t>(pf_switch_min_t(), 64) ? ZV + ZV_PAD : 0;
+                    const int64_t ld_y = !combine && pf_pad() && group.n >= std::max<int64_t>(pf_switch_min_t(), 64) ? ZV + ZV_PAD : 0;
                     // The projected QKV storage may alias Y. Complete all
                     // convolutions before writing any recurrence output.
                     bool fused_gdn = false;
@@ -12339,7 +12340,7 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err, c
                         float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
                         const auto off = it->off - group.off;
 #ifdef STRATA_RTX30_CUDA
-                        if (mixed && it == prompt_begin && it->n == 1 && it + 1 < end &&
+                        if (combine && it == prompt_begin && it->n == 1 && it + 1 < end &&
                             decode_groups.n < strata::kernels::kGdnGroupsMax) {
                             const int k = decode_groups.n++;
                             conv_groups.n = decode_groups.n;
@@ -12390,8 +12391,8 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err, c
                                       *wiqn = need(v, "indexer.q_norm.weight", err), *wikn = need(v, "indexer.k_norm.weight", err);
                 if (!wq || !wk || !wv || !wo || !wik || !wiq || !wqn || !wkn || !wiqn || !wikn) return false;
                 for (const SuffixSlice& group : projections) {
-                    const auto* begin = mixed ? sb.slices.data() : &group;
-                    const auto* end = begin + (mixed ? sb.slices.size() : 1);
+                    const auto* begin = combine ? sb.slices.data() : &group;
+                    const auto* end = begin + (combine ? sb.slices.size() : 1);
                     float* R_s = m.R + group.off * D;
                     if (!run_hc_read(l, 0, v, R_s, group.n, nullptr, m.mixed_h, m.mixed_bf, m.mixed_bf_lo, m.inj)) return false;
                     if (!native_proj(m.gemm, wk, m.mixed_h, m.Kc, group.n, v.name("attn_k.weight"), err)) return false;

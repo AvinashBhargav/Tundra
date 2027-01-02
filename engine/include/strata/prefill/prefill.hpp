@@ -452,7 +452,9 @@ public:
     /// per segment at exact M=S_i and runs routed MoE experts ONCE across all packed tokens in existing `m.T` buffers.
     /// With packed_out, all rows must fit one iteration and have independent sessions.
     /// The caller consumes the packed residual before the next use of the workspace.
-    bool run_suffix_batch(const std::vector<Seg>& segs, std::string& err, const float** packed_out = nullptr);
+    /// Greedy cache reads preserve the original per-segment projection sizes.
+    bool run_suffix_batch(const std::vector<Seg>& segs, std::string& err, const float** packed_out = nullptr,
+                          bool canonical = false);
 
     bool layer_major_mid() const {
         const Prefill* p = this;
