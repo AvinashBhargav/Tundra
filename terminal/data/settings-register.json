@@ -90457,7 +90457,7 @@
     },
     {
      "file": "engine/include/strata/core/shared_idx_pool_contract.hpp",
-     "line": 48,
+     "line": 32,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -90474,11 +90474,11 @@
    "first_commit": "94dde6d77e",
    "first_date": "2026-12-21",
    "since": null,
-   "last_commit": "4cc3a19e22",
-   "last_date": "2026-12-21",
-   "status": "research",
+   "last_commit": "892df89ac5",
+   "last_date": "2027-01-02",
+   "status": "default",
    "owner": "core",
-   "note": "Opt-in (=1, off by default): CoW paged shared indexer pool across batch slots.",
+   "note": "Share the index by default on eligible CUDA batch slots. Set to 0 to keep private index rows.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -90519,6 +90519,39 @@
    "status": "opt-in",
    "owner": "kernels/cuda",
    "note": "Opt-in consolidated PR #9141 switch (STRATA_SHARED_KV_CELLS)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SHARED_KV_PAGE_SIZE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 7058,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "4",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e8e03e73f5",
+   "first_date": "2027-01-02",
+   "since": null,
+   "last_commit": "e8e03e73f5",
+   "last_date": "2027-01-02",
+   "status": "opt-in",
+   "owner": "core",
+   "note": "Use 4 cells per page by default. Select 16 only for single-device CUDA serving with shared KV and a pooled index. Solo serving always uses 4.",
    "retire_after": "",
    "retired_in": ""
   },
