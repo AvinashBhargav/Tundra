@@ -401,6 +401,21 @@ class TestSharedKvPoolContract(unittest.TestCase):
             return
         self.assertEqual(audit_shared_kv_pool_sources(src, require_all_sites=True), [])
 
+    def test_cohort_admission_and_cleanup(self) -> None:
+        src = GENERATE_CPP.read_text(encoding="utf-8")
+        bgen = src[src.index("admit_slot = (int) b;"):src.index("// --draft auto: this request's drafter.")]
+        self.assertLess(bgen.index("ERR pool_busy"), bgen.index(".co_pending = false"))
+        self.assertRegex(bgen, r"ERR pool_busy[^}]+continue;")
+        for flag in ("can_share", "fixed_cuts"):
+            self.assertRegex(src, rf"const bool {flag} = [^;]+!req_pin")
+        cut = src[src.index("int64_t at = read_from;"):src.index("for (const int64_t to : cuts)")]
+        self.assertIn("hot_hit != co_lcp_cut", cut)
+        self.assertIn("hot_prefix->freeze(active_ss(0), profile, ids, co_lcp_cut, err)", cut)
+        self.assertIn("if (co_lcp_cut == n - 1) co_set.clear()", cut)
+        self.assertIn("hot_cohort && co_lcp_cut == read_from && !publish_cohort()", cut)
+        self.assertRegex(src, r"if \(!multi_ok\) \{\s*if \(!fence\(\)\) return false;\s*"
+                              r"for \(const CoReq\* c : used\) release_slot_shared_kv\(c->slot\);")
+
     def test_absent_feature_passes_cleanly(self) -> None:
         self.assertEqual(audit_shared_kv_pool_sources("int main() { return 0; }\n"), [])
 

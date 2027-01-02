@@ -30715,28 +30715,29 @@ int main(int argc, char** argv) {
             // A loaded model owns exactly one ring. Image, private and mutable
             // adapter requests never enter this namespace. The arithmetic profile
             // names the chunked prefill path, never a sequential decode snapshot.
-            const bool can_share = hot_prefix && req_cache_prompt && req_ckpt && req_imgs.empty() && !geni &&
+            const bool can_share = hot_prefix && !req_pin && req_cache_prompt && req_ckpt && req_imgs.empty() && !geni &&
                                    req_hold_use == 0 && req_pipe < 0 && n > 256 && !req_pcie_set && mrope_identity;
-            const bool fixed_cuts = hot_prefix && req_temperature <= 0.0f && req_imgs.empty() && !geni &&
+            const bool fixed_cuts = hot_prefix && !req_pin && req_temperature <= 0.0f && req_imgs.empty() && !geni &&
                                     req_pipe < 0 && !req_pcie_set && mrope_identity;
             const strata::core::PrefixProfile profile{&wt, 0, want_cvec_key, o.prefill_chunk,
                                                        (int) strata::kernels::qsa_page_layout.version, fixed_cuts,
                                                        fixed_cuts ? strata::core::greedy_turn_boundary(ids, o.turn_token) : 0};
+            int64_t hot_hit = 0;
             if (can_share) {
                 std::string why;
-                const auto hit = hot_prefix->attach(active_ss(0), profile, ids, resume, n - 1, why);
-                if (hit < 0) {
+                hot_hit = hot_prefix->attach(active_ss(0), profile, ids, resume, n - 1, why);
+                if (hot_hit < 0) {
                     std::fprintf(stderr, "strata serve: prefix restore failed: %s\n", why.c_str());
                     return 1;
                 }
-                if (hit) {
-                    resume = hit;
+                if (hot_hit) {
+                    resume = hot_hit;
                     from_live = true;
                     lent_slot = -1;
                     checks.clear();
-                    live.assign(ids.begin(), ids.begin() + hit);
+                    live.assign(ids.begin(), ids.begin() + hot_hit);
                     live_imgs.clear();
-                    std::fprintf(stderr, "strata serve: hot prefix reused=%lld\n", (long long) hit);
+                    std::fprintf(stderr, "strata serve: hot prefix reused=%lld\n", (long long) hot_hit);
                 }
             }
             // this request rewrites every cell from `resume` on, so a checkpoint past it (or not on this prompt's
@@ -32325,9 +32326,19 @@ int main(int argc, char** argv) {
                     }
                     if (!multi_ok) {
                         if (!fence()) return false;
+                        for (const CoReq* c : used) release_slot_shared_kv(c->slot);
+                        if (trace) {
+                            int64_t pages = 0;
+                            for (const auto* c : used)
+                                for (const auto& stage : bslot_ss) {
+                                    const auto& state = stage[(size_t) c->slot];
+                                    if (state && state->shared_kv) pages += state->shared_kv->active_pages;
+                                }
+                            std::fprintf(stderr, "strata trace: failed co-read: followers=%zu bound_pages=%lld\n",
+                                         used.size(), (long long) pages);
+                        }
                         if (ce.rfind("prefill: multi-prompt read declined", 0) == 0 ||
                             strata::core::shared_kv_is_pool_oom_error(ce)) {   // nothing was read: the usual run
-                            for (const CoReq* c : used) release_slot_shared_kv(c->slot);
                             std::fprintf(stderr, "strata batch: co-read of %zu prompt(s) declined (%s)\n", used.size(), ce.c_str());
                             if (hot_cohort) co_set.clear();
                             ce.clear();
@@ -33683,6 +33694,20 @@ int main(int argc, char** argv) {
                 }
             }
             int64_t at = read_from;
+            auto publish_cohort = [&]() {
+                if (hot_hit != co_lcp_cut) {
+                    if (!hot_prefix->freeze(active_ss(0), profile, ids, co_lcp_cut, err)) {
+                        std::fprintf(stderr, "strata serve: prefix freeze failed: %s\n", err.c_str());
+                        return false;
+                    }
+                    std::fprintf(stderr, "strata serve: hot prefix frozen=%lld\n", (long long) co_lcp_cut);
+                }
+                // Identical prompts still need their own final logits.
+                if (co_lcp_cut == n - 1) co_set.clear();
+                return true;
+            };
+            // The cut loop skips the state restored from a live or parked conversation.
+            if (hot_cohort && co_lcp_cut == read_from && !publish_cohort()) return 1;
             // STRATA_ADMIT_MERGE_FIRST: the last part, when it goes through the windows, leaves its last tokens (up to
             // max_t with the last prompt token) to the first window, which starts at merge_at (-1: the first window
             // holds the last prompt token alone).  Only where every window row is the same in any window: a batch
@@ -33800,15 +33825,7 @@ int main(int argc, char** argv) {
                     cancelled = true;   // stopped while reading the prompt: refill the lent slots below, then DONE cancel
                     break;
                 }
-                if (hot_cohort && to == co_lcp_cut) {
-                    if (!hot_prefix->freeze(active_ss(0), profile, ids, to, err)) {
-                        std::fprintf(stderr, "strata serve: prefix freeze failed: %s\n", err.c_str());
-                        return 1;
-                    }
-                    std::fprintf(stderr, "strata serve: hot prefix frozen=%lld\n", (long long) to);
-                    // With an identical full prompt, each request still computes its last logits.
-                    if (to == n - 1) co_set.clear();
-                }
+                if (hot_cohort && to == co_lcp_cut && !publish_cohort()) return 1;
                 at = to;
                 if ((to == turn_at || to == root_at || to == message_at || to == pin_at) &&
                     !checkpoint_at(to, nullptr, to == message_at && to != turn_at && to != root_at && to != pin_at)) {   // the tail kind leaves first
