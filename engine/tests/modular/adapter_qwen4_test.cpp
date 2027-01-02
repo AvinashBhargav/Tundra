@@ -467,6 +467,81 @@ void host() {
               "P2-G scale underflow :-1e-400 rejected");
         check(!translate({"--serve", "--native", m_bare.string(), "--lora", (root / "missing.lora.gguf").string()}, {}, q36_out),
               "missing lora file rejected");
+
+        // Agnes prepare.py MTP default vs explicit off (with MTP/rt-q8_0 present beside the model):
+        //   1) default prepare.py args carry --mtp <dir> --spec 4 --mtp-hnorm pooled (never spec=0 -> exit 2).
+        //   2) explicit off prepare.py args (--spec 2 --lookup-max-t 0 --suffix-draft 0) never auto-enable MTP,
+        //      even when a modular flag (--no-vision, --cvec) routes through qwen4_plan().
+        //   3) explicit --specdec mtp / --specdec off overrides work in both directions.
+        const fs::path agnes_dir = root / "agnes_with_mtp";
+        const fs::path m_agnes = agnes_dir / "Agnes-3.1-Flash-FROST3.5.gguf";
+        const fs::path agnes_pack = agnes_dir / "pack-frost3.5";
+        const fs::path agnes_mtp = agnes_dir / "MTP" / "rt-q8_0";
+        write_minimal_gguf(m_agnes, "qwen4exp", 2048);
+        fs::create_directories(agnes_pack);
+        fs::create_directories(agnes_mtp);
+        { std::ofstream(agnes_mtp / "dense.bin") << "x"; }
+
+        auto flag_val = [](const std::vector<std::string>& v, std::string_view key) -> std::string {
+            for (std::size_t i = 0; i + 1 < v.size(); ++i) {
+                if (v[i] == key) return v[i + 1];
+            }
+            return {};
+        };
+
+        const std::vector<std::string> agnes_mtp_args = {
+            "--serve", "--pack", agnes_pack.string(), "--native", m_agnes.string(),
+            "--mtp", agnes_mtp.string(), "--spec", "4", "--mtp-hnorm", "pooled",
+        };
+        std::vector<std::string> ag_out;
+        check(translate(agnes_mtp_args, {}, ag_out), "agnes default MTP passthrough ok");
+        check(flag_val(ag_out, "--mtp") == agnes_mtp.string(), "agnes default keeps --mtp");
+        check(flag_val(ag_out, "--spec") == "4", "agnes default keeps --spec 4");
+        check(flag_val(ag_out, "--mtp-hnorm") == "pooled", "agnes default keeps --mtp-hnorm pooled");
+
+        std::vector<std::string> ag_mtp_mod = agnes_mtp_args;
+        ag_mtp_mod.push_back("--no-vision");
+        ag_out.clear();
+        check(translate(ag_mtp_mod, {}, ag_out), "agnes default MTP modular ok");
+        check(flag_val(ag_out, "--mtp") == agnes_mtp.string(), "agnes default MTP modular keeps --mtp");
+        check(flag_val(ag_out, "--spec") == "4", "agnes default MTP modular keeps --spec 4");
+        check(flag_val(ag_out, "--mtp-hnorm") == "pooled", "agnes default MTP modular keeps --mtp-hnorm");
+
+        const std::vector<std::string> agnes_off_args = {
+            "--serve", "--pack", agnes_pack.string(), "--native", m_agnes.string(),
+            "--spec", "2", "--lookup-max-t", "0", "--suffix-draft", "0",
+        };
+        ag_out.clear();
+        check(translate(agnes_off_args, {}, ag_out), "agnes off passthrough ok");
+        check(std::find(ag_out.begin(), ag_out.end(), "--mtp") == ag_out.end(), "agnes off has no --mtp");
+        check(flag_val(ag_out, "--spec") == "2", "agnes off keeps --spec 2");
+
+        for (const std::vector<std::string>& extra : std::vector<std::vector<std::string>>{
+                 {"--no-vision"}, {"--cvec", f_steer.string() + ":0.5"}}) {
+            std::vector<std::string> mod_off = agnes_off_args;
+            mod_off.insert(mod_off.end(), extra.begin(), extra.end());
+            ag_out.clear();
+            check(translate(mod_off, {}, ag_out), "agnes off modular ok");
+            check(std::find(ag_out.begin(), ag_out.end(), "--mtp") == ag_out.end(),
+                  "agnes off modular does not auto-enable --mtp");
+            check(flag_val(ag_out, "--spec") == "2", "agnes off modular keeps --spec 2");
+            check(flag_val(ag_out, "--lookup-max-t") == "0" && flag_val(ag_out, "--suffix-draft") == "0",
+                  "agnes off modular preserves lookup/suffix off");
+        }
+
+        std::vector<std::string> ag_force_mtp = agnes_off_args;
+        ag_force_mtp.insert(ag_force_mtp.end(), {"--specdec", "mtp"});
+        ag_out.clear();
+        check(translate(ag_force_mtp, {}, ag_out), "agnes off + --specdec mtp override ok");
+        check(flag_val(ag_out, "--mtp") == agnes_mtp.string(), "explicit --specdec mtp re-enables MTP");
+
+        std::vector<std::string> ag_force_off = agnes_mtp_args;
+        ag_force_off.insert(ag_force_off.end(), {"--specdec", "off"});
+        ag_out.clear();
+        check(translate(ag_force_off, {}, ag_out), "agnes default + --specdec off override ok");
+        check(std::find(ag_out.begin(), ag_out.end(), "--mtp") == ag_out.end(), "explicit --specdec off drops --mtp");
+        check(flag_val(ag_out, "--lookup-max-t") == "0" && flag_val(ag_out, "--suffix-draft") == "0",
+              "explicit --specdec off disables lookup/suffix");
     }
 }
 } // namespace

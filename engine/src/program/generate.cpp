@@ -7623,16 +7623,11 @@ int main(int argc, char** argv) {
         lora_schema.n_experts = static_cast<int32_t>(g.n_expert);
         lora_schema.n_layers = static_cast<int32_t>(g.n_layers);
         lora_schema.n_mtp_layers = static_cast<int32_t>((std::max)(int64_t{1}, g.n_mtp_layers));
-        if (g.n_embd == 2560) {
-            lora_schema.accepted_architectures = {"qwen4exp", "flash_next"};
-        } else if (g.n_embd == 2048) {
-            lora_schema.accepted_architectures = {
-                "qwen4exp", "qwen4_moe", "qwen4moe", "qwen4exp_q4_lite", "q4_lite",
-                "qwen4exp_agnes_31_flash", "agnes_31_flash", "agnes_moe",
-            };
-        } else {
-            std::fprintf(stderr, "strata generate: --lora unsupported Qwen4 embedding width %lld\n",
-                         static_cast<long long>(g.n_embd));
+        lora_schema.accepted_architectures =
+            tundra::core::qwen4_lora_accepted_architectures(g.n_embd, g.n_layers);
+        if (lora_schema.accepted_architectures.empty()) {
+            std::fprintf(stderr, "strata generate: --lora unsupported Qwen4 geometry (n_embd=%lld, n_layers=%lld)\n",
+                         static_cast<long long>(g.n_embd), static_cast<long long>(g.n_layers));
             return 2;
         }
         lora_schema.add_target("output.weight", -1, tundra::core::LoraTarget::LmHead, g.n_embd, g.n_vocab);
@@ -16444,11 +16439,7 @@ int main(int argc, char** argv) {
         strata::core::VmmRange& r = *xcache.vmm_range();
         std::vector<int32_t> owner;
         std::vector<int32_t> rank;
-        std::vector<std::pair<float, int32_t>> cold;
-        auto heat = [&](int32_t i) -> float {
-            const float u = drive.d.usage.empty() ? 0.0f : drive.d.usage[(size_t) i];
-            return u * 1048576.0f - (float) rank[(size_t) i];
-        };
+        std::vector<strata::core::KvColdCandidate> cold;
         const auto& lay = strata::kernels::cpu::expert_layout();
         auto freeable = [&]() -> int64_t {
             const int64_t c0 = (int64_t) ((xcache.slot_offset(kvg.lo) + G - 1) / G);
@@ -16459,37 +16450,42 @@ int main(int argc, char** argv) {
         };
         while ((int64_t) kvg.spare.size() + freeable() < need && kvg.lo > kvg.floor) {
             if (owner.empty()) {
-                owner.assign((size_t) xcache.slots(), -1);
-                for (size_t i = 0; i < host_res.size(); ++i)
-                    if (host_res[i] >= 0 && host_res[i] < xcache.slots()) owner[(size_t) host_res[i]] = (int32_t) i;
                 rank.assign(host_res.size(), (int32_t) profile.size());
                 for (size_t pr = 0; pr < profile.size(); ++pr)
                     rank[(size_t) profile[pr].first * (size_t) g.n_expert + (size_t) profile[pr].second] = (int32_t) pr;
-                for (size_t i = 0; i < host_res.size(); ++i)
-                    if (host_res[i] >= kvg.top) cold.emplace_back(heat((int32_t) i), (int32_t) i);
-                std::sort(cold.begin(), cold.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+                strata::core::kv_build_borrow_tables(
+                    host_res, layer_alias, g.n_expert, xcache.slots(), kvg.top, rank, drive.d.usage,
+                    [&](int32_t s) -> uint64_t { return xcache.slot_offset(s + 1) - xcache.slot_offset(s); },
+                    owner, cold);
             }
             --kvg.lo;
             ++gave;
             if (const int32_t oi = owner[(size_t) kvg.lo]; oi >= 0) {
                 const int64_t layer = oi / g.n_expert;
+                const uint64_t need_bytes = lay.blob_bytes(layer);
+                const float oi_heat = strata::core::kv_borrow_heat(layer_alias, g.n_expert, oi, rank, drive.d.usage);
                 int32_t vi = -1;
-                if (!cold.empty() && cold.back().first < heat(oi)) {
-                    vi = cold.back().second;
-                    const int32_t vs = host_res[(size_t) vi];
+                const int64_t pick =
+                    strata::core::kv_ensure_pick_cold_victim(cold.data(), cold.size(), oi_heat, need_bytes);
+                if (pick >= 0) {
+                    vi = cold[(size_t) pick].expert;
+                    const int32_t vs = cold[(size_t) pick].slot;
                     nib::guard_raw(layer, "the elastic slot K/V's slot move (kvg_borrow_for_slot)");
-                    if (xcache.slot_offset(vs + 1) - xcache.slot_offset(vs) < lay.blob_bytes(layer) ||
+                    if (xcache.slot_offset(vs + 1) - xcache.slot_offset(vs) < need_bytes ||
                         cudaMemcpy(xcache.device_slot(vs), xcache.device_slot((int32_t) kvg.lo),
-                                   (size_t) lay.blob_bytes(layer), cudaMemcpyDeviceToDevice) != cudaSuccess)
+                                   (size_t) need_bytes, cudaMemcpyDeviceToDevice) != cudaSuccess)
                         vi = -1;
                     else {
-                        cold.pop_back();
-                        host_res[(size_t) oi] = vs;
-                        host_res[(size_t) vi] = strata::core::kNotResident;
+                        cold.erase(cold.begin() + static_cast<std::ptrdiff_t>(pick));
+                        strata::core::kv_commit_borrow_move(host_res, owner, layer_alias, g.n_expert,
+                                                            (int32_t) kvg.lo, oi, vi, vs, strata::core::kNotResident);
                         ++moved;
                     }
                 }
-                if (vi < 0) host_res[(size_t) oi] = strata::core::kNotResident;
+                if (vi < 0) {
+                    strata::core::kv_commit_borrow_evict(host_res, owner, layer_alias, g.n_expert,
+                                                         (int32_t) kvg.lo, oi, strata::core::kNotResident);
+                }
                 ++kvg.evicted;
             }
         }
@@ -16555,24 +16551,26 @@ int main(int argc, char** argv) {
             if (kvg.lo > lo0) {
                 const auto& lay = strata::kernels::cpu::expert_layout();
                 std::vector<std::pair<size_t, int32_t>> filled;
+                std::vector<uint8_t> queued(host_res.size(), 0);
                 size_t pi = 0, too_large = SIZE_MAX;
                 for (int64_t s = lo0; s < kvg.lo; ++s) {
                     const uint64_t room = xcache.slot_offset(s + 1) - xcache.slot_offset(s);
                     if (too_large < pi) pi = too_large;
                     too_large = SIZE_MAX;
-                    for (; pi < profile.size(); ++pi) {
-                        const int32_t l = profile[pi].first, e = profile[pi].second;
-                        const size_t i = (size_t) l * (size_t) g.n_expert + (size_t) e;
-                        if (host_res[i] >= 0) continue;
-                        if (lay.blob_bytes(l) > room) { too_large = std::min(too_large, pi); continue; }
-                        const uint8_t* b = srcp->blob_stable(l, e);
+                    size_t ci = 0;
+                    int32_t cl = 0, ce = 0;
+                    uint64_t eb = 0;
+                    while (strata::core::kv_refill_next_canonical(
+                               profile, pi, too_large, host_res, layer_alias, g.n_expert, queued, room,
+                               [&](int32_t l, int32_t) -> uint64_t { return lay.blob_bytes(l); },
+                               ci, cl, ce, eb)) {
+                        const uint8_t* b = srcp->blob_stable(cl, ce);
                         if (b == nullptr) continue;
-                        nib::guard_raw(l, "the elastic slot K/V's refill (kvg_return_from_slot)");
-                        cudaMemcpyAsync(xcache.device_slot((int32_t) s), b, (size_t) lay.blob_bytes(l),
+                        nib::guard_raw(cl, "the elastic slot K/V's refill (kvg_return_from_slot)");
+                        cudaMemcpyAsync(xcache.device_slot((int32_t) s), b, (size_t) eb,
                                         cudaMemcpyHostToDevice, nullptr);
-                        filled.emplace_back(i, (int32_t) s);
-                        host_res[i] = (int32_t) s;
-                        ++pi;
+                        queued[ci] = 1;
+                        filled.emplace_back(ci, (int32_t) s);
                         break;
                     }
                 }
@@ -16580,6 +16578,7 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata: refilling the expert cache failed: %s\n", cudaGetErrorString(cudaGetLastError()));
                     return false;
                 }
+                strata::core::kv_commit_refill(host_res, layer_alias, g.n_expert, filled);
                 kvg.refilled += (int64_t) filled.size();
                 if (res_put(d_res) != cudaSuccess) return false;
                 slots_back = kvg.lo - lo0;
@@ -16623,10 +16622,6 @@ int main(int argc, char** argv) {
             // a smaller cache would.  Heat: the adaptive tier's routing counts, then the profile's rank.
             std::vector<int32_t> rank;
             std::vector<strata::core::KvColdCandidate> cold;   // the loan region's residents, hottest first
-            auto heat = [&](int32_t i) -> float {
-                const float u = drive.d.usage.empty() ? 0.0f : drive.d.usage[(size_t) i];
-                return u * 1048576.0f - (float) rank[(size_t) i];
-            };
             const auto& lay = strata::kernels::cpu::expert_layout();
 #if defined(STRATA_HAVE_Q4S)
             int64_t need_from_cache = need;
@@ -16654,23 +16649,13 @@ int main(int argc, char** argv) {
             while ((int64_t) kvg.spare.size() + freeable() < need && kvg.lo > kvg.floor) {
 #endif
                 if (owner.empty()) {
-                    owner.assign((size_t) xcache.slots(), -1);
-                    for (size_t i = 0; i < host_res.size(); ++i)
-                        if (host_res[i] >= 0 && host_res[i] < xcache.slots()) owner[(size_t) host_res[i]] = (int32_t) i;
                     rank.assign(host_res.size(), (int32_t) profile.size());
-                    for (size_t r = 0; r < profile.size(); ++r)
-                        rank[(size_t) profile[r].first * (size_t) g.n_expert + (size_t) profile[r].second] = (int32_t) r;
-                    for (size_t i = 0; i < host_res.size(); ++i) {
-                        const int32_t s = host_res[i];
-                        if (s >= kvg.top && s < xcache.slots()) {
-                            const uint64_t room = xcache.slot_offset(s + 1) - xcache.slot_offset(s);
-                            cold.push_back({heat((int32_t) i), (int32_t) i, s, room});
-                        }
-                    }
-                    std::sort(cold.begin(), cold.end(),
-                              [](const strata::core::KvColdCandidate& a, const strata::core::KvColdCandidate& b) {
-                                  return a.heat > b.heat;
-                              });
+                    for (size_t pr = 0; pr < profile.size(); ++pr)
+                        rank[(size_t) profile[pr].first * (size_t) g.n_expert + (size_t) profile[pr].second] = (int32_t) pr;
+                    strata::core::kv_build_borrow_tables(
+                        host_res, layer_alias, g.n_expert, xcache.slots(), kvg.top, rank, drive.d.usage,
+                        [&](int32_t s) -> uint64_t { return xcache.slot_offset(s + 1) - xcache.slot_offset(s); },
+                        owner, cold);
                 }
                 --kvg.lo;
                 ++gave;
@@ -16682,9 +16667,10 @@ int main(int argc, char** argv) {
                     const int64_t layer = oi / g.n_expert;
                     const uint64_t need_bytes = lay.blob_bytes(layer);
 #endif
+                    const float oi_heat = strata::core::kv_borrow_heat(layer_alias, g.n_expert, oi, rank, drive.d.usage);
                     int32_t vi = -1;
                     const int64_t pick =
-                        strata::core::kv_ensure_pick_cold_victim(cold.data(), cold.size(), heat(oi), need_bytes);
+                        strata::core::kv_ensure_pick_cold_victim(cold.data(), cold.size(), oi_heat, need_bytes);
                     if (pick >= 0) {
                         vi = cold[(size_t) pick].expert;
                         const int32_t vs = cold[(size_t) pick].slot;
@@ -16695,12 +16681,15 @@ int main(int argc, char** argv) {
                             vi = -1;
                         else {
                             cold.erase(cold.begin() + static_cast<std::ptrdiff_t>(pick));
-                            host_res[(size_t) oi] = vs;
-                            host_res[(size_t) vi] = strata::core::kNotResident;
+                            strata::core::kv_commit_borrow_move(host_res, owner, layer_alias, g.n_expert,
+                                                                (int32_t) kvg.lo, oi, vi, vs, strata::core::kNotResident);
                             ++moved;
                         }
                     }
-                    if (vi < 0) host_res[(size_t) oi] = strata::core::kNotResident;
+                    if (vi < 0) {
+                        strata::core::kv_commit_borrow_evict(host_res, owner, layer_alias, g.n_expert,
+                                                             (int32_t) kvg.lo, oi, strata::core::kNotResident);
+                    }
                     ++kvg.evicted;
                 }
             }
@@ -16818,38 +16807,46 @@ int main(int argc, char** argv) {
         }
         // the refills on one stream and one sync (a blocking copy each was a driver round trip per expert)
         const auto& lay = strata::kernels::cpu::expert_layout();
-        std::vector<std::pair<size_t, int32_t>> filled;   // (residency index, slot), resident once the copies landed
-        size_t pi = 0;
+        std::vector<std::pair<size_t, int32_t>> filled;   // (canonical residency index, slot), resident once the copies landed
+        std::vector<uint8_t> queued(host_res.size(), 0);
+        size_t pi = 0, too_large = SIZE_MAX;
         for (int64_t s = lo0; s < kvg.lo; ++s) {
             const uint64_t room = xcache.slot_offset(s + 1) - xcache.slot_offset(s);
-            for (; pi < profile.size(); ++pi) {
-                const int32_t l = profile[pi].first, e = profile[pi].second;
-                const size_t i = (size_t) l * (size_t) g.n_expert + (size_t) e;
+            if (too_large < pi) pi = too_large;
+            too_large = SIZE_MAX;
+            size_t ci = 0;
+            int32_t cl = 0, ce = 0;
+            uint64_t eb = 0;
 #if defined(STRATA_HAVE_Q4S)
-                const uint64_t eb = lay.blob_bytes(l, e);
-                if (host_res[i] >= 0 || eb > room) continue;
-                nib::guard_raw(l, "the elastic K/V's refill (kvg_trim)");
+            auto blob_sz = [&](int32_t l, int32_t e) -> uint64_t { return lay.blob_bytes(l, e); };
+#else
+            auto blob_sz = [&](int32_t l, int32_t) -> uint64_t { return lay.blob_bytes(l); };
+#endif
+            while (strata::core::kv_refill_next_canonical(
+                       profile, pi, too_large, host_res, layer_alias, g.n_expert, queued, room, blob_sz,
+                       ci, cl, ce, eb)) {
+#if defined(STRATA_HAVE_Q4S)
+                nib::guard_raw(cl, "the elastic K/V's refill (kvg_trim)");
                 strata::core::BlobPart parts[4];
-                const int np = lay.sk ? srcp->blob_parts(l, e, parts) : 0;
+                const int np = lay.sk ? srcp->blob_parts(cl, ce, parts) : 0;
                 if (np > 0) {
                     std::string terr;
                     if (!xcache.fill_slot_parts((int32_t) s, parts, np, nullptr, terr)) continue;
                 } else {
-                    const uint8_t* b = srcp->blob_stable(l, e);
+                    const uint8_t* b = srcp->blob_stable(cl, ce);
                     if (b == nullptr) continue;
                     cudaMemcpyAsync(xcache.device_slot((int32_t) s), b, (size_t) eb, cudaMemcpyHostToDevice,
                                     nullptr);
                 }
 #else
-                if (host_res[i] >= 0 || lay.blob_bytes(l) > room) continue;
-                const uint8_t* b = srcp->blob_stable(l, e);
+                const uint8_t* b = srcp->blob_stable(cl, ce);
                 if (b == nullptr) continue;
-                nib::guard_raw(l, "the elastic K/V's refill (kvg_trim)");
-                cudaMemcpyAsync(xcache.device_slot((int32_t) s), b, (size_t) lay.blob_bytes(l), cudaMemcpyHostToDevice,
+                nib::guard_raw(cl, "the elastic K/V's refill (kvg_trim)");
+                cudaMemcpyAsync(xcache.device_slot((int32_t) s), b, (size_t) eb, cudaMemcpyHostToDevice,
                                 nullptr);
 #endif
-                filled.emplace_back(i, (int32_t) s);
-                ++pi;
+                queued[ci] = 1;
+                filled.emplace_back(ci, (int32_t) s);
                 break;
             }
         }
@@ -16857,7 +16854,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata: refilling the expert cache failed: %s\n", cudaGetErrorString(cudaGetLastError()));
             return false;
         }
-        for (const auto& [i, s] : filled) host_res[i] = s;
+        strata::core::kv_commit_refill(host_res, layer_alias, g.n_expert, filled);
         kvg.refilled += (int64_t) filled.size();
         // res_put waits for its copy: the next reader can be a verify window (a non-blocking stream) right away
         if (res_put(d_res) != cudaSuccess) return false;

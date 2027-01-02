@@ -446,6 +446,13 @@ def _qwen4(args: _Args, config, cfg: dict, env: dict, label: str) -> None:
         cfg["drafting"] = config.specdec             # strata_control/drafting.py writes the drafter's flags from it
         if config.specdec == "off":
             cfg["mtp"] = False
+            from serve import qwen4_kind
+            if cfg.get("arch") == qwen4_kind.AGNES_ARCH:
+                args.drop("--mtp")
+                args.drop("--mtp-hnorm")
+                args.put("--spec", "2")
+                args.put("--lookup-max-t", "0")
+                args.put("--suffix-draft", "0")
         elif cfg.get("mtp") is False:
             del cfg["mtp"]
     if config.cvec:

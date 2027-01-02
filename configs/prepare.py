@@ -348,10 +348,12 @@ def prepare(name, build=None, kv="auto", drafting="auto", *, adaptive_draft=Fals
         elif is_agnes:
             mtp_dir = None if drafting == "off" else _find_mtp_rt(root)
             if mtp_dir:
-                args += ["--mtp", mtp_dir]
+                args += ["--mtp", mtp_dir, "--spec", "4", "--mtp-hnorm", "pooled"]
                 extra["drafting"] = "mtp"
             else:
+                args += ["--spec", "2", "--lookup-max-t", "0", "--suffix-draft", "0"]
                 extra["drafting"] = "off"
+                extra["mtp"] = False
         else:
             extra["drafting"] = "off"
         if adaptive_draft or corpus_draft:

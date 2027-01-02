@@ -1787,6 +1787,111 @@ void test_nano_lora_scales_tx_fault_injection() {
     }
 }
 
+void test_qwen4_vs_agnes_lora_arch_separation() {
+    // 1. Accepted architecture tables separate 40-layer Qwen4-Lite from 48-layer Agnes-3.1-Flash.
+    const auto q4_archs = qwen4_lora_accepted_architectures(2048, 40);
+    const auto agnes_archs = qwen4_lora_accepted_architectures(2048, 48);
+    const auto flash_archs = qwen4_lora_accepted_architectures(2560, 48);
+    CHECK(!q4_archs.empty() && !agnes_archs.empty() && !flash_archs.empty());
+    CHECK(qwen4_lora_accepted_architectures(2048, 32).empty());
+    CHECK(!lora_architectures_compatible("q4_lite", "agnes_31_flash", 2048));
+    CHECK(!lora_architectures_compatible("qwen4exp_q4_lite", "qwen4exp_agnes_31_flash", 2048));
+    CHECK(!lora_architectures_compatible("qwen4moe", "agnes_moe", 2048));
+    CHECK(!lora_architectures_compatible("agnes_31_flash", "flash_next", 2048));
+    CHECK(!lora_architectures_compatible("agnes_31_flash", "qwen4exp", 2560));
+    CHECK(lora_architectures_compatible("agnes_31_flash", "qwen4exp", 2048));
+    CHECK(lora_architectures_compatible("agnes_31_flash", "agnes_moe", 2048));
+    CHECK(lora_architecture_supports_routed_moe("agnes_31_flash"));
+    CHECK(lora_architecture_supports_routed_moe("qwen4exp_agnes_31_flash"));
+
+    // 2. Build realistic 40L Qwen4-Lite and 48L Agnes schemas sharing one identical blk.0.ssm_out.weight (4096 -> 2048).
+    LoraModelSchema q4_schema;
+    q4_schema.n_layers = 40;
+    q4_schema.n_experts = 256;
+    q4_schema.n_mtp_layers = 1;
+    q4_schema.accepted_architectures = q4_archs;
+    q4_schema.add_layer_target(0, "ssm_out.weight", LoraTarget::GdnSsmOut, 4096, 2048);
+
+    LoraModelSchema agnes_schema;
+    agnes_schema.n_layers = 48;
+    agnes_schema.n_experts = 256;
+    agnes_schema.n_mtp_layers = 1;
+    agnes_schema.accepted_architectures = agnes_archs;
+    agnes_schema.add_layer_target(0, "ssm_out.weight", LoraTarget::GdnSsmOut, 4096, 2048);
+
+    auto make_ssm_out_lora = [](std::string_view general_arch, std::string_view base_arch = "") {
+        LoraGgufBuilder b(3u);
+        b.kv_str("general.type", "adapter")
+         .kv_str("adapter.type", "lora")
+         .kv_str("general.architecture", general_arch)
+         .kv_f32("adapter.lora.alpha", 8.0f);
+        if (!base_arch.empty()) {
+            b.kv_str("tundra.base.architecture", base_arch);
+        }
+        b.typed_tensor("blk.0.ssm_out.weight.lora_a", {4096, 2}, LoraDType::F16, make_pattern(4096 * 2, 0.02f, 1));
+        b.typed_tensor("blk.0.ssm_out.weight.lora_b", {2, 2048}, LoraDType::F16, make_pattern(2 * 2048, 0.02f, 2));
+        return b.build();
+    };
+
+    LoraAdapterData out;
+    std::string err;
+
+    // Cross-reject Agnes-tagged LoRAs on 40L Qwen4-Lite, accept on 48L Agnes.
+    for (std::string_view tag : {"agnes_31_flash", "qwen4exp_agnes_31_flash", "agnes_moe"}) {
+        const auto img = make_ssm_out_lora(tag);
+        err.clear();
+        CHECK_MSG(!load_lora_gguf_memory(img.data(), img.size(), "agnes.lora.gguf", 1.0f, q4_schema, out, err),
+                  "40L q4_lite must reject " + std::string(tag));
+        CHECK_MSG(has_substr(err, "architecture mismatch"), err);
+        err.clear();
+        CHECK_MSG(load_lora_gguf_memory(img.data(), img.size(), "agnes.lora.gguf", 1.0f, agnes_schema, out, err), err);
+
+        // Also via general.architecture="qwen4exp" + tundra.base.architecture=<tag>
+        const auto img_base = make_ssm_out_lora("qwen4exp", tag);
+        err.clear();
+        CHECK_MSG(!load_lora_gguf_memory(img_base.data(), img_base.size(), "agnes_base.lora.gguf", 1.0f, q4_schema,
+                                         out, err),
+                  "40L q4_lite must reject tundra.base.architecture=" + std::string(tag));
+        CHECK_MSG(has_substr(err, "architecture mismatch"), err);
+        err.clear();
+        CHECK_MSG(load_lora_gguf_memory(img_base.data(), img_base.size(), "agnes_base.lora.gguf", 1.0f, agnes_schema,
+                                        out, err),
+                  err);
+    }
+
+    // Cross-reject Qwen4-Lite-tagged LoRAs on 48L Agnes, accept on 40L Qwen4-Lite.
+    for (std::string_view tag : {"q4_lite", "qwen4exp_q4_lite", "qwen4_moe", "qwen4moe"}) {
+        const auto img = make_ssm_out_lora(tag);
+        err.clear();
+        CHECK_MSG(!load_lora_gguf_memory(img.data(), img.size(), "q4.lora.gguf", 1.0f, agnes_schema, out, err),
+                  "48L agnes_31_flash must reject " + std::string(tag));
+        CHECK_MSG(has_substr(err, "architecture mismatch"), err);
+        err.clear();
+        CHECK_MSG(load_lora_gguf_memory(img.data(), img.size(), "q4.lora.gguf", 1.0f, q4_schema, out, err), err);
+
+        const auto img_base = make_ssm_out_lora("qwen4exp", tag);
+        err.clear();
+        CHECK_MSG(!load_lora_gguf_memory(img_base.data(), img_base.size(), "q4_base.lora.gguf", 1.0f, agnes_schema,
+                                         out, err),
+                  "48L agnes_31_flash must reject tundra.base.architecture=" + std::string(tag));
+        CHECK_MSG(has_substr(err, "architecture mismatch"), err);
+        err.clear();
+        CHECK_MSG(load_lora_gguf_memory(img_base.data(), img_base.size(), "q4_base.lora.gguf", 1.0f, q4_schema,
+                                        out, err),
+                  err);
+    }
+
+    // Conflicting general.architecture vs tundra.base.architecture must be rejected by both schemas.
+    const auto conflict_img = make_ssm_out_lora("q4_lite", "agnes_31_flash");
+    err.clear();
+    CHECK(!load_lora_gguf_memory(conflict_img.data(), conflict_img.size(), "conflict.lora.gguf", 1.0f, q4_schema, out,
+                                 err));
+    CHECK_MSG(has_substr(err, "conflicting"), err);
+    err.clear();
+    CHECK(!load_lora_gguf_memory(conflict_img.data(), conflict_img.size(), "conflict.lora.gguf", 1.0f, agnes_schema,
+                                 out, err));
+}
+
 } // namespace
 
 int main() {
@@ -1799,6 +1904,7 @@ int main() {
     test_phase2c_nano_dsv41_and_tp_sharding();
     test_nano_tp_shared_and_routed_alignment();
     test_nano_lora_scales_tx_fault_injection();
+    test_qwen4_vs_agnes_lora_arch_separation();
 
     if (g_failed != 0) {
         std::fprintf(stderr, "lora_gguf_test: %d of %d checks FAILED\n", g_failed, g_checks);

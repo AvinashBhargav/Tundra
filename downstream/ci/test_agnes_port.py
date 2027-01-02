@@ -894,14 +894,51 @@ def test_prepare_agnes_config(tmp_path: Path) -> None:
     assert cfg["arch"] == "qwen4exp_agnes_31_flash"
     assert cfg["drafting"] == "mtp"
     assert "--mtp" in cfg["args"]
+    assert "--spec" in cfg["args"] and int(cfg["args"][cfg["args"].index("--spec") + 1]) == 4
+    assert "--mtp-hnorm" in cfg["args"] and cfg["args"][cfg["args"].index("--mtp-hnorm") + 1] == "pooled"
     assert "--ple-io" in cfg["args"] and cfg["args"][cfg["args"].index("--ple-io") + 1] == "ram"
     assert "--cvec-mode" in cfg["args"] and cfg["args"][cfg["args"].index("--cvec-mode") + 1] == "project"
     assert "--cvec-dir" in cfg["args"] and cfg["args"][cfg["args"].index("--cvec-dir") + 1] == "per-layer"
     assert "--expert-profile" in cfg["args"]
     assert cfg["vision"]["gpu"] is False
 
+    # Verify serve.server.engine_args keeps --mtp + --spec 4 + --mtp-hnorm pooled for default MTP config.
+    from serve import modular_env, server
+    srv_default = server.engine_args(dict(cfg, args=list(cfg["args"])), announce=False)
+    assert "--mtp" in srv_default
+    assert int(srv_default[srv_default.index("--spec") + 1]) == 4
+    assert srv_default[srv_default.index("--mtp-hnorm") + 1] == "pooled"
+
+    # Explicit drafting="off" with MTP/rt-q8_0 present must emit no --mtp and keep --spec 2 + lookup/suffix off
+    # so neither generate.cpp (spec >= 2) nor qwen4_adapter auto-discovery fails or re-enables MTP.
+    with mock.patch.object(mod, "ROOT", tmp_path), mock.patch.object(mod.subprocess, "run"):
+        cfg_off = mod.prepare("agnes", frost="frost3.5", drafting="off")
+    assert cfg_off["arch"] == "qwen4exp_agnes_31_flash"
+    assert cfg_off["drafting"] == "off"
+    assert cfg_off["mtp"] is False
+    assert "--mtp" not in cfg_off["args"]
+    assert "--mtp-hnorm" not in cfg_off["args"]
+    assert cfg_off["args"][cfg_off["args"].index("--spec") + 1] == "2"
+    assert cfg_off["args"][cfg_off["args"].index("--lookup-max-t") + 1] == "0"
+    assert cfg_off["args"][cfg_off["args"].index("--suffix-draft") + 1] == "0"
+    srv_off = server.engine_args(dict(cfg_off, args=list(cfg_off["args"])), announce=False)
+    assert "--mtp" not in srv_off
+    assert srv_off[srv_off.index("--spec") + 1] == "2"
+    assert srv_off[srv_off.index("--lookup-max-t") + 1] == "0"
+    assert srv_off[srv_off.index("--suffix-draft") + 1] == "0"
+
+    # TUNDRA_SPECDEC=off override on a default MTP agnes config must drop --mtp and prevent auto-discovery.
+    cfg_specdec_off = modular_env.apply(dict(cfg, args=list(cfg["args"])), {"TUNDRA_SPECDEC": "off"})
+    assert cfg_specdec_off["drafting"] == "off" and cfg_specdec_off["mtp"] is False
+    assert "--mtp" not in cfg_specdec_off["args"]
+    assert cfg_specdec_off["args"][cfg_specdec_off["args"].index("--spec") + 1] == "2"
+    assert cfg_specdec_off["args"][cfg_specdec_off["args"].index("--lookup-max-t") + 1] == "0"
+    assert cfg_specdec_off["args"][cfg_specdec_off["args"].index("--suffix-draft") + 1] == "0"
+    srv_specdec_off = server.engine_args(cfg_specdec_off, announce=False)
+    assert "--mtp" not in srv_specdec_off
+    assert srv_specdec_off[srv_specdec_off.index("--spec") + 1] == "2"
+
     # Verify serving modular_env keeps --cvec-mode project --cvec-dir per-layer when --cvec is passed.
-    from serve import modular_env
     cvec_file = root / "Agnes-3.1-Flash-refusal-direction.gguf"
     cvec_file.write_bytes(b"")
     cfg_cvec = dict(cfg, args=list(cfg["args"]))

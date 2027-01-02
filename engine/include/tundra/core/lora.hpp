@@ -192,11 +192,15 @@ enum class LoraArchGroup : uint8_t {
     Hy41 = 5,
     Nemochonk = 6,
     DeepSeek41 = 7,
+    AgnesFlash = 8,
 };
 
 inline LoraArchGroup classify_lora_architecture(std::string_view arch) noexcept {
     if (arch == "qwen4moe" || arch == "qwen4_moe" || arch == "qwen4exp_q4_lite" || arch == "q4_lite") {
         return LoraArchGroup::Qwen4Lite;
+    }
+    if (arch == "qwen4exp_agnes_31_flash" || arch == "agnes_31_flash" || arch == "agnes_moe") {
+        return LoraArchGroup::AgnesFlash;
     }
     if (arch == "flash_next") {
         return LoraArchGroup::FlashNext;
@@ -224,14 +228,28 @@ inline LoraArchGroup classify_lora_architecture(std::string_view arch) noexcept 
 
 inline bool lora_architecture_supports_routed_moe(std::string_view arch) noexcept {
     const LoraArchGroup g = classify_lora_architecture(arch);
-    return g == LoraArchGroup::Qwen4Lite || g == LoraArchGroup::FlashNext ||
-           g == LoraArchGroup::Qwen4ExpShared || g == LoraArchGroup::Nemochonk ||
-           g == LoraArchGroup::DeepSeek41;
+    return g == LoraArchGroup::Qwen4Lite || g == LoraArchGroup::AgnesFlash ||
+           g == LoraArchGroup::FlashNext || g == LoraArchGroup::Qwen4ExpShared ||
+           g == LoraArchGroup::Nemochonk || g == LoraArchGroup::DeepSeek41;
+}
+
+inline std::vector<std::string> qwen4_lora_accepted_architectures(int64_t n_embd,
+                                                                  int64_t n_layers) {
+    if (n_embd == 2560) {
+        return {"qwen4exp", "flash_next"};
+    }
+    if (n_embd == 2048 && n_layers == 40) {
+        return {"qwen4exp", "qwen4_moe", "qwen4moe", "qwen4exp_q4_lite", "q4_lite"};
+    }
+    if (n_embd == 2048 && n_layers == 48) {
+        return {"qwen4exp", "qwen4exp_agnes_31_flash", "agnes_31_flash", "agnes_moe"};
+    }
+    return {};
 }
 
 // Mutual compatibility check between two architecture tags (e.g. general.architecture
 // and tundra.base.architecture, or module vs base model). When hidden_dim is known (> 0),
-// shared "qwen4exp" is disambiguated between 2048-dim Qwen4-Lite and 2560-dim Flash-Next.
+// shared "qwen4exp" is disambiguated between 2048-dim Qwen4-Lite/Agnes and 2560-dim Flash-Next.
 inline bool lora_architectures_compatible(std::string_view a,
                                           std::string_view b,
                                           int64_t hidden_dim = 0) noexcept {
@@ -244,12 +262,13 @@ inline bool lora_architectures_compatible(std::string_view a,
     if (ga == LoraArchGroup::Hy41 || gb == LoraArchGroup::Hy41) return ga == gb;
     if (ga == LoraArchGroup::Nemochonk || gb == LoraArchGroup::Nemochonk) return ga == gb;
     if (ga == LoraArchGroup::DeepSeek41 || gb == LoraArchGroup::DeepSeek41) return ga == gb;
-    // Remaining cases are in {Qwen4Lite, FlashNext, Qwen4ExpShared}.
-    if ((ga == LoraArchGroup::Qwen4Lite && gb == LoraArchGroup::FlashNext) ||
-        (ga == LoraArchGroup::FlashNext && gb == LoraArchGroup::Qwen4Lite)) {
+    // Remaining cases are in {Qwen4Lite, AgnesFlash, FlashNext, Qwen4ExpShared}.
+    if (ga != gb && ga != LoraArchGroup::Qwen4ExpShared && gb != LoraArchGroup::Qwen4ExpShared) {
         return false;
     }
-    if ((ga == LoraArchGroup::Qwen4Lite || gb == LoraArchGroup::Qwen4Lite) && hidden_dim == 2560) {
+    if ((ga == LoraArchGroup::Qwen4Lite || gb == LoraArchGroup::Qwen4Lite ||
+         ga == LoraArchGroup::AgnesFlash || gb == LoraArchGroup::AgnesFlash) &&
+        hidden_dim == 2560) {
         return false;
     }
     if ((ga == LoraArchGroup::FlashNext || gb == LoraArchGroup::FlashNext) &&

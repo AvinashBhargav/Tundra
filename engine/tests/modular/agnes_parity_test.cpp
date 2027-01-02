@@ -19,6 +19,7 @@
 #include "strata/artifact/dequant.hpp"
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/core/geometry.hpp"
+#include "strata/core/kv_grow_rules.hpp"
 #include "strata/core/layer_alias.hpp"
 #include "strata/prefill/residual_dump.hpp"
 #include "strata/quant/frost.hpp"
@@ -492,6 +493,146 @@ void test_layer_alias() {
     check(!strata::prefill::write_layer_last((tmp_pack / "missing").string().c_str(), 0, row.data(), row.size(), err),
           "capture must report file errors");
     fs::remove_all(tmp_pack);
+}
+
+void test_kv_grow_alias_borrow_move_evict_refill() {
+    using namespace strata::core;
+
+    // 48-logical / 40-unique Agnes layer map: 20..23 and 24..27 alias 16..19.
+    std::vector<int32_t> agnes_map(48);
+    for (int32_t i = 0; i < 48; ++i) {
+        agnes_map[static_cast<size_t>(i)] = (i >= 20 && i <= 27) ? (16 + ((i - 16) % 4)) : i;
+    }
+    LayerAlias alias;
+    std::string err;
+    check(LayerAlias::from_map(agnes_map, 48, alias, err), "kv_grow alias map: " + err);
+
+    const int64_t n_expert = 4;
+    const int64_t n_slots = 8;
+    const int64_t kvg_top = 4;
+    std::vector<int32_t> host_res(static_cast<size_t>(48 * n_expert), -1);
+
+    // Populate three shared alias groups into distinct physical slots:
+    //   slot 3 (< kvg_top): alias group (16/20/24, e=1) -- hot, should MOVE into cold victim slot 5
+    //   slot 2 (< kvg_top): alias group (18/22/26, e=0) -- cold, should EVICT cleanly across all 3 rows
+    //   slot 5 (>= kvg_top): alias group (17/21/25, e=2) -- cold victim in loan region
+    //   slot 6 (>= kvg_top): non-aliased (0, e=3) -- hotter than (16/20/24, e=1), must stay put
+    set_alias_residency(host_res, alias, n_expert, 16, 1, 3);
+    set_alias_residency(host_res, alias, n_expert, 18, 0, 2);
+    set_alias_residency(host_res, alias, n_expert, 17, 2, 5);
+    set_alias_residency(host_res, alias, n_expert, 0, 3, 6);
+
+    for (int32_t k : {16, 20, 24}) check(host_res[static_cast<size_t>(k * n_expert + 1)] == 3, "init 16/20/24 slot 3");
+    for (int32_t k : {18, 22, 26}) check(host_res[static_cast<size_t>(k * n_expert + 0)] == 2, "init 18/22/26 slot 2");
+    for (int32_t k : {17, 21, 25}) check(host_res[static_cast<size_t>(k * n_expert + 2)] == 5, "init 17/21/25 slot 5");
+
+    // Heat inputs: give (20, 1) usage so combined alias heat of 16/20/24 beats (17/21/25, 2) even if canonical 16 has 0.
+    std::vector<int32_t> rank(host_res.size(), 1000);
+    std::vector<float> usage(host_res.size(), 0.0f);
+    usage[static_cast<size_t>(0 * n_expert + 3)] = 10.0f;
+    usage[static_cast<size_t>(20 * n_expert + 1)] = 5.0f;
+    usage[static_cast<size_t>(17 * n_expert + 2)] = 1.0f;
+    usage[static_cast<size_t>(18 * n_expert + 0)] = 0.25f;
+    rank[static_cast<size_t>(16 * n_expert + 1)] = 50;
+    rank[static_cast<size_t>(17 * n_expert + 2)] = 60;
+    rank[static_cast<size_t>(18 * n_expert + 0)] = 70;
+
+    std::vector<int32_t> owner;
+    std::vector<KvColdCandidate> cold;
+    const std::vector<uint64_t> slot_bytes = {1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024};
+    kv_build_borrow_tables(
+        host_res, alias, n_expert, n_slots, kvg_top, rank, usage,
+        [&](int32_t s) -> uint64_t { return slot_bytes[static_cast<size_t>(s)]; }, owner, cold);
+
+    // 1. owner stores canonical layer (16/17/18), NEVER last alias row (24/25/26).
+    check(owner[3] == 16 * n_expert + 1, "owner[3] canonical 16*N+1");
+    check(owner[2] == 18 * n_expert + 0, "owner[2] canonical 18*N+0");
+    check(owner[5] == 17 * n_expert + 2, "owner[5] canonical 17*N+2");
+    check(owner[6] == 0 * n_expert + 3, "owner[6] non-aliased 0*N+3");
+
+    // 2. cold is deduplicated per physical slot (exact 2 entries: slot 6 and slot 5, never 3 copies of slot 5).
+    check(cold.size() == 2u, "cold deduplicated to 2 physical slots");
+    check(cold[0].slot == 6 && cold[1].slot == 5 && cold[1].expert == 17 * n_expert + 2,
+          "cold sorted hottest-first with canonical victim");
+
+    // 3. Borrow move: slot 3 (16/20/24, 1) displaces colder victim slot 5 (17/21/25, 2).
+    const int32_t oi_move = owner[3];
+    const float oi_move_heat = kv_borrow_heat(alias, n_expert, oi_move, rank, usage);
+    const int64_t pick = kv_ensure_pick_cold_victim(cold.data(), cold.size(), oi_move_heat, 1024);
+    check(pick == 1, "hotter alias group 16/20/24 picks colder victim slot 5");
+    const int32_t vi = cold[static_cast<size_t>(pick)].expert;
+    const int32_t vs = cold[static_cast<size_t>(pick)].slot;
+    cold.erase(cold.begin() + static_cast<std::ptrdiff_t>(pick));
+    kv_commit_borrow_move(host_res, owner, alias, n_expert, 3, oi_move, vi, vs, -1);
+
+    for (int32_t k : {16, 20, 24}) {
+        check(host_res[static_cast<size_t>(k * n_expert + 1)] == 5,
+              "moved alias row " + std::to_string(k) + " points to slot 5");
+    }
+    for (int32_t k : {17, 21, 25}) {
+        check(host_res[static_cast<size_t>(k * n_expert + 2)] == -1,
+              "displaced victim alias row " + std::to_string(k) + " unmapped");
+    }
+    check(owner[3] == -1 && owner[5] == 16 * n_expert + 1, "owner updated on borrow move");
+
+    // 4. Borrow evict/unmap: slot 2 (18/22/26, 0) is colder than remaining slot 6, so it evicts without moving.
+    const int32_t oi_evict = owner[2];
+    const float oi_evict_heat = kv_borrow_heat(alias, n_expert, oi_evict, rank, usage);
+    check(kv_ensure_pick_cold_victim(cold.data(), cold.size(), oi_evict_heat, 1024) == -1,
+          "colder alias group 18/22/26 cannot displace hotter slot 6");
+    kv_commit_borrow_evict(host_res, owner, alias, n_expert, 2, oi_evict, -1);
+
+    for (int32_t k : {18, 22, 26}) {
+        check(host_res[static_cast<size_t>(k * n_expert + 0)] == -1,
+              "evicted alias row " + std::to_string(k) + " has no dangling slot");
+    }
+    check(owner[2] == -1, "owner[2] cleared after evict");
+
+    // 5. Refill on returned slots 2 (small: 512B) and 3 (large: 1024B):
+    //    Profile lists non-canonical aliases (21,2) and (25,2) before/after (17,2), plus (22,0)/(26,0).
+    //    (17,2) needs 1024B (too large for slot 2, fits slot 3), (18,0) needs 512B (fits slot 2).
+    const std::vector<std::pair<int32_t, int32_t>> profile = {
+        {21, 2}, {17, 2}, {25, 2}, {22, 0}, {18, 0}, {26, 0}, {20, 1}
+    };
+    auto blob_sz = [](int32_t cl, int32_t) -> uint64_t {
+        return cl == 17 ? 1024ULL : 512ULL;
+    };
+    const std::vector<std::pair<int32_t, uint64_t>> returned_slots = {{2, 512ULL}, {3, 1024ULL}};
+    std::vector<std::pair<size_t, int32_t>> filled;
+    std::vector<uint8_t> queued(host_res.size(), 0);
+    size_t pi = 0, too_large = std::numeric_limits<size_t>::max();
+    for (const auto& [s, room] : returned_slots) {
+        if (too_large < pi) pi = too_large;
+        too_large = std::numeric_limits<size_t>::max();
+        size_t ci = 0;
+        int32_t cl = 0, ce = 0;
+        uint64_t eb = 0;
+        if (kv_refill_next_canonical(profile, pi, too_large, host_res, alias, n_expert, queued, room, blob_sz, ci, cl,
+                                     ce, eb)) {
+            queued[ci] = 1;
+            filled.emplace_back(ci, s);
+        }
+    }
+    check(filled.size() == 2u, "refill filled both returned slots without duplicates");
+    check(filled[0].first == static_cast<size_t>(18 * n_expert + 0) && filled[0].second == 2,
+          "small slot 2 refilled with canonical (18, 0)");
+    check(filled[1].first == static_cast<size_t>(17 * n_expert + 2) && filled[1].second == 3,
+          "large slot 3 rewound to canonical (17, 2) via too_large");
+
+    kv_commit_refill(host_res, alias, n_expert, filled);
+    for (int32_t k : {18, 22, 26}) {
+        check(host_res[static_cast<size_t>(k * n_expert + 0)] == 2,
+              "refilled alias row " + std::to_string(k) + " points to slot 2");
+    }
+    for (int32_t k : {17, 21, 25}) {
+        check(host_res[static_cast<size_t>(k * n_expert + 2)] == 3,
+              "refilled alias row " + std::to_string(k) + " points to slot 3");
+    }
+    // Resident (16/20/24, 1) remained untouched at slot 5.
+    for (int32_t k : {16, 20, 24}) {
+        check(host_res[static_cast<size_t>(k * n_expert + 1)] == 5,
+              "resident alias row " + std::to_string(k) + " stayed in slot 5");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1293,6 +1434,7 @@ int main(int argc, char** argv) {
         test_geometry_and_adapter();
         test_ple_hash_and_dilated_conv_self();
         test_layer_alias();
+        test_kv_grow_alias_borrow_move_evict_refill();
         for (int i = 1; i + 1 < argc; ++i) {
             if (std::strcmp(argv[i], "--parity-fixture") == 0) {
                 run_parity_fixture(fs::path(argv[++i]));

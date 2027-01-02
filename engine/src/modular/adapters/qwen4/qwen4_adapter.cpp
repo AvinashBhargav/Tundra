@@ -607,6 +607,10 @@ bool qwen4_translate_entry_args(std::span<const std::string_view> raw_args,
                 drop("--lookup-max-t");
                 drop("--suffix-draft");
             }
+        } else if (!spec && c.specdec_kind == core::SpecDecKind::Auto &&
+                   !has("--draft") && !has("--mtp") &&
+                   value("--lookup-max-t") == "0" && value("--suffix-draft") == "0") {
+            c.specdec_kind = core::SpecDecKind::Off;
         }
         auto plan = qwen4_plan(c);
         out_args = qwen4_native_args(plan, std::move(a));
