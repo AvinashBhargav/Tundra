@@ -119,8 +119,9 @@ public:
     bool relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::string& err, int64_t tail = -1);
     // On the owning device, after graph capture and before lending any expert slots.
 #ifdef STRATA_RTX30_CUDA
-    // Try a bounded workspace for mixed reads. Null retains the existing cache loan.
-    void* packed_workspace(int64_t rows, uint64_t keep, uint64_t& bytes);
+    // An unavailable private workspace leaves the normal cache loan usable.
+    bool packed_workspace(int64_t rows, uint64_t keep, bool& active, std::string& err);
+    bool release_packed_workspace(std::string& err);
 #endif
     uint64_t prepare_residency(int64_t chunk, execution::ExecutionBudget budget, uint64_t wanted = 0, int64_t tail = -1);
     static bool ampere_prompt();

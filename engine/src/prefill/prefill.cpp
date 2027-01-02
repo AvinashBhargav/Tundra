@@ -2033,6 +2033,9 @@ struct Prefill::Impl {
 #ifdef STRATA_RTX30_CUDA
     void* packed_layout = nullptr;
     uint64_t packed_capacity = 0;
+    void* previous_base = nullptr;
+    uint64_t previous_capacity = 0;
+    int64_t previous_rows = 0, previous_tail = -1;
     uint8_t* packed_moe = nullptr;
     size_t packed_bytes = 0;
     std::vector<unsigned long long> packed_offsets;
@@ -2286,6 +2289,7 @@ void Prefill::release() {
     if (impl_->fr_rec) cudaFree(impl_->fr_rec);
     if (impl_->fr_scr) cudaFree(impl_->fr_scr);
 #ifdef STRATA_RTX30_CUDA
+    if (impl_->packed_layout) cudaFree(impl_->packed_layout);
     if (impl_->packed_moe) cudaFree(impl_->packed_moe);
 #endif
     if (impl_->i8_rec) cudaFree(impl_->i8_rec);
@@ -3720,25 +3724,55 @@ bool Prefill::carve(size_t T, void* alloc) {
 }
 
 #ifdef STRATA_RTX30_CUDA
-void* Prefill::packed_workspace(int64_t rows, uint64_t keep, uint64_t& bytes) {
+bool Prefill::release_packed_workspace(std::string& err) {
+    if (!impl_ || !impl_->packed_layout) return true;
     Impl& m = *impl_;
-    if (!m.borrowed || m.borrow_spill || m.slab || m.persistent || ring_room_base_ || !m.src ||
-        rows <= 0 || rows > m.T_max) return nullptr;
-    bytes = bytes_needed_no_ring(*m.g, *m.ss, rows, true) + uint64_t(STAGE_GRP) * MAXBLOB();
-    if (m.packed_layout) return bytes <= m.packed_capacity ? m.packed_layout : nullptr;
-    size_t free = 0, total = 0;
-    if (cudaMemGetInfo(&free, &total) != cudaSuccess || free < keep || bytes > free - keep) return nullptr;
-    void* mem = nullptr;
-    const auto status = cudaMalloc(&mem, bytes);
+    const core::OnDevice on_device(m.device);
+    // Rebind all views (including GEMM scratch) before returning the storage.
+    if (m.borrow_base == m.packed_layout &&
+        !relayout(m.previous_rows, m.previous_base, m.previous_capacity, err, m.previous_tail)) return false;
+    const auto status = cudaFree(m.packed_layout);
+    m.packed_layout = nullptr;
+    m.packed_capacity = 0;
     if (status != cudaSuccess) {
-        if (status == cudaErrorMemoryAllocation) (void)cudaGetLastError();
-        return nullptr;
+        err = std::string("mixed workspace release: ") + cudaGetErrorString(status);
+        return false;
     }
-    m.owned.push_back(mem);
-    m.packed_capacity = bytes;
-    m.packed_layout = mem;
-    std::fprintf(stderr, "mixed FROST workspace: %llu bytes, expert cache retained\n", (unsigned long long)bytes);
-    return mem;
+    return true;
+}
+
+bool Prefill::packed_workspace(int64_t rows, uint64_t keep, bool& active, std::string& err) {
+    Impl& m = *impl_;
+    active = false;
+    if (!m.borrowed || !m.borrow_base || m.borrow_spill || m.slab || m.persistent || ring_room_base_ ||
+        !m.src || rows <= 0 || rows > m.T_max) return true;
+    const uint64_t bytes = bytes_needed_no_ring(*m.g, *m.ss, rows, true) + uint64_t(STAGE_GRP) * MAXBLOB();
+    if (bytes > m.packed_capacity && !release_packed_workspace(err)) return false;
+    if (!m.packed_layout) {
+        size_t free = 0, total = 0;
+        if (cudaMemGetInfo(&free, &total) != cudaSuccess || free < keep || bytes > free - keep) return true;
+        const auto status = cudaMalloc(&m.packed_layout, bytes);
+        if (status == cudaErrorMemoryAllocation) {
+            (void)cudaGetLastError();
+            return true;
+        }
+        if (status != cudaSuccess) {
+            err = std::string("mixed workspace allocation: ") + cudaGetErrorString(status);
+            return false;
+        }
+        m.packed_capacity = bytes;
+        std::fprintf(stderr, "mixed FROST workspace: %llu bytes, expert cache retained\n", (unsigned long long)bytes);
+    }
+    if (m.borrow_base != m.packed_layout) {
+        m.previous_base = m.borrow_base;
+        m.previous_capacity = m.borrow_cap;
+        m.previous_rows = m.T;
+        m.previous_tail = m.tail_req;
+    }
+    if ((m.borrow_base != m.packed_layout || m.T != rows) &&
+        !relayout(rows, m.packed_layout, m.packed_capacity, err)) return false;
+    active = true;
+    return true;
 }
 #endif
 
@@ -12059,6 +12093,10 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err, c
     }
 
     const std::vector<SuffixSuperBatch> batches = suffix_batch_pack_groups(seg_lens, seg_pos0, m.T);
+    if (mixed && batches.size() != 1) {
+        err = "prefill: mixed rows must fit one batch";
+        return false;
+    }
     if (!mixed) for (const auto& group : batches)
         std::fprintf(stderr, "joint admission: segments=%zu rows=%lld cap=%lld\n",
                      group.slices.size(), (long long)group.total_tokens, (long long)m.T);
@@ -12177,7 +12215,8 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err, c
     };
 
 #ifdef STRATA_RTX30_CUDA
-    uint32_t* step_error = nullptr;
+    // A mixed call has exactly one batch. Keep its async destination alive
+    // through the final stream fence without synchronizing between layers.
     uint32_t host_error = 0;
 #endif
     for (const SuffixSuperBatch& sb : batches) {
@@ -12199,6 +12238,7 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err, c
         int32_t* resident = nullptr;
         int32_t* plan = nullptr;
         sk::FrostCacheView cache{};
+        uint32_t* step_error = nullptr;
         int packed_layers = 0;
         if (combine && frost && T_tot > 8 && T_tot <= sk::kRoutePlanWideMaxTok &&
             K == 8 && NE == 256 && N == 2048 && m.cache->slots() > 0 && m.cache->slots() <= INT32_MAX &&
@@ -12831,10 +12871,12 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err, c
                 return false;
             }
             static thread_local int last_layers = -1;
-            if (last_layers != packed_layers) {
+            static thread_local int64_t last_rows = 0;
+            if (last_layers != packed_layers || last_rows != T_tot) {
                 std::fprintf(stderr, "mixed FROST: rows=%lld resident_layers=%d split=%d\n",
                              (long long)T_tot, packed_layers, frost->exact ? 4 : 1);
                 last_layers = packed_layers;
+                last_rows = T_tot;
             }
         }
 #endif

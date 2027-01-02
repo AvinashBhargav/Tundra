@@ -32037,6 +32037,13 @@ int main(int argc, char** argv) {
             static const bool refill_serial = ::strata::program::RuntimeConfig::value("STRATA_REFILL_SERIAL") != nullptr;
             auto refill = [&](std::string& e) -> bool {
                 const auto t_rf = Clock::now();
+#ifdef STRATA_RTX30_CUDA
+                if (pf_parts.size() == 1 && pf_parts.front().first_now < 0 && pf_parts.front().lent_chunk > 0) {
+                    auto& p = pf_parts.front();
+                    if (!p.sp->release_packed_workspace(e)) return false;
+                    p.lent_chunk = 0;
+                }
+#endif
                 int64_t n_lent = 0, n_parts = 0;
                 for (PfPart& p : pf_parts)
                     if (!p.lent.empty()) { n_lent += (int64_t) p.lent.size(); ++n_parts; }
@@ -32175,16 +32182,19 @@ int main(int argc, char** argv) {
                         pf_parts.size() == 1 && !multi_gpu && !peer.valid() && !o.prefill_head_alias &&
                         !o.vram_elastic && want <= 512 && srcp && !host_res.empty() &&
                         strata::core::rtx30_q4_env_int("STRATA_PCB_PRIVATE", 1)) {
-                        uint64_t bytes = 0;
                         const uint64_t keep = (uint64_t(std::max(o.vram_reserve_mib, 512)) + 64) << 20;
-                        if (void* mem = p.sp->packed_workspace(want, keep, bytes)) {
-                            if ((p.first_now >= 0 || p.sp->chunk() != want) &&
-                                !p.sp->relayout(want, mem, bytes, e)) return false;
+                        // The loan normally rounds even a short follower up
+                        // to 256 rows. A private layout needs only this step.
+                        const int64_t rows = std::min<int64_t>(want, (tokens + 31) / 32 * 32);
+                        bool active = false;
+                        if (!p.sp->packed_workspace(rows, keep, active, e)) return false;
+                        if (active) {
                             p.first_now = -1;
-                            p.lent_chunk = want;
+                            p.lent_chunk = rows;
                             continue;
                         }
                     }
+                    if (!p.sp->release_packed_workspace(e)) return false;
 #else
                     (void) packed_read;
 #endif
