@@ -194,7 +194,12 @@ struct LocalPrompt {
         gemm.native(p.half,8,proj+2*width*(H/32*34),k,n,kv,H);
         gemm.native(p.half,8,proj+(2*width+kv)*(H/32*34),v,n,kv,H);
         qsa_positions<<<(nh*n+255)/256,256,0,s>>>(p.steps,pos,nh,n);
-        native_qsa_rms_norm_rope(qg,512,w.qn,q,n*nh,256,shape.n_rot,epsilon,rope_scaling(),pos,s);
+        // The native RoPE API accepts at most 65535 head rows. One
+        // 8192-token tile with eight local query heads is already larger.
+        constexpr int batch=32768;
+        for(int row=0;row<n*nh;row+=batch)
+            native_qsa_rms_norm_rope(qg+row*512,512,w.qn,q+row*256,std::min(batch,n*nh-row),
+                                     256,shape.n_rot,epsilon,rope_scaling(),pos+row,s);
         native_qsa_rms_norm_rope(k,256,w.kn,k,n*nh/8,256,shape.n_rot,epsilon,rope_scaling(),pos+n*nh,s);
         kv_append_q8_steps(const_cast<int8_t*>(pools.k_q),const_cast<int8_t*>(pools.v_q),
             const_cast<uint16_t*>(pools.k_scale),const_cast<uint16_t*>(pools.v_scale),pools.page_table,
